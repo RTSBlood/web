@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Options – Extension Disbox</title>
+    <link rel="stylesheet" href="extension.css" />
+  </head>
+  <body>
+    <main class="page">
+      <h1>Extension Disbox</h1>
+      <p>
+        Cette extension permet à votre interface Disbox de lire directement vos fichiers sur le CDN de Discord,
+        lorsque celui-ci ne l’autorise pas de lui-même. Elle est <strong>facultative</strong> : sans elle, les
+        téléchargements passent par votre serveur Disbox.
+      </p>
+
+      <section aria-labelledby="origins-title">
+        <h2 id="origins-title">Adresses autorisées</h2>
+        <ul id="origins" class="origins"></ul>
+        <p id="empty" class="muted">Aucune adresse autorisée pour le moment.</p>
+
+        <form id="add-form" novalidate>
+          <label for="origin">Adresse de votre interface Disbox</label>
+          <p id="origin-help" class="muted">Par exemple <code>http://localhost:8080</code> ou <code>https://disbox.mondomaine.fr</code>.</p>
+          <div class="row">
+            <input
+              id="origin"
+              name="origin"
+              type="url"
+              inputmode="url"
+              required
+              placeholder="http://localhost:8080"
+              autocomplete="off"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              aria-describedby="origin-help"
+              aria-invalid="false"
+            />
+            <button type="submit">Autoriser</button>
+          </div>
+          <p id="origin-error" class="error" hidden></p>
+        </form>
+      </section>
+
+      <p id="status" class="muted" role="status"></p>
+
+      <section aria-labelledby="privacy-title">
+        <h2 id="privacy-title">Confidentialité</h2>
+        <p>
+          L’extension ne collecte, n’enregistre ni ne transmet aucune donnée. Elle ajoute seulement l’en-tête CORS
+          nécessaire aux réponses du CDN de Discord, et uniquement pour les pages des adresses ci-dessus.
+        </p>
+      </section>
+    </main>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

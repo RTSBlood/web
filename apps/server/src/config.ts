@@ -1,0 +1,154 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
+
+/** Racine du dépôt : les chemins relatifs de la configuration sont résolus depuis ici. */
+export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+const LOG_LEVELS: readonly string[] = ['debug', 'info', 'warn', 'error'];
+
+export interface Config {
+  readonly host: string;
+  readonly port: number;
+  readonly dataDir: string;
+  readonly databasePath: string;
+  readonly webDir: string;
+  readonly password: string;
+  readonly sessionSecret: Buffer;
+  readonly sessionTtlMs: number;
+  readonly trustProxy: boolean | number;
+  readonly defaultChunkSize: number;
+  readonly logLevel: LogLevel;
+  readonly warnings: readonly string[];
+}
+
+export class ConfigError extends Error {
+  readonly problems: readonly string[];
+
+  constructor(problems: readonly string[]) {
+    super(`Configuration invalide : ${problems.join(' ; ')}`);
+    this.name = 'ConfigError';
+    this.problems = problems;
+  }
+}
+
+function readInteger(
+  raw: string | undefined,
+  fallback: number,
+  [min, max]: [number, number],
+  name: string,
+  problems: string[],
+): number {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    problems.push(`${name} doit être un entier entre ${min} et ${max} (valeur reçue : « ${raw} »).`);
+    return fallback;
+  }
+  return value;
+}
+
+function resolveFromRoot(raw: string | undefined, fallback: string): string {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  return isAbsolute(raw) ? raw : resolve(REPO_ROOT, raw);
+}
+
+function readTrustProxy(raw: string | undefined, problems: string[]): boolean | number {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (value === '' || value === 'false' || value === '0') {
+    return false;
+  }
+  if (value === 'true') {
+    return true;
+  }
+  const hops = Number(value);
+  if (Number.isInteger(hops) && hops > 0 && hops < 10) {
+    return hops;
+  }
+  problems.push('DISBOX_TRUST_PROXY doit valoir false, true ou un nombre de proxys (1 en général).');
+  return false;
+}
+
+/** Secret fourni par l'environnement, sinon généré une fois et conservé dans le dossier de données. */
+function readSessionSecret(raw: string | undefined, dataDir: string, problems: string[]): Buffer {
+  if (raw !== undefined && raw.trim() !== '') {
+    if (raw.length < 32) {
+      problems.push('DISBOX_SESSION_SECRET doit contenir au moins 32 caractères (laissez-le vide pour en générer un).');
+    }
+    return Buffer.from(raw, 'utf8');
+  }
+  const path = join(dataDir, 'session-secret');
+  if (existsSync(path)) {
+    return Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url');
+  }
+  const secret = randomBytes(32);
+  writeFileSync(path, secret.toString('base64url'), { mode: 0o600 });
+  return secret;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const problems: string[] = [];
+  const warnings: string[] = [];
+
+  const host = env.HOST?.trim() || '127.0.0.1';
+  const port = readInteger(env.PORT, 8080, [1, 65_535], 'PORT', problems);
+  const dataDir = resolveFromRoot(env.DISBOX_DATA_DIR, join(REPO_ROOT, 'data'));
+  const webDir = resolveFromRoot(env.DISBOX_WEB_DIR, join(REPO_ROOT, 'apps', 'web', 'dist'));
+
+  const password = env.DISBOX_PASSWORD ?? '';
+  if (password === '') {
+    problems.push("DISBOX_PASSWORD est obligatoire : c'est le mot de passe de l'interface.");
+  } else if (password.length < 8) {
+    problems.push('DISBOX_PASSWORD doit contenir au moins 8 caractères.');
+  } else if (password.length < 12) {
+    warnings.push('DISBOX_PASSWORD est court : 12 caractères ou plus sont recommandés.');
+  }
+
+  const chunkSizeMib = readInteger(
+    env.DISBOX_CHUNK_SIZE_MIB,
+    DEFAULT_CHUNK_SIZE / MIB,
+    [MIN_CHUNK_SIZE / MIB, MAX_CHUNK_SIZE / MIB],
+    'DISBOX_CHUNK_SIZE_MIB',
+    problems,
+  );
+  const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
+  const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
+
+  const rawLevel = (env.DISBOX_LOG_LEVEL ?? 'info').trim().toLowerCase();
+  if (!LOG_LEVELS.includes(rawLevel)) {
+    problems.push('DISBOX_LOG_LEVEL doit valoir debug, info, warn ou error.');
+  }
+  const logLevel = (LOG_LEVELS.includes(rawLevel) ? rawLevel : 'info') as LogLevel;
+
+  if (problems.length > 0) {
+    throw new ConfigError(problems);
+  }
+
+  mkdirSync(dataDir, { recursive: true });
+  const sessionSecret = readSessionSecret(env.DISBOX_SESSION_SECRET, dataDir, problems);
+  if (problems.length > 0) {
+    throw new ConfigError(problems);
+  }
+
+  return {
+    host,
+    port,
+    dataDir,
+    databasePath: join(dataDir, 'disbox.db'),
+    webDir,
+    password,
+    sessionSecret,
+    sessionTtlMs: sessionDays * 86_400_000,
+    trustProxy,
+    defaultChunkSize: chunkSizeMib * MIB,
+    logLevel,
+    warnings,
+  };
+}

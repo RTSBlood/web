@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { countLabel, formatBytes, formatDate, formatDuration, formatPercent } from '../src/lib/format.ts';
+
+/** Intl emploie des espaces insécables (fines) : on les normalise pour comparer. */
+const SPACES = new RegExp(`[${String.fromCodePoint(0xa0, 0x202f)}]`, 'g');
+const plain = (text: string): string => text.replace(SPACES, ' ');
+
+describe('formats français', () => {
+  it('affiche les tailles en octets, Ko, Mo, Go', () => {
+    assert.equal(plain(formatBytes(0)), '0 o');
+    assert.equal(plain(formatBytes(1536)), '1,5 ko');
+    assert.equal(plain(formatBytes(12.5 * 1024 * 1024)), '12,5 Mo');
+    assert.equal(plain(formatBytes(3 * 1024 ** 3)), '3 Go');
+    assert.equal(formatBytes(-1), '—');
+  });
+
+  it('formate pourcentages, durées et pluriels', () => {
+    assert.equal(plain(formatPercent(42, 100)), '42 %');
+    assert.equal(plain(formatPercent(0, 0)), '100 %');
+    assert.equal(plain(formatDuration(45)), '45 secondes');
+    assert.equal(plain(formatDuration(180)), '3 minutes');
+    assert.equal(plain(formatDuration(5400)), '1,5 heure');
+    assert.equal(countLabel(1, 'élément', 'éléments'), '1 élément');
+    assert.equal(plain(countLabel(1234, 'élément', 'éléments')), '1 234 éléments');
+  });
+
+  it('formate les dates ou signale une date invalide', () => {
+    assert.match(formatDate('2026-11-29T13:05:00Z'), /2026/);
+    assert.equal(formatDate('pas une date'), '—');
+  });
+});

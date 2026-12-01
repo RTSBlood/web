@@ -1,0 +1,176 @@
+import { useRef, useState } from 'react';
+import type { DriveSummary } from '@disbox/shared';
+import { errorMessage } from '../api.ts';
+import { formatBytes } from '../lib/format.ts';
+import { readDownloadMode, writeDownloadMode, type DownloadMode } from '../lib/storage.ts';
+import { applyThemePreference, readThemePreference, useSystemScheme, type ThemePreference } from '../lib/theme.ts';
+import { canSaveWithPicker } from '../transfers/download.ts';
+import { Modal } from './Modal.tsx';
+import { TextField, useField } from './TextField.tsx';
+
+interface SettingsDialogProps {
+  readonly drive: DriveSummary;
+  readonly defaultChunkSize: number;
+  readonly version: string;
+  readonly onRenameDrive: (name: string) => Promise<void>;
+  readonly onResetChunkSize: () => Promise<void>;
+  readonly onAddDrive: () => void;
+  readonly onRemoveDrive: () => void;
+  readonly onClose: () => void;
+}
+
+export function SettingsDialog(props: SettingsDialogProps) {
+  const { drive, defaultChunkSize } = props;
+  const systemScheme = useSystemScheme();
+  const [theme, setTheme] = useState<ThemePreference>(readThemePreference);
+  const [downloadMode, setDownloadMode] = useState<DownloadMode>(readDownloadMode);
+  const [message, setMessage] = useState<string | null>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const name = useField(
+    drive.name,
+    (value) => (value.trim() === '' ? 'Donnez un nom à ce disque.' : value.trim().length > 100 ? '100 caractères au maximum.' : null),
+    nameRef,
+  );
+
+  const chooseTheme = (value: ThemePreference): void => {
+    setTheme(value);
+    applyThemePreference(value);
+  };
+  const chooseDownloadMode = (value: DownloadMode): void => {
+    setDownloadMode(value);
+    writeDownloadMode(value);
+  };
+
+  const themes: { value: ThemePreference; label: string }[] = [
+    { value: 'system', label: `Système (actuellement ${systemScheme === 'dark' ? 'sombre' : 'clair'})` },
+    { value: 'light', label: 'Clair' },
+    { value: 'dark', label: 'Sombre' },
+  ];
+
+  return (
+    <Modal title="Paramètres" onClose={props.onClose} lightDismiss wide>
+      {(close) => (
+        <div className="modal-body settings">
+          <fieldset>
+            <legend>Thème</legend>
+            {themes.map((option) => (
+              <label key={option.value} className="choice">
+                <input
+                  type="radio"
+                  name="theme"
+                  value={option.value}
+                  checked={theme === option.value}
+                  onChange={() => chooseTheme(option.value)}
+                />
+                {option.label}
+              </label>
+            ))}
+          </fieldset>
+
+          <fieldset>
+            <legend>Téléchargements</legend>
+            <label className="choice">
+              <input type="radio" name="download-mode" value="auto" checked={downloadMode === 'auto'} onChange={() => chooseDownloadMode('auto')} />
+              <span>
+                Automatique
+                <span className="choice-hint">
+                  {canSaveWithPicker()
+                    ? 'Lecture directe depuis Discord quand c’est possible, sinon via votre serveur, avec suivi dans Disbox.'
+                    : 'Ce navigateur ne permet pas l’écriture directe : le téléchargement passe par votre serveur.'}
+                </span>
+              </span>
+            </label>
+            <label className="choice">
+              <input type="radio" name="download-mode" value="server" checked={downloadMode === 'server'} onChange={() => chooseDownloadMode('server')} />
+              <span>
+                Toujours via le serveur
+                <span className="choice-hint">Le gestionnaire de téléchargements du navigateur prend le relais. Fonctionne partout.</span>
+              </span>
+            </label>
+          </fieldset>
+
+          <section aria-labelledby="settings-drive">
+            <h2 id="settings-drive">Ce disque</h2>
+            <form
+              className="inline-form"
+              noValidate
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!name.check()) {
+                  return;
+                }
+                props
+                  .onRenameDrive(name.value.trim())
+                  .then(() => setMessage('Nom du disque enregistré.'))
+                  .catch((error: unknown) => name.setError(errorMessage(error)));
+              }}
+            >
+              <TextField label="Nom du disque" name="drive-name" maxLength={100} autoComplete="off" error={name.error} inputRef={nameRef} {...name.props} />
+              <button type="submit" className="button">
+                Renommer
+              </button>
+            </form>
+            <p>
+              Taille des morceaux envoyés à Discord : <strong>{formatBytes(drive.chunkSize ?? defaultChunkSize)}</strong>
+              {drive.chunkSize === null ? ' (valeur par défaut du serveur).' : ', réduite automatiquement après un refus de Discord.'}
+            </p>
+            {drive.chunkSize !== null && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  props
+                    .onResetChunkSize()
+                    .then(() => setMessage('Taille des morceaux rétablie.'))
+                    .catch((error: unknown) => setMessage(errorMessage(error)));
+                }}
+              >
+                Rétablir la taille par défaut
+              </button>
+            )}
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  close();
+                  props.onAddDrive();
+                }}
+              >
+                Ajouter un autre disque
+              </button>
+              <button
+                type="button"
+                className="button danger-outline"
+                onClick={() => {
+                  close();
+                  props.onRemoveDrive();
+                }}
+              >
+                Retirer ce disque…
+              </button>
+            </div>
+          </section>
+
+          <p role="status" className="settings-status">
+            {message}
+          </p>
+
+          <section aria-labelledby="settings-about">
+            <h2 id="settings-about">À propos</h2>
+            <p>
+              Disbox {props.version}, version auto-hébergée. Vos fichiers sont stockés en morceaux dans un salon Discord ;
+              seules leurs métadonnées restent sur votre serveur.
+            </p>
+          </section>
+
+          <div className="modal-actions">
+            <button type="button" className="button primary" onClick={close} autoFocus>
+              Fermer
+            </button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}

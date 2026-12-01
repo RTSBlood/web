@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { after, before, describe, it } from 'node:test';
+import type { FileDetail, FileEntry } from '@disbox/shared';
+import { WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, createDrive, startServer, type TestServer } from './helpers.ts';
+
+const M1 = '111111111111111111';
+
+describe('API : disques et fichiers', () => {
+  let server: TestServer;
+  let driveId: string;
+  const files = () => `/api/drives/${driveId}/files`;
+
+  const create = async (body: Record<string, unknown>): Promise<Response> =>
+    server.request(files(), { method: 'POST', json: body });
+  const createOk = async (body: Record<string, unknown>): Promise<FileEntry> => {
+    const response = await create(body);
+    assert.equal(response.status, 201, await response.clone().text());
+    return ((await response.json()) as { file: FileEntry }).file;
+  };
+  const errorCode = async (response: Response): Promise<string> =>
+    ((await response.json()) as { error: { code: string } }).error.code;
+
+  before(async () => {
+    server = await startServer();
+    await server.login();
+    driveId = await createDrive(server);
+  });
+  after(() => server.close());
+
+  it("identifie le disque par le SHA-256 de l'URL canonique", () => {
+    assert.equal(driveId, createHash('sha256').update(WEBHOOK_URL).digest('hex'));
+  });
+
+  it('refuse une URL de webhook invalide', async () => {
+    const response = await server.request('/api/drives', { method: 'POST', json: { webhookUrl: 'https://example.com' } });
+    assert.equal(response.status, 400);
+    assert.equal(await errorCode(response), 'VALIDATION');
+  });
+
+  it("ne divulgue l'URL du webhook que via la route dédiée", async () => {
+    const list = await (await server.request('/api/drives')).text();
+    assert.ok(!list.includes(WEBHOOK_TOKEN));
+    const credentials = (await (await server.request(`/api/drives/${driveId}/credentials`)).json()) as { webhookUrl: string };
+    assert.equal(credentials.webhookUrl, WEBHOOK_URL);
+  });
+
+  it('crée des dossiers et des fichiers imbriqués', async () => {
+    const folder = await createOk({ parentId: null, name: 'Photos', type: 'directory' });
+    const file = await createOk({ parentId: folder.id, name: 'vacances.jpg', type: 'file', status: 'uploading' });
+    assert.equal(file.parentId, folder.id);
+    assert.equal(file.status, 'uploading');
+    const list = ((await (await server.request(files())).json()) as { files: FileEntry[] }).files;
+    assert.deepEqual(
+      list.map((entry) => entry.name).toSorted(),
+      ['Photos', 'vacances.jpg'],
+    );
+  });
+
+  it('refuse les homonymes dans un même dossier', async () => {
+    await createOk({ parentId: null, name: 'doublon.txt', type: 'file' });
+    const response = await create({ parentId: null, name: 'doublon.txt', type: 'file' });
+    assert.equal(response.status, 409);
+    assert.equal(await errorCode(response), 'NAME_TAKEN');
+  });
+
+  it('refuse les noms invalides', async () => {
+    for (const name of ['', 'a/b', '..']) {
+      const response = await create({ parentId: null, name, type: 'file' });
+      assert.equal(response.status, 400, name);
+    }
+  });
+
+  it("refuse de déplacer un dossier dans son propre sous-dossier", async () => {
+    const parent = await createOk({ parentId: null, name: 'A', type: 'directory' });
+    const child = await createOk({ parentId: parent.id, name: 'B', type: 'directory' });
+    const intoChild = await server.request(`${files()}/${parent.id}`, { method: 'PATCH', json: { parentId: child.id } });
+    assert.equal(intoChild.status, 409);
+    const intoSelf = await server.request(`${files()}/${parent.id}`, { method: 'PATCH', json: { parentId: parent.id } });
+    assert.equal(intoSelf.status, 409);
+    const toRoot = await server.request(`${files()}/${child.id}`, { method: 'PATCH', json: { parentId: null } });
+    assert.equal(toRoot.status, 200);
+  });
+
+  it('refuse de mettre un élément dans un fichier', async () => {
+    const file = await createOk({ parentId: null, name: 'notes.txt', type: 'file' });
+    const response = await create({ parentId: file.id, name: 'x', type: 'file' });
+    assert.equal(response.status, 400);
+  });
+
+  it('refuse de supprimer un dossier non vide', async () => {
+    const folder = await createOk({ parentId: null, name: 'Plein', type: 'directory' });
+    const file = await createOk({ parentId: folder.id, name: 'f', type: 'file' });
+    const response = await server.request(`${files()}/${folder.id}`, { method: 'DELETE' });
+    assert.equal(response.status, 409);
+    assert.equal(await errorCode(response), 'NOT_EMPTY');
+    assert.equal((await server.request(`${files()}/${file.id}`, { method: 'DELETE' })).status, 204);
+    assert.equal((await server.request(`${files()}/${folder.id}`, { method: 'DELETE' })).status, 204);
+  });
+
+  it('enregistre les morceaux et les relit', async () => {
+    const file = await createOk({ parentId: null, name: 'gros.bin', type: 'file', status: 'uploading' });
+    const chunks = [{ messageId: M1, size: 10, sha256: 'a'.repeat(64) }];
+    const response = await server.request(`${files()}/${file.id}`, {
+      method: 'PATCH',
+      json: { chunks, size: 10, status: 'complete' },
+    });
+    assert.equal(response.status, 200);
+    const detail = ((await (await server.request(`${files()}/${file.id}`)).json()) as { file: FileDetail }).file;
+    assert.deepEqual(detail.chunks, chunks);
+    assert.equal(detail.status, 'complete');
+    assert.equal(detail.size, 10);
+  });
+
+  it('refuse des morceaux mal formés', async () => {
+    const file = await createOk({ parentId: null, name: 'mauvais.bin', type: 'file' });
+    for (const chunks of [[{ messageId: 'abc' }], [{ messageId: M1, size: -1 }], 'pas un tableau']) {
+      const response = await server.request(`${files()}/${file.id}`, { method: 'PATCH', json: { chunks } });
+      assert.equal(response.status, 400);
+    }
+  });
+
+  it("rapatrie les données indexées sous l'ancien domaine discordapp.com", async () => {
+    const isolated = await startServer();
+    try {
+      await isolated.login();
+      const legacyId = createHash('sha256')
+        .update(`https://discordapp.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}`)
+        .digest('hex');
+      isolated.db
+        .prepare("INSERT INTO files (user_id, parent_id, name, type, created_at, updated_at) VALUES (?, NULL, 'ancien.txt', 'file', 'x', 'x')")
+        .run(legacyId);
+      const id = await createDrive(isolated);
+      const list = ((await (await isolated.request(`/api/drives/${id}/files`)).json()) as { files: FileEntry[] }).files;
+      assert.deepEqual(
+        list.map((entry) => entry.name),
+        ['ancien.txt'],
+      );
+    } finally {
+      await isolated.close();
+    }
+  });
+});

@@ -1,23 +1,32 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+# Dépendances
+node_modules/
 
-# dependencies
-/node_modules
-/.pnp
-.pnp.js
+# Builds et artefacts
+dist/
+*.tsbuildinfo
+coverage/
+*.zip
 
-# testing
-/coverage
+# Données locales (base SQLite, secret de session généré) — ne jamais commiter
+data/
+*.db
+*.db-shm
+*.db-wal
+session-secret
 
-# production
-/build
+# Secrets et configuration locale
+.env
+.env.*
+!.env.example
 
-# misc
-.DS_Store
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+# Configuration locale des outils (aperçus, éditeurs)
+.claude/
 
+# Journaux et fichiers système
 npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
+*.log
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

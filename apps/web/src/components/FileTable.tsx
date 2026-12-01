@@ -1,0 +1,204 @@
+import { useEffect, useId, useRef } from 'react';
+import type { FileEntry } from '@disbox/shared';
+import { categoryOf, splitName } from '../lib/files.ts';
+import { formatBytes, formatDate, formatPercent } from '../lib/format.ts';
+import { folderHref, isPlainClick } from '../lib/navigation.ts';
+import type { SortDirection, SortKey } from '../lib/tree.ts';
+import type { Transfer } from '../transfers/store.ts';
+import { Icon } from './Icon.tsx';
+
+export interface RowActions {
+  readonly open: (entry: FileEntry) => void;
+  readonly download: (entry: FileEntry) => void;
+  readonly rename: (entry: FileEntry) => void;
+  readonly move: (entry: FileEntry) => void;
+  readonly remove: (entry: FileEntry) => void;
+  readonly resume: (entry: FileEntry) => void;
+}
+
+interface FileTableProps {
+  readonly caption: string;
+  readonly entries: readonly FileEntry[];
+  /** Emplacement de chaque élément, affiché en mode recherche. */
+  readonly locationOf?: (entry: FileEntry) => string;
+  readonly sort: { readonly key: SortKey; readonly direction: SortDirection };
+  readonly onSort: (key: SortKey) => void;
+  readonly selection: ReadonlySet<number>;
+  readonly onSelect: (id: number, selected: boolean) => void;
+  readonly onSelectAll: (selected: boolean) => void;
+  readonly transfers: ReadonlyMap<number, Transfer>;
+  readonly actions: RowActions;
+}
+
+function FileName({ name }: { name: string }) {
+  const { base, extension } = splitName(name);
+  // L'extension reste visible quand le nom est tronqué ; le nom complet reste le nom accessible.
+  return (
+    <span className="filename" title={name}>
+      <span className="filename-base">{base}</span>
+      {extension}
+    </span>
+  );
+}
+
+function SortHeader({ label, column, sort, onSort }: { label: string; column: SortKey; sort: FileTableProps['sort']; onSort: (key: SortKey) => void }) {
+  return (
+    <th scope="col" aria-sort={sort.key === column ? sort.direction : undefined}>
+      <button type="button" className="sort-button" onClick={() => onSort(column)}>
+        {label}
+        <Icon name="sort" className="sort-icon" />
+      </button>
+    </th>
+  );
+}
+
+function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
+  entry: FileEntry;
+  locationOf: FileTableProps['locationOf'];
+  selected: boolean;
+  onSelect: FileTableProps['onSelect'];
+  transfer: Transfer | undefined;
+  actions: RowActions;
+}) {
+  const busy = transfer !== undefined && (transfer.status === 'running' || transfer.status === 'queued');
+  const isFolder = entry.type === 'directory';
+  const quoted = `« ${entry.name} »`;
+  return (
+    <tr data-status={entry.status} aria-busy={busy || undefined}>
+      <td className="col-select">
+        <input
+          type="checkbox"
+          checked={selected}
+          aria-label={`Sélectionner ${quoted}`}
+          onChange={(event) => onSelect(entry.id, event.target.checked)}
+        />
+      </td>
+      <th scope="row" className="col-name">
+        <div className="name-cell">
+        {isFolder ? (
+          <a
+            className="entry-link"
+            href={folderHref(entry.id)}
+            onClick={(event) => {
+              if (isPlainClick(event)) {
+                event.preventDefault();
+                actions.open(entry);
+              }
+            }}
+          >
+            <Icon name="folder" className="entry-icon folder" />
+            <FileName name={entry.name} />
+          </a>
+        ) : (
+          <span className="entry-link">
+            <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
+            <FileName name={entry.name} />
+          </span>
+        )}
+        {busy && transfer ? (
+          <span className="badge badge-progress">
+            {transfer.status === 'queued' ? 'En attente' : formatPercent(transfer.done, transfer.total)}
+          </span>
+        ) : entry.status === 'uploading' ? (
+          <span className="badge badge-warning">Envoi interrompu</span>
+        ) : entry.status === 'deleting' ? (
+          <span className="badge badge-warning">Suppression interrompue</span>
+        ) : null}
+        </div>
+      </th>
+      {locationOf && (
+        <td className="col-location" data-label="Emplacement">
+          <span className="truncate">{locationOf(entry)}</span>
+        </td>
+      )}
+      <td className="col-size" data-label="Taille">
+        {isFolder ? '—' : formatBytes(entry.size)}
+      </td>
+      <td className="col-date" data-label="Modifié le">
+        <time dateTime={entry.updatedAt}>{formatDate(entry.updatedAt)}</time>
+      </td>
+      <td className="col-actions">
+        <div className="row-actions">
+          {entry.status === 'complete' && !isFolder && (
+            <button type="button" className="icon-button" aria-label={`Télécharger ${quoted}`} title="Télécharger" onClick={() => actions.download(entry)}>
+              <Icon name="download" />
+            </button>
+          )}
+          {entry.status === 'uploading' && !busy && (
+            <button type="button" className="icon-button" aria-label={`Reprendre l’envoi de ${quoted}`} title="Reprendre l’envoi" onClick={() => actions.resume(entry)}>
+              <Icon name="resume" />
+            </button>
+          )}
+          {entry.status === 'complete' && (
+            <>
+              <button type="button" className="icon-button" aria-label={`Renommer ${quoted}`} title="Renommer" onClick={() => actions.rename(entry)} disabled={busy}>
+                <Icon name="rename" />
+              </button>
+              <button type="button" className="icon-button" aria-label={`Déplacer ${quoted}`} title="Déplacer" onClick={() => actions.move(entry)} disabled={busy}>
+                <Icon name="move" />
+              </button>
+            </>
+          )}
+          <button type="button" className="icon-button danger" aria-label={`Supprimer ${quoted}`} title="Supprimer" onClick={() => actions.remove(entry)} disabled={busy}>
+            <Icon name="trash" />
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+export function FileTable({ caption, entries, locationOf, sort, onSort, selection, onSelect, onSelectAll, transfers, actions }: FileTableProps) {
+  const captionId = useId();
+  const allRef = useRef<HTMLInputElement>(null);
+  const selectedCount = entries.filter((entry) => selection.has(entry.id)).length;
+
+  useEffect(() => {
+    if (allRef.current) {
+      allRef.current.indeterminate = selectedCount > 0 && selectedCount < entries.length;
+    }
+  }, [selectedCount, entries.length]);
+
+  return (
+    <div className="table-region" role="region" aria-labelledby={captionId} tabIndex={0}>
+      <table className={locationOf ? 'files with-location' : 'files'}>
+        <caption id={captionId} className="visually-hidden">
+          {caption}
+        </caption>
+        <thead>
+          <tr>
+            <th scope="col" className="col-select">
+              <input
+                ref={allRef}
+                type="checkbox"
+                aria-label="Tout sélectionner"
+                checked={entries.length > 0 && selectedCount === entries.length}
+                onChange={(event) => onSelectAll(event.target.checked)}
+              />
+            </th>
+            <SortHeader label="Nom" column="name" sort={sort} onSort={onSort} />
+            {locationOf && <th scope="col">Emplacement</th>}
+            <SortHeader label="Taille" column="size" sort={sort} onSort={onSort} />
+            <SortHeader label="Modifié le" column="updatedAt" sort={sort} onSort={onSort} />
+            <th scope="col" className="col-actions">
+              <span className="visually-hidden">Actions</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {entries.map((entry) => (
+            <Row
+              key={entry.id}
+              entry={entry}
+              locationOf={locationOf}
+              selected={selection.has(entry.id)}
+              onSelect={onSelect}
+              transfer={transfers.get(entry.id)}
+              actions={actions}
+            />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}

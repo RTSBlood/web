@@ -1,0 +1,112 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { driveIdFor, legacyWebhookUrl, parseWebhookUrl, type DriveSummary, type Webhook } from '@disbox/shared';
+import { HttpError, validationError } from './errors.ts';
+import type { FilesRepo } from './files-repo.ts';
+import { asBody, readChunkSize, readDriveName } from './validate.ts';
+
+interface DriveRow {
+  readonly id: string;
+  readonly name: string;
+  readonly webhook_url: string;
+  readonly chunk_size: number | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+function toSummary(row: DriveRow): DriveSummary {
+  return {
+    id: row.id,
+    name: row.name,
+    chunkSize: row.chunk_size,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/** Disques configurés : un disque = un webhook Discord. L'URL du webhook ne sort que via `webhookOf`. */
+export class DrivesRepo {
+  readonly #db: DatabaseSync;
+  readonly #files: FilesRepo;
+  readonly #now: () => string;
+
+  constructor(db: DatabaseSync, files: FilesRepo, now: () => string = () => new Date().toISOString()) {
+    this.#db = db;
+    this.#files = files;
+    this.#now = now;
+  }
+
+  list(): DriveSummary[] {
+    const rows = this.#db.prepare('SELECT * FROM drives ORDER BY created_at').all() as unknown as DriveRow[];
+    return rows.map(toSummary);
+  }
+
+  get(id: string): DriveSummary {
+    return toSummary(this.#row(id));
+  }
+
+  webhookOf(id: string): Webhook {
+    const webhook = parseWebhookUrl(this.#row(id).webhook_url);
+    if (!webhook) {
+      throw new HttpError('CONFLICT', 'Le webhook enregistré pour ce disque est invalide.');
+    }
+    return webhook;
+  }
+
+  /** Ajoute un disque, ou renvoie le disque existant pour ce webhook. */
+  async create(input: unknown): Promise<{ drive: DriveSummary; created: boolean }> {
+    const body = asBody(input);
+    const webhook = typeof body.webhookUrl === 'string' ? parseWebhookUrl(body.webhookUrl) : null;
+    if (!webhook) {
+      throw validationError(
+        'URL de webhook Discord invalide. Elle doit ressembler à https://discord.com/api/webhooks/123…/abc…',
+      );
+    }
+    const name = body.name === undefined ? 'Mon Disbox' : readDriveName(body.name);
+    const id = await driveIdFor(webhook.url);
+    const existing = this.#db.prepare('SELECT * FROM drives WHERE id = ?').get(id) as DriveRow | undefined;
+    if (existing) {
+      return { drive: toSummary(existing), created: false };
+    }
+
+    // Disbox d'origine indexait parfois les données sous l'URL discordapp.com : on les rapatrie.
+    const legacyId = await driveIdFor(legacyWebhookUrl(webhook));
+    if (this.#files.count(id) === 0 && this.#files.count(legacyId) > 0) {
+      this.#files.rekey(legacyId, id);
+    }
+
+    const now = this.#now();
+    this.#db
+      .prepare('INSERT INTO drives (id, name, webhook_url, chunk_size, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)')
+      .run(id, name, webhook.url, now, now);
+    return { drive: this.get(id), created: true };
+  }
+
+  update(id: string, input: unknown): DriveSummary {
+    const body = asBody(input);
+    this.#row(id);
+    const now = this.#now();
+    if ('name' in body) {
+      this.#db.prepare('UPDATE drives SET name = ?, updated_at = ? WHERE id = ?').run(readDriveName(body.name), now, id);
+    }
+    if ('chunkSize' in body) {
+      this.#db
+        .prepare('UPDATE drives SET chunk_size = ?, updated_at = ? WHERE id = ?')
+        .run(readChunkSize(body.chunkSize), now, id);
+    }
+    return this.get(id);
+  }
+
+  /** Retire le disque de la liste ; ses métadonnées restent pour pouvoir le réajouter plus tard. */
+  remove(id: string): void {
+    this.#row(id);
+    this.#db.prepare('DELETE FROM drives WHERE id = ?').run(id);
+  }
+
+  #row(id: string): DriveRow {
+    const row = this.#db.prepare('SELECT * FROM drives WHERE id = ?').get(id) as DriveRow | undefined;
+    if (!row) {
+      throw new HttpError('NOT_FOUND', 'Disque introuvable.');
+    }
+    return row;
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@disbox/shared",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Code partagé : contrat d'API, client Discord, formats de données.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

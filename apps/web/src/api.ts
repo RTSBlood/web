@@ -1,0 +1,100 @@
+import type {
+  ApiErrorBody,
+  CreateFileBody,
+  DriveSummary,
+  FileDetail,
+  FileEntry,
+  ServerConfig,
+  UpdateDriveBody,
+  UpdateFileBody,
+} from '@disbox/shared';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let onSessionLost: (() => void) | undefined;
+
+/** Appelé quand le serveur signale une session expirée, pour réafficher la connexion. */
+export function setSessionLostHandler(handler: (() => void) | undefined): void {
+  onSessionLost = handler;
+}
+
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      headers: body === undefined ? {} : { 'content-type': 'application/json' },
+      body: body === undefined ? null : JSON.stringify(body),
+      credentials: 'same-origin',
+      signal: signal ?? null,
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+    throw new ApiError(0, 'NETWORK', 'Impossible de joindre le serveur Disbox. Vérifiez qu’il est démarré.', {
+      cause: error,
+    });
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const data: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = (data as ApiErrorBody | null)?.error;
+    if (error?.code === 'UNAUTHENTICATED') {
+      onSessionLost?.();
+    }
+    throw new ApiError(response.status, error?.code ?? 'INTERNAL', error?.message ?? `Erreur du serveur (${response.status}).`);
+  }
+  return data as T;
+}
+
+const drivePath = (driveId: string): string => `/drives/${driveId}`;
+const filePath = (driveId: string, id: number): string => `${drivePath(driveId)}/files/${id}`;
+
+export const api = {
+  session: () => request<{ authenticated: boolean }>('GET', '/session'),
+  login: (password: string) => request<void>('POST', '/session', { password }),
+  logout: () => request<void>('DELETE', '/session'),
+  config: () => request<ServerConfig>('GET', '/config'),
+
+  drives: async () => (await request<{ drives: DriveSummary[] }>('GET', '/drives')).drives,
+  createDrive: async (webhookUrl: string, name: string) =>
+    (await request<{ drive: DriveSummary }>('POST', '/drives', { webhookUrl, name })).drive,
+  updateDrive: async (driveId: string, body: UpdateDriveBody) =>
+    (await request<{ drive: DriveSummary }>('PATCH', drivePath(driveId), body)).drive,
+  removeDrive: (driveId: string) => request<void>('DELETE', drivePath(driveId)),
+  webhookUrl: async (driveId: string) =>
+    (await request<{ webhookUrl: string }>('GET', `${drivePath(driveId)}/credentials`)).webhookUrl,
+
+  files: async (driveId: string, signal?: AbortSignal) =>
+    (await request<{ files: FileEntry[] }>('GET', `${drivePath(driveId)}/files`, undefined, signal)).files,
+  file: async (driveId: string, id: number) => (await request<{ file: FileDetail }>('GET', filePath(driveId, id))).file,
+  createFile: async (driveId: string, body: CreateFileBody) =>
+    (await request<{ file: FileEntry }>('POST', `${drivePath(driveId)}/files`, body)).file,
+  updateFile: async (driveId: string, id: number, body: UpdateFileBody) =>
+    (await request<{ file: FileEntry }>('PATCH', filePath(driveId, id), body)).file,
+  deleteFile: (driveId: string, id: number) => request<void>('DELETE', filePath(driveId, id)),
+
+  downloadUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/download`,
+};
+
+export type Api = typeof api;
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.name === 'AbortError') {
+    return 'Opération annulée.';
+  }
+  return error instanceof Error ? error.message : 'Erreur inconnue.';
+}

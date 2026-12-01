@@ -1,0 +1,28 @@
+# Démarrage : cp .env.example .env (puis renseignez DISBOX_PASSWORD), puis docker compose up -d --build
+services:
+  disbox:
+    build: .
+    image: disbox:local
+    container_name: disbox
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Valeurs imposées à l'intérieur du conteneur ; l'exposition se règle avec DISBOX_BIND/DISBOX_PORT.
+      HOST: 0.0.0.0
+      PORT: 8080
+      DISBOX_DATA_DIR: /data
+    ports:
+      # Par défaut, accessible uniquement depuis cette machine (127.0.0.1).
+      - "${DISBOX_BIND:-127.0.0.1}:${DISBOX_PORT:-8080}:8080"
+    volumes:
+      - disbox-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  disbox-data:

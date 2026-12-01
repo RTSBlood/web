@@ -1,0 +1,14 @@
+{
+  "name": "@disbox/extension",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Extension facultative : accès direct au CDN Discord pour l'interface Disbox.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.9"
+  }
+}

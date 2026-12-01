@@ -1,0 +1,152 @@
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#ffffff, #171a21);
+  --surface-2: light-dark(#eef0f6, #222631);
+  --border: light-dark(#767c8c, #8a91a1);
+  --text: light-dark(#1b1f29, #e8eaf0);
+  --muted: light-dark(#545b6b, #a6adbb);
+  --accent: light-dark(#4f46e5, #6366f1);
+  --danger: light-dark(#b42318, #fda29b);
+  accent-color: var(--accent);
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  line-height: 1.5;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.page {
+  display: grid;
+  gap: 1rem;
+  max-inline-size: 42rem;
+  margin-inline: auto;
+  padding: 2rem 1rem;
+}
+
+.popup main {
+  display: grid;
+  gap: 0.75rem;
+  inline-size: 22rem;
+  padding: 1rem;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: 1.4rem;
+}
+
+h2 {
+  margin-block-end: 0.5rem;
+  font-size: 1.05rem;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+code {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--surface-2);
+}
+
+label {
+  display: block;
+  margin-block: 1rem 0.25rem;
+  font-weight: 600;
+}
+
+.row {
+  display: flex;
+  gap: 0.5rem;
+  margin-block-start: 0.5rem;
+}
+
+input {
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-size: max(1rem, 1em);
+
+  &[aria-invalid='true'] {
+    border-color: var(--danger);
+  }
+}
+
+button {
+  min-block-size: 2.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button[type='submit'] {
+  border-color: transparent;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.error {
+  margin-block-start: 0.5rem;
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.origins {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  & li {
+    display: flex;
+    gap: 0.75rem;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+  }
+
+  &.compact li {
+    padding: 0.3rem 0.6rem;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 0.85rem;
+  }
+
+  &:empty {
+    display: none;
+  }
+}

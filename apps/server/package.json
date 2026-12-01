@@ -1,0 +1,25 @@
+{
+  "name": "@disbox/server",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Serveur Disbox : métadonnées, authentification, téléchargements en flux et interface web.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": ">=24.11"
+  },
+  "scripts": {
+    "dev": "node --disable-warning=ExperimentalWarning --watch src/index.ts",
+    "start": "node --disable-warning=ExperimentalWarning src/index.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json",
+    "import:upstream": "node --disable-warning=ExperimentalWarning src/cli/import-upstream.ts"
+  },
+  "dependencies": {
+    "@disbox/shared": "*",
+    "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6"
+  }
+}

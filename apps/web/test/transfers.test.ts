@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { DiscordError, MIB, type DiscordMessage, type DiscordWebhookClient, type FileEntry } from '@disbox/shared';
+import type { Api } from '../src/api.ts';
+import { fromFileList, safeName } from '../src/transfers/plan.ts';
+import { TransferStore, type TaskContext, type Transfer } from '../src/transfers/store.ts';
+import { uploadFile, type UploadDeps } from '../src/transfers/upload.ts';
+
+function deferred() {
+  return Promise.withResolvers<void>();
+}
+
+/** Serveur et webhook factices : `send` décide du sort de chaque morceau (0, 1, 2…). */
+function uploadHarness(send: (index: number) => Promise<DiscordMessage>) {
+  const entry = { id: 7 } as FileEntry;
+  const calls = { updates: 0, deletedFiles: [] as number[] };
+  let sent = 0;
+  const api = {
+    createFile: () => Promise.resolve(entry),
+    updateFile: () => {
+      calls.updates += 1;
+      return Promise.resolve(entry);
+    },
+    deleteFile: (_driveId: string, id: number) => {
+      calls.deletedFiles.push(id);
+      return Promise.resolve();
+    },
+  } as unknown as Api;
+  const client = {
+    sendFile: () => send(sent++),
+    deleteMessage: () => Promise.resolve(),
+  } as unknown as DiscordWebhookClient;
+  const deps: UploadDeps = {
+    api,
+    driveId: 'disque',
+    client: () => Promise.resolve(client),
+    chunkSize: () => MIB,
+    learnChunkSize: () => Promise.resolve(),
+  };
+  const context: TaskContext = { signal: new AbortController().signal, progress() {}, note() {}, bindFile() {} };
+  const file = new File([new Uint8Array(2 * MIB + 10)], 'archive.bin');
+  const target = { parentId: null, name: file.name, taken: new Set<string>() };
+  return { calls, run: () => uploadFile(deps, file, target, context) };
+}
+
+function chunkMessage(id: string, size: number): DiscordMessage {
+  return { id, attachments: [{ id, filename: id, size, url: `https://cdn.discordapp.com/attachments/1/2/${id}` }] };
+}
+
+describe('file des transferts', () => {
+  it('exécute les envois un par un, dans l’ordre', async () => {
+    const store = new TransferStore();
+    const log: string[] = [];
+    const first = deferred();
+    const settled: Transfer[] = [];
+    store.onSettled((transfer) => settled.push(transfer));
+    store.enqueue('upload', 'a', async () => {
+      log.push('a:début');
+      await first.promise;
+      log.push('a:fin');
+      return 'a ok';
+    });
+    store.enqueue('upload', 'b', () => {
+      log.push('b:début');
+      return Promise.resolve('b ok');
+    });
+    await Promise.resolve();
+    assert.deepEqual(log, ['a:début']);
+    first.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(log, ['a:début', 'a:fin', 'b:début']);
+    assert.deepEqual(settled.map((transfer) => [transfer.label, transfer.status, transfer.detail]), [
+      ['a', 'done', 'a ok'],
+      ['b', 'done', 'b ok'],
+    ]);
+  });
+
+  it('lance les téléchargements sans attendre la file', async () => {
+    const store = new TransferStore();
+    const blocker = deferred();
+    let downloadStarted = false;
+    store.enqueue('upload', 'envoi', async () => {
+      await blocker.promise;
+      return 'ok';
+    });
+    store.enqueue('download', 'téléchargement', () => {
+      downloadStarted = true;
+      return Promise.resolve('ok');
+    });
+    await Promise.resolve();
+    assert.ok(downloadStarted);
+    blocker.resolve();
+  });
+
+  it('annule une tâche en attente ou en cours', async () => {
+    const store = new TransferStore();
+    const running = store.enqueue('upload', 'long', (context) => new Promise<string>((_resolve, reject) => {
+      context.signal.addEventListener('abort', () => reject(context.signal.reason as Error));
+    }));
+    const queued = store.enqueue('upload', 'suivant', () => Promise.resolve('ok'));
+    store.cancel(queued);
+    store.cancel(running);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const statuses = store.getSnapshot().map((transfer) => transfer.status);
+    assert.deepEqual(statuses, ['cancelled', 'cancelled']);
+    assert.ok(!store.hasActiveWork());
+  });
+
+  it('conserve le message d’erreur en français', async () => {
+    const store = new TransferStore();
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      store.enqueue('delete', 'x', () => Promise.reject(new Error('Le webhook Discord est invalide.')));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      console.error = originalError;
+    }
+    const [transfer] = store.getSnapshot();
+    assert.equal(transfer?.status, 'error');
+    assert.equal(transfer?.detail, 'Le webhook Discord est invalide.');
+  });
+});
+
+describe('envoi d’un fichier', () => {
+  it('retire la ligne vide quand aucun morceau n’a pu être envoyé', async () => {
+    const harness = uploadHarness(() => Promise.reject(new DiscordError('invalid-webhook', { status: 404, code: 10015 })));
+    await assert.rejects(harness.run(), (error) => error instanceof DiscordError && error.kind === 'invalid-webhook');
+    assert.deepEqual(harness.calls.deletedFiles, [7]);
+  });
+
+  it('garde l’envoi interrompu dès qu’un morceau est enregistré', async () => {
+    const harness = uploadHarness((index) =>
+      index === 0 ? Promise.resolve(chunkMessage('m0', MIB)) : Promise.reject(new Error('Connexion perdue.')),
+    );
+    await assert.rejects(harness.run(), { message: 'Connexion perdue.' });
+    assert.equal(harness.calls.updates, 1);
+    assert.deepEqual(harness.calls.deletedFiles, []);
+  });
+});
+
+describe('préparation des envois', () => {
+  it('nettoie les noms de fichiers locaux', () => {
+    assert.equal(safeName('  rapport.pdf '), 'rapport.pdf');
+    assert.equal(safeName('a\u0007b.txt'), 'a_b.txt');
+    assert.equal(safeName('..'), 'fichier');
+  });
+
+  it('déduit les dossiers relatifs d’un envoi de dossier', () => {
+    const file = new File(['x'], 'photo.jpg');
+    Object.defineProperty(file, 'webkitRelativePath', { value: 'Vacances/Plage/photo.jpg' });
+    assert.deepEqual(fromFileList([file])[0]?.directories, ['Vacances', 'Plage']);
+    assert.deepEqual(fromFileList([new File(['y'], 'seul.txt')])[0]?.directories, []);
+  });
+});

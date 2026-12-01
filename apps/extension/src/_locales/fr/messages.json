@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Disbox – accès direct au CDN Discord",
+    "description": "Nom de l'extension."
+  },
+  "extDescription": {
+    "message": "Permet à votre interface Disbox auto-hébergée de télécharger vos fichiers directement depuis le CDN de Discord.",
+    "description": "Description affichée dans chrome://extensions."
+  },
+  "actionTitle": {
+    "message": "Disbox",
+    "description": "Info-bulle du bouton de l'extension."
+  }
+}

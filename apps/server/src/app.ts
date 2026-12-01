@@ -1,0 +1,247 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import express, { type ErrorRequestHandler, type Request } from 'express';
+import { APP_VERSION, DiscordError, DiscordWebhookClient, type ServerConfig } from '@disbox/shared';
+import {
+  AttemptLimiter,
+  clearSessionCookies,
+  createSessionToken,
+  passwordMatches,
+  requireSession,
+  sessionTokenOf,
+  setSessionCookie,
+  verifySessionToken,
+} from './auth.ts';
+import type { Config } from './config.ts';
+import { sendFileDownload } from './download.ts';
+import { DrivesRepo } from './drives-repo.ts';
+import { HttpError } from './errors.ts';
+import { FilesRepo } from './files-repo.ts';
+import type { Logger } from './logger.ts';
+import {
+  buildContentSecurityPolicy,
+  fetchMetadataGuard,
+  inlineScriptHashes,
+  requireJsonBody,
+  securityHeaders,
+} from './security.ts';
+import { readPositiveId } from './validate.ts';
+
+export interface AppDeps {
+  readonly config: Config;
+  readonly db: DatabaseSync;
+  readonly logger: Logger;
+  /** Injecté par les tests ; `fetch` global sinon. */
+  readonly fetch?: typeof fetch;
+  readonly now?: () => number;
+}
+
+const DRIVE_ID = /^[0-9a-f]{64}$/;
+
+function isBodyParserError(error: unknown): error is { type: string } {
+  return typeof error === 'object' && error !== null && typeof (error as { type?: unknown }).type === 'string';
+}
+
+function errorHandler(logger: Logger): ErrorRequestHandler {
+  return (error: unknown, req, res, _next) => {
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    let httpError: HttpError;
+    if (error instanceof HttpError) {
+      httpError = error;
+    } else if (error instanceof DiscordError) {
+      httpError = new HttpError('UPSTREAM', error.message, { cause: error });
+    } else if (isBodyParserError(error) && error.type === 'entity.too.large') {
+      httpError = new HttpError('PAYLOAD_TOO_LARGE', 'Requête trop volumineuse.');
+    } else if (isBodyParserError(error) && error.type === 'entity.parse.failed') {
+      httpError = new HttpError('VALIDATION', 'Corps JSON invalide.');
+    } else {
+      logger.error('Erreur interne', { method: req.method, path: req.path, error });
+      httpError = new HttpError('INTERNAL', 'Erreur interne du serveur.');
+    }
+    res.status(httpError.status).json({ error: { code: httpError.code, message: httpError.message } });
+  };
+}
+
+/** Sert l'interface compilée, avec repli sur `index.html` pour les routes du SPA. */
+function mountWebApp(app: express.Express, webDir: string, logger: Logger): void {
+  const indexFile = join(webDir, 'index.html');
+  if (!existsSync(indexFile)) {
+    logger.warn('Interface web non compilée : lancez « npm run build » (ou « npm run dev » pour développer).', {
+      webDir,
+    });
+    app.get('/', (_req, res) => {
+      res
+        .type('text/plain; charset=utf-8')
+        .send('Interface non compilée : lancez « npm run build » puis redémarrez le serveur.');
+    });
+    return;
+  }
+  app.use('/assets', express.static(join(webDir, 'assets'), { immutable: true, maxAge: '1y', index: false, fallthrough: false }));
+  app.use(express.static(webDir, { index: false, maxAge: '1h' }));
+  app.get('/{*path}', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(indexFile);
+  });
+}
+
+export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fetch, now = Date.now }: AppDeps): express.Express {
+  const files = new FilesRepo(db);
+  const drives = new DrivesRepo(db, files);
+  const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
+  const clients = new Map<string, DiscordWebhookClient>();
+
+  const clientFor = (driveId: string): DiscordWebhookClient => {
+    let client = clients.get(driveId);
+    if (!client) {
+      client = new DiscordWebhookClient(drives.webhookOf(driveId), {
+        fetch: fetchImpl,
+        onRetry: (event) => logger.debug('Nouvelle tentative vers Discord', { ...event }),
+      });
+      clients.set(driveId, client);
+    }
+    return client;
+  };
+
+  const driveParam = (req: Request): string => {
+    const id = req.params.driveId;
+    if (typeof id !== 'string' || !DRIVE_ID.test(id)) {
+      throw new HttpError('NOT_FOUND', 'Disque introuvable.');
+    }
+    return id;
+  };
+  const fileParam = (req: Request): number => {
+    const id = readPositiveId(typeof req.params.fileId === 'string' ? req.params.fileId : undefined);
+    if (id === null) {
+      throw new HttpError('NOT_FOUND', 'Fichier ou dossier introuvable.');
+    }
+    return id;
+  };
+
+  const indexFile = join(config.webDir, 'index.html');
+  const scriptHashes = existsSync(indexFile) ? inlineScriptHashes(readFileSync(indexFile, 'utf8')) : [];
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', config.trustProxy);
+  app.use(securityHeaders(buildContentSecurityPolicy(scriptHashes)));
+
+  const api = express.Router();
+  api.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  api.use(fetchMetadataGuard);
+  api.use(requireJsonBody);
+  api.use(express.json({ limit: '512kb' }));
+
+  api.get('/health', (_req, res) => {
+    res.json({ status: 'ok', version: APP_VERSION });
+  });
+
+  api.get('/session', (req, res) => {
+    const token = sessionTokenOf(req);
+    res.json({ authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()) });
+  });
+
+  api.post('/session', (req, res) => {
+    const key = req.ip ?? 'inconnu';
+    const waitMs = loginAttempts.blockedFor(key);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
+    }
+    const password = (req.body as { password?: unknown } | undefined)?.password;
+    if (!passwordMatches(password, config.password)) {
+      loginAttempts.fail(key);
+      logger.warn('Échec de connexion', { ip: key });
+      throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
+    }
+    loginAttempts.reset(key);
+    setSessionCookie(req, res, createSessionToken(config.sessionSecret, now() + config.sessionTtlMs), config.sessionTtlMs);
+    res.status(204).end();
+  });
+
+  api.delete('/session', (_req, res) => {
+    clearSessionCookies(res);
+    res.status(204).end();
+  });
+
+  api.use(requireSession(config.sessionSecret, now));
+
+  api.get('/config', (_req, res) => {
+    const body: ServerConfig = { version: APP_VERSION, defaultChunkSize: config.defaultChunkSize };
+    res.json(body);
+  });
+
+  api.get('/drives', (_req, res) => {
+    res.json({ drives: drives.list() });
+  });
+
+  api.post('/drives', async (req, res) => {
+    const { drive, created } = await drives.create(req.body);
+    if (created) {
+      logger.info('Disque ajouté', { drive: drive.id.slice(0, 12) });
+    }
+    res.status(created ? 201 : 200).json({ drive });
+  });
+
+  api.patch('/drives/:driveId', (req, res) => {
+    res.json({ drive: drives.update(driveParam(req), req.body) });
+  });
+
+  api.delete('/drives/:driveId', (req, res) => {
+    const id = driveParam(req);
+    drives.remove(id);
+    clients.delete(id);
+    res.status(204).end();
+  });
+
+  /** L'interface en a besoin pour envoyer et supprimer les morceaux directement auprès de Discord. */
+  api.get('/drives/:driveId/credentials', (req, res) => {
+    res.json({ webhookUrl: drives.webhookOf(driveParam(req)).url });
+  });
+
+  api.get('/drives/:driveId/files', (req, res) => {
+    const id = driveParam(req);
+    drives.get(id);
+    res.json({ files: files.list(id) });
+  });
+
+  api.post('/drives/:driveId/files', (req, res) => {
+    const id = driveParam(req);
+    drives.get(id);
+    res.status(201).json({ file: files.create(id, req.body) });
+  });
+
+  api.get('/drives/:driveId/files/:fileId', (req, res) => {
+    res.json({ file: files.detail(driveParam(req), fileParam(req)) });
+  });
+
+  api.patch('/drives/:driveId/files/:fileId', (req, res) => {
+    res.json({ file: files.update(driveParam(req), fileParam(req), req.body) });
+  });
+
+  api.delete('/drives/:driveId/files/:fileId', (req, res) => {
+    files.remove(driveParam(req), fileParam(req));
+    res.status(204).end();
+  });
+
+  api.get('/drives/:driveId/files/:fileId/download', async (req, res) => {
+    const driveId = driveParam(req);
+    const file = files.detail(driveId, fileParam(req));
+    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger });
+  });
+
+  api.use(() => {
+    throw new HttpError('NOT_FOUND', 'Ressource introuvable.');
+  });
+
+  app.use('/api', api);
+  mountWebApp(app, config.webDir, logger);
+  app.use(errorHandler(logger));
+  return app;
+}
