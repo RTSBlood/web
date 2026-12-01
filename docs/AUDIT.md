@@ -415,7 +415,7 @@ Chaque constat est corrigé dans le monorepo ; les chemins indiqués sont les pr
 | m10 | `lang="fr"`, manifeste en français, tailles et dates via `Intl` en `fr-FR`. Les messages du serveur et de l'extension sont en français. |
 | m11 | Page marketing, liens amont et Chrome Web Store, `404.html`, `gh-pages` et `fly.toml` retirés. `robots.txt` est fermé, avec `noindex`. |
 | m12 | Journal à niveaux qui masque les jetons de webhook, arrêt propre (SIGINT/SIGTERM), `/api/health`, horodatages fixés par le serveur. |
-| m13 | `LICENSE` AGPL à la racine et `NOTICE.md`. Pour la publication en dépôt public, l'historique importé a été remplacé par un commit unique : aucun code d'origine sans licence (serveur, extension) n'y figure. |
+| m13 | `LICENSE` AGPL à la racine et `NOTICE.md`. Publication en fork public de DisboxApp/web : seul l'historique de l'interface web (AGPL) est conservé ; aucun code d'origine sans licence (serveur, extension) n'y figure. |
 
 ### Guides modern-web-guidance appliqués
 
