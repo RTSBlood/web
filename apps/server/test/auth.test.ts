@@ -98,6 +98,14 @@ describe('API : authentification et en-têtes', () => {
     assert.equal(response.status, 401);
   });
 
+  it('traite un cookie mal encodé comme absent, sans erreur 500', async () => {
+    const headers = { cookie: 'disbox_session=%E0%A4%A' };
+    const state = await server.request('/api/session', { headers });
+    assert.equal(state.status, 200);
+    assert.equal(((await state.json()) as { authenticated: boolean }).authenticated, false);
+    assert.equal((await server.request('/api/drives', { headers })).status, 401);
+  });
+
   it('limite les essais de mot de passe', async () => {
     const isolated = await startServer();
     try {

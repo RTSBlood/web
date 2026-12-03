@@ -1,6 +1,6 @@
 # Audit technique — Disbox (web · extension · server)
 
-*29 novembre 2026 — Phases 1 et 2 du brief `PROMPT.md`, rédigées avant toute modification du code. Le suivi des corrections de la Phase 3 est au [§ 8](#8-suivi-des-corrections-phase-3).*
+*29 novembre 2026 — Phases 1 et 2 du brief `PROMPT.md`, rédigées avant toute modification du code. Le suivi des corrections de la Phase 3 est au [§ 8](#8-suivi-des-corrections-phase-3), la relecture du 3 décembre 2026 au [§ 9](#9-relecture-du-3-décembre-2026).*
 
 | Dépôt | Commit audité | Langage | Licence | Dernière activité |
 |---|---|---|---|---|
@@ -444,6 +444,28 @@ et `js`. `copy-button` n'a plus d'objet, le partage étant retiré.
 
 - **Test de bout en bout avec un vrai webhook :** envoi, téléchargement et reprise. Il couvre aussi le CORS des pièces jointes signées ; en mode automatique, Disbox repasse par le serveur si la lecture directe échoue.
 - **Import depuis l'instance publique** (`import:upstream`) : il n'a pas été testé contre `disbox-server.fly.dev`.
+
+---
+
+## 9. Relecture du 3 décembre 2026
+
+Relecture complète du monorepo (serveur, interface, extension, paquet partagé, Docker). Chaque problème suspecté a d'abord été reproduit ; chaque correctif est couvert par un test qui échoue sur l'ancien code.
+
+| Gravité | Constat | Correctif | Fichiers |
+|---|---|---|---|
+| Majeur | **Fichiers de plus de 32 Gio impossibles à envoyer.** Après chaque morceau, l'interface enregistre la liste complète (~130 octets par morceau). Au-delà de ~4 100 morceaux de 8 Mio, le corps dépassait la limite de 512 Kio : l'envoi échouait en 413 après des heures de transfert, et sa reprise aussi. | Limite portée à 16 Mio une fois la session ouverte (environ 130 000 morceaux, soit 1 Tio à 8 Mio). Avant connexion, seul le corps de `POST /api/session` est lu, limité à 16 Kio. | `apps/server/src/app.ts` |
+| Majeur | **Secret de session vide accepté.** Un fichier `session-secret` vide ou tronqué (écriture interrompue, disque plein) donnait une clé HMAC de 0 octet : n'importe qui pouvait forger un cookie de session valide. | Le secret est régénéré s'il fait moins de 32 octets, avec un avertissement au démarrage. | `apps/server/src/config.ts` |
+| Mineur | **Erreurs 500 sur des requêtes invalides.** Fichier statique absent (onglet resté sur une ancienne version de l'interface), adresse ou cookie de session mal encodés, JSON dans un jeu de caractères non géré : « Erreur interne du serveur » et une erreur dans le journal. Avec un cookie mal encodé, l'interface restait bloquée sur « Serveur injoignable ». | Les erreurs 4xx d'Express gardent leur statut (400, 404, 415…) sans remplir le journal ; un cookie illisible est ignoré. | `apps/server/src/app.ts`, `auth.ts` |
+| Mineur | **Déconnexion sans arrêt des transferts.** La confirmation annonce que les transferts seront interrompus, mais ils continuaient : un téléchargement direct allait jusqu'au bout sans session, puis chaque envoi en attente échouait avec « Session expirée ». | La déconnexion vide la file et annule les transferts en cours. | `apps/web/src/transfers/store.ts`, `App.tsx` |
+| Mineur | **Téléchargement direct sans reprise en cours de lecture.** Seul l'échec de `fetch` était retenté : une coupure pendant la lecture d'un morceau faisait échouer tout le téléchargement, avec un message en anglais (« network error »). | Le morceau est relu (3 tentatives), puis un message en français s'affiche ; les réponses d'erreur du CDN sont libérées. | `apps/web/src/transfers/download.ts` |
+
+**Vérifications :**
+
+- `npm run check` sans erreur : ESLint, TypeScript, 105 tests (35 partagé, 46 serveur, 24 interface) et build ;
+- sondes HTTP avant et après correction (statuts, journal, tailles de liste de morceaux) ;
+- navigateur : connexion, création de dossier et déconnexion, sans erreur dans la console ni dans le journal du serveur.
+
+**Non corrigé, à savoir :** la liste complète des morceaux est renvoyée après chaque morceau envoyé, donc le volume de métadonnées croît avec le carré du nombre de morceaux (environ 10 Go échangés avec le serveur pour un fichier de 100 Gio). Un enregistrement incrémental demanderait de changer le contrat d'API ; il ne serait utile que pour de très gros fichiers.
 
 ---
 

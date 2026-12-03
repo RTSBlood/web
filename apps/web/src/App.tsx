@@ -128,6 +128,8 @@ export function App() {
             load();
           }}
           onLogout={() => {
+            // Comme l'annonce la confirmation : rien ne continue en arrière-plan sans session.
+            store.cancelAll();
             api
               .logout()
               .catch(() => undefined)

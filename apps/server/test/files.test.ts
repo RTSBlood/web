@@ -112,6 +112,24 @@ describe('API : disques et fichiers', () => {
     assert.equal(detail.size, 10);
   });
 
+  it('enregistre la liste de morceaux d’un fichier de plus de 32 Gio', async () => {
+    const file = await createOk({ parentId: null, name: 'image-disque.iso', type: 'file', status: 'uploading' });
+    // Au-delà d'environ 4 100 morceaux, la liste dépassait l'ancienne limite de 512 Kio du corps JSON.
+    const chunkSize = 8 * 1024 * 1024;
+    const chunks = Array.from({ length: 10_000 }, (_, index) => ({
+      messageId: String(1_300_000_000_000_000_000n + BigInt(index)),
+      size: chunkSize,
+      sha256: 'b'.repeat(64),
+    }));
+    const response = await server.request(`${files()}/${file.id}`, {
+      method: 'PATCH',
+      json: { chunks, size: chunks.length * chunkSize },
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    const detail = ((await (await server.request(`${files()}/${file.id}`)).json()) as { file: FileDetail }).file;
+    assert.equal(detail.chunks.length, chunks.length);
+  });
+
   it('refuse des morceaux mal formés', async () => {
     const file = await createOk({ parentId: null, name: 'mauvais.bin', type: 'file' });
     for (const chunks of [[{ messageId: 'abc' }], [{ messageId: M1, size: -1 }], 'pas un tableau']) {

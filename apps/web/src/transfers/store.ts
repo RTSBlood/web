@@ -77,11 +77,20 @@ export class TransferStore {
     const queued = this.#queue.findIndex((entry) => entry.id === id);
     if (queued >= 0) {
       this.#queue.splice(queued, 1);
-      this.#patch(id, { status: 'cancelled', detail: 'Annulé avant le démarrage.' });
-      this.#notifySettled(id);
+      this.#dropQueued(id);
       return;
     }
     this.#controllers.get(id)?.abort(new DOMException('Opération annulée.', 'AbortError'));
+  }
+
+  /** Arrête tout (déconnexion) : la file est vidée et les transferts en cours sont annulés. */
+  cancelAll(): void {
+    for (const { id } of this.#queue.splice(0)) {
+      this.#dropQueued(id);
+    }
+    for (const controller of this.#controllers.values()) {
+      controller.abort(new DOMException('Opération annulée.', 'AbortError'));
+    }
   }
 
   dismiss(id: number): void {
@@ -149,6 +158,11 @@ export class TransferStore {
       this.#controllers.delete(id);
       this.#notifySettled(id);
     }
+  }
+
+  #dropQueued(id: number): void {
+    this.#patch(id, { status: 'cancelled', detail: 'Annulé avant le démarrage.' });
+    this.#notifySettled(id);
   }
 
   #notifySettled(id: number): void {

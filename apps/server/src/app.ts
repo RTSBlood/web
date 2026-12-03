@@ -39,8 +39,35 @@ export interface AppDeps {
 
 const DRIVE_ID = /^[0-9a-f]{64}$/;
 
-function isBodyParserError(error: unknown): error is { type: string } {
-  return typeof error === 'object' && error !== null && typeof (error as { type?: unknown }).type === 'string';
+/**
+ * Erreurs 4xx levées par Express et ses intergiciels (`http-errors`) : fichier statique absent,
+ * adresse mal encodée, corps JSON invalide, trop gros ou mal encodé… Ce sont des erreurs du client,
+ * pas du serveur : elles gardent leur statut et ne remplissent pas le journal.
+ */
+function clientErrorOf(error: unknown): HttpError | null {
+  if (typeof error !== 'object' || error === null) {
+    return null;
+  }
+  const { status, statusCode, type } = error as { status?: unknown; statusCode?: unknown; type?: unknown };
+  const code = typeof status === 'number' ? status : statusCode;
+  if (typeof code !== 'number' || code < 400 || code >= 500) {
+    return null;
+  }
+  if (type === 'entity.parse.failed') {
+    return new HttpError('VALIDATION', 'Corps JSON invalide.');
+  }
+  switch (code) {
+    case 403:
+      return new HttpError('FORBIDDEN', 'Accès refusé.');
+    case 404:
+      return new HttpError('NOT_FOUND', 'Ressource introuvable.');
+    case 413:
+      return new HttpError('PAYLOAD_TOO_LARGE', 'Requête trop volumineuse.');
+    case 415:
+      return new HttpError('UNSUPPORTED_MEDIA_TYPE', 'Encodage du corps de la requête non pris en charge.');
+    default:
+      return new HttpError('VALIDATION', 'Requête invalide.');
+  }
 }
 
 function errorHandler(logger: Logger): ErrorRequestHandler {
@@ -49,16 +76,15 @@ function errorHandler(logger: Logger): ErrorRequestHandler {
       res.destroy();
       return;
     }
-    let httpError: HttpError;
+    let httpError: HttpError | null;
     if (error instanceof HttpError) {
       httpError = error;
     } else if (error instanceof DiscordError) {
       httpError = new HttpError('UPSTREAM', error.message, { cause: error });
-    } else if (isBodyParserError(error) && error.type === 'entity.too.large') {
-      httpError = new HttpError('PAYLOAD_TOO_LARGE', 'Requête trop volumineuse.');
-    } else if (isBodyParserError(error) && error.type === 'entity.parse.failed') {
-      httpError = new HttpError('VALIDATION', 'Corps JSON invalide.');
     } else {
+      httpError = clientErrorOf(error);
+    }
+    if (httpError === null) {
       logger.error('Erreur interne', { method: req.method, path: req.path, error });
       httpError = new HttpError('INTERNAL', 'Erreur interne du serveur.');
     }
@@ -136,7 +162,6 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   });
   api.use(fetchMetadataGuard);
   api.use(requireJsonBody);
-  api.use(express.json({ limit: '512kb' }));
 
   api.get('/health', (_req, res) => {
     res.json({ status: 'ok', version: APP_VERSION });
@@ -147,7 +172,8 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
     res.json({ authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()) });
   });
 
-  api.post('/session', (req, res) => {
+  // Sans session, seul le petit corps de la connexion est lu.
+  api.post('/session', express.json({ limit: '16kb' }), (req, res) => {
     const key = req.ip ?? 'inconnu';
     const waitMs = loginAttempts.blockedFor(key);
     if (waitMs > 0) {
@@ -171,6 +197,9 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   });
 
   api.use(requireSession(config.sessionSecret, now));
+  // Après chaque morceau, l'interface renvoie la liste complète (~130 octets par morceau) : 16 Mio
+  // couvrent environ 130 000 morceaux, soit 1 Tio avec des morceaux de 8 Mio (512 Kio bloquaient à 32 Gio).
+  api.use(express.json({ limit: '16mb' }));
 
   api.get('/config', (_req, res) => {
     const body: ServerConfig = { version: APP_VERSION, defaultChunkSize: config.defaultChunkSize };

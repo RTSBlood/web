@@ -122,12 +122,25 @@ async function copyDirect(deps: DownloadDeps, file: FileDetail, writable: FileSy
         continue;
       }
       if (!response.ok) {
+        await response.body?.cancel();
         if (attempt >= 3) {
           throw new Error(`Le CDN Discord a répondu ${response.status} pour le morceau ${index + 1}.`);
         }
         continue;
       }
-      bytes = await readExactly(response, size, (count) => context.progress(written + count, file.size));
+      try {
+        bytes = await readExactly(response, size, (count) => context.progress(written + count, file.size));
+      } catch (error) {
+        // Connexion coupée en pleine lecture : le morceau est relu en entier, comme après un échec de `fetch`.
+        if (context.signal.aborted) {
+          throw error;
+        }
+        if (attempt >= 3) {
+          throw error instanceof TypeError
+            ? new Error(`Lecture du morceau ${index + 1} interrompue : vérifiez votre connexion.`, { cause: error })
+            : error;
+        }
+      }
     }
     if (chunk.sha256 && (await sha256Hex(bytes)) !== chunk.sha256) {
       throw new Error(`Empreinte SHA-256 invalide pour le morceau ${index + 1} : fichier altéré.`);
