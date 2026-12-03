@@ -42,10 +42,10 @@ export interface TestServer {
   close(): Promise<void>;
 }
 
-export async function startServer(options: { fetch?: typeof fetch } = {}): Promise<TestServer> {
+export async function startServer(options: { fetch?: typeof fetch; config?: Partial<Config> } = {}): Promise<TestServer> {
   const db = openDatabase(':memory:');
   const app = createApp({
-    config: testConfig(),
+    config: testConfig(options.config),
     db,
     logger: silentLogger,
     ...(options.fetch ? { fetch: options.fetch } : {}),

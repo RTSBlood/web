@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { DiscordError, MIB, type DiscordMessage, type DiscordWebhookClient, type FileEntry } from '@disbox/shared';
+import {
+  DiscordError,
+  MIB,
+  sha256Hex,
+  type DiscordMessage,
+  type DiscordWebhookClient,
+  type FileDetail,
+  type FileEntry,
+} from '@disbox/shared';
 import type { Api } from '../src/api.ts';
+import { downloadToHandle } from '../src/transfers/download.ts';
 import { fromFileList, safeName } from '../src/transfers/plan.ts';
 import { TransferStore, type TaskContext, type Transfer } from '../src/transfers/store.ts';
 import { uploadFile, type UploadDeps } from '../src/transfers/upload.ts';
@@ -106,6 +115,29 @@ describe('file des transferts', () => {
     assert.ok(!store.hasActiveWork());
   });
 
+  it('arrête tout à la déconnexion : file vidée, transferts en cours annulés', async () => {
+    const store = new TransferStore();
+    const untilAborted = (context: TaskContext) =>
+      new Promise<string>((_resolve, reject) => {
+        context.signal.addEventListener('abort', () => reject(context.signal.reason as Error));
+      });
+    let queuedRan = false;
+    store.enqueue('upload', 'envoi', untilAborted);
+    store.enqueue('download', 'téléchargement', untilAborted);
+    store.enqueue('delete', 'suppression', () => {
+      queuedRan = true;
+      return Promise.resolve('ok');
+    });
+    store.cancelAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(
+      store.getSnapshot().map((transfer) => transfer.status),
+      ['cancelled', 'cancelled', 'cancelled'],
+    );
+    assert.ok(!queuedRan);
+    assert.ok(!store.hasActiveWork());
+  });
+
   it('conserve le message d’erreur en français', async () => {
     const store = new TransferStore();
     const originalError = console.error;
@@ -136,6 +168,67 @@ describe('envoi d’un fichier', () => {
     await assert.rejects(harness.run(), { message: 'Connexion perdue.' });
     assert.equal(harness.calls.updates, 1);
     assert.deepEqual(harness.calls.deletedFiles, []);
+  });
+});
+
+/** Réponse du CDN servie par morceaux ; `cut` simule une connexion coupée après le dernier morceau. */
+function streamed(parts: readonly Uint8Array[], cut: boolean): Response {
+  let index = 0;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const part = parts[index++];
+        if (part) {
+          controller.enqueue(part);
+        } else if (cut) {
+          controller.error(new TypeError('network error'));
+        } else {
+          controller.close();
+        }
+      },
+    }),
+  );
+}
+
+describe('téléchargement direct depuis le CDN', () => {
+  it('relit un morceau dont la lecture a été coupée en cours de route', async () => {
+    const data = Uint8Array.from({ length: 64 }, (_, index) => index);
+    const messageId = '111111111111111111';
+    const detail = {
+      id: 3,
+      name: 'photo.jpg',
+      size: data.length,
+      chunks: [{ messageId, size: data.length, sha256: await sha256Hex(data) }],
+    } as unknown as FileDetail;
+    const api = { file: () => Promise.resolve(detail) } as unknown as Api;
+    const client = { getMessage: () => Promise.resolve(chunkMessage(messageId, data.length)) } as unknown as DiscordWebhookClient;
+    const written: Uint8Array[] = [];
+    const writable = {
+      write: (bytes: Uint8Array) => {
+        written.push(bytes);
+        return Promise.resolve();
+      },
+      close: () => Promise.resolve(),
+      abort: () => Promise.resolve(),
+    };
+    const handle = { createWritable: () => Promise.resolve(writable) } as unknown as FileSystemFileHandle;
+    const context: TaskContext = { signal: new AbortController().signal, progress() {}, note() {}, bindFile() {} };
+
+    let requests = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      requests += 1;
+      const head = data.slice(0, 20);
+      return Promise.resolve(requests === 1 ? streamed([head], true) : streamed([head, data.slice(20)], false));
+    };
+    try {
+      const route = await downloadToHandle({ api, driveId: 'disque', client: () => Promise.resolve(client) }, detail, handle, context);
+      assert.equal(route, 'direct');
+      assert.equal(requests, 2);
+      assert.deepEqual(Buffer.concat(written), Buffer.from(data));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

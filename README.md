@@ -159,6 +159,7 @@ L'extension ne collecte ni ne transmet aucune donnée.
 
 - Les morceaux d'un fichier sont envoyés les uns après les autres : le débit dépend de votre connexion et des
   limites de Discord (Disbox les respecte et réessaie automatiquement).
+- Un fichier peut compter environ 130 000 morceaux, soit 1 Tio avec des morceaux de 8 Mio.
 - Le partage de liens publics de Disbox d'origine a été retiré : ses liens expiraient au bout de 24 h.
 - L'écriture directe sur le disque pendant un téléchargement suivi dans Disbox nécessite Chrome ou Edge ;
   ailleurs, le gestionnaire de téléchargements du navigateur prend le relais.

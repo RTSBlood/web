@@ -76,8 +76,10 @@ function readTrustProxy(raw: string | undefined, problems: string[]): boolean | 
   return false;
 }
 
+const SESSION_SECRET_BYTES = 32;
+
 /** Secret fourni par l'environnement, sinon généré une fois et conservé dans le dossier de données. */
-function readSessionSecret(raw: string | undefined, dataDir: string, problems: string[]): Buffer {
+function readSessionSecret(raw: string | undefined, dataDir: string, problems: string[], warnings: string[]): Buffer {
   if (raw !== undefined && raw.trim() !== '') {
     if (raw.length < 32) {
       problems.push('DISBOX_SESSION_SECRET doit contenir au moins 32 caractères (laissez-le vide pour en générer un).');
@@ -86,9 +88,15 @@ function readSessionSecret(raw: string | undefined, dataDir: string, problems: s
   }
   const path = join(dataDir, 'session-secret');
   if (existsSync(path)) {
-    return Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url');
+    const stored = Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url');
+    if (stored.length >= SESSION_SECRET_BYTES) {
+      return stored;
+    }
+    // Un fichier vide ou tronqué (écriture interrompue, disque plein) donnerait une clé HMAC
+    // triviale, donc des sessions falsifiables : on en génère une nouvelle.
+    warnings.push('Le secret de session enregistré était vide ou tronqué : un nouveau a été généré (reconnexion nécessaire).');
   }
-  const secret = randomBytes(32);
+  const secret = randomBytes(SESSION_SECRET_BYTES);
   writeFileSync(path, secret.toString('base64url'), { mode: 0o600 });
   return secret;
 }
@@ -132,7 +140,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   mkdirSync(dataDir, { recursive: true });
-  const sessionSecret = readSessionSecret(env.DISBOX_SESSION_SECRET, dataDir, problems);
+  const sessionSecret = readSessionSecret(env.DISBOX_SESSION_SECRET, dataDir, problems, warnings);
   if (problems.length > 0) {
     throw new ConfigError(problems);
   }
