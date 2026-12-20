@@ -16,6 +16,7 @@ import { Breadcrumbs } from '../components/Breadcrumbs.tsx';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { FileTable, type RowActions } from '../components/FileTable.tsx';
 import { FolderExistsDialog } from '../components/FolderExistsDialog.tsx';
+import { PickDestinationDialog } from '../components/PickDestinationDialog.tsx';
 import { PreviewDialog } from '../components/PreviewDialog.tsx';
 import { Icon, Logo } from '../components/Icon.tsx';
 import { MoveDialog } from '../components/MoveDialog.tsx';
@@ -26,7 +27,7 @@ import { TrashView } from '../components/TrashView.tsx';
 import { Spinner } from '../components/Spinner.tsx';
 import { countLabel, formatDuration } from '../lib/format.ts';
 import { pushFolder, pushTrash, readFolderFromUrl, readTrashFromUrl, replaceFolder } from '../lib/navigation.ts';
-import { readDownloadMode, readFolderDownloadMode, readUploadConcurrency } from '../lib/storage.ts';
+import { readDownloadMode, readFolderDownloadMode, readFolderPicked, readUploadConcurrency, writeFolderPicked } from '../lib/storage.ts';
 import {
   ancestorsOf,
   buildTree,
@@ -64,6 +65,7 @@ type DialogState =
   | { readonly kind: 'remove-drive' }
   | { readonly kind: 'logout' }
   | { readonly kind: 'preview'; readonly id: number }
+  | { readonly kind: 'pick-destination'; readonly name: string; readonly entries: readonly FileEntry[] }
   | {
       readonly kind: 'folder-exists';
       readonly parent: FileSystemDirectoryHandle;
@@ -327,42 +329,9 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
     [store, tree, drive.id, getClient],
   );
 
-  /**
-   * Dossiers et sélections : arborescence recréée si le navigateur le permet (et si le réglage
-   * le demande), sinon archive ZIP écrite en flux par le serveur.
-   */
-  const downloadMany = useCallback(
-    (entries: readonly FileEntry[], baseName?: string) => {
-      const [first] = entries;
-      if (!first) {
-        return;
-      }
-      const name = baseName ?? (entries.length === 1 ? localFileName(first.name) : `Disbox-${new Date().toISOString().slice(0, 10)}`);
-      if (readFolderDownloadMode() !== 'zip' && canRecreateFolders()) {
-        // Le sélecteur doit s'ouvrir pendant le clic : aucune attente avant cet appel.
-        pickDirectory()
-          .then(async (parent) => {
-            if (!parent) {
-              return;
-            }
-            if (!(await ensureWritable(parent))) {
-              notify('Disbox n’a pas le droit d’écrire dans ce dossier.', 'error');
-              return;
-            }
-            if (await existingDirectory(parent, name)) {
-              const taken = await localNames(parent);
-              let index = 2;
-              while (taken.has(`${name} (${index})`.toLowerCase())) {
-                index += 1;
-              }
-              setDialog({ kind: 'folder-exists', parent, name, alternative: `${name} (${index})`, entries });
-              return;
-            }
-            startFolderDownload(parent, name, entries, false);
-          })
-          .catch((error: unknown) => notify(errorMessage(error), 'error'));
-        return;
-      }
+  /** Archive ZIP écrite en flux par le serveur, enregistrée par le navigateur. */
+  const downloadZip = useCallback(
+    (entries: readonly FileEntry[]) => {
       api
         .createArchive(
           drive.id,
@@ -374,7 +343,62 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         })
         .catch((error: unknown) => notify(errorMessage(error), 'error'));
     },
-    [drive.id, notify, startFolderDownload],
+    [drive.id, notify],
+  );
+
+  /** Ouvre le sélecteur de dossier puis recrée l'arborescence. À appeler pendant un clic. */
+  const pickAndDownload = useCallback(
+    (name: string, entries: readonly FileEntry[]) => {
+      pickDirectory()
+        .then(async (parent) => {
+          if (!parent) {
+            return;
+          }
+          if (!(await ensureWritable(parent))) {
+            notify('Disbox n’a pas le droit d’écrire dans ce dossier.', 'error');
+            return;
+          }
+          writeFolderPicked();
+          if (await existingDirectory(parent, name)) {
+            const taken = await localNames(parent);
+            let index = 2;
+            while (taken.has(`${name} (${index})`.toLowerCase())) {
+              index += 1;
+            }
+            setDialog({ kind: 'folder-exists', parent, name, alternative: `${name} (${index})`, entries });
+            return;
+          }
+          startFolderDownload(parent, name, entries, false);
+        })
+        .catch((error: unknown) => notify(errorMessage(error), 'error'));
+    },
+    [notify, startFolderDownload],
+  );
+
+  /**
+   * Dossiers et sélections : arborescence recréée si le navigateur le permet (et si le réglage
+   * le demande), sinon archive ZIP écrite en flux par le serveur. Avant le tout premier choix de
+   * dossier, une explication : Chrome refuse « Téléchargements » ou le Bureau eux-mêmes.
+   */
+  const downloadMany = useCallback(
+    (entries: readonly FileEntry[], baseName?: string) => {
+      const [first] = entries;
+      if (!first) {
+        return;
+      }
+      const name = baseName ?? (entries.length === 1 ? localFileName(first.name) : `Disbox-${new Date().toISOString().slice(0, 10)}`);
+      if (readFolderDownloadMode() !== 'zip' && canRecreateFolders()) {
+        if (!readFolderPicked()) {
+          setDialog({ kind: 'pick-destination', name, entries });
+          return;
+        }
+        // Le sélecteur doit s'ouvrir pendant le clic : aucune attente avant cet appel.
+        pickAndDownload(name, entries);
+        return;
+      }
+      downloadZip(entries);
+    },
+    [downloadZip, pickAndDownload],
   );
 
   const actions = useMemo<RowActions>(
@@ -802,6 +826,14 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             notify(`${countLabel(dialog.entries.length, 'élément déplacé', 'éléments déplacés')}.`, 'success');
           }}
           onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'pick-destination' && (
+        <PickDestinationDialog
+          name={dialog.name}
+          onPick={() => pickAndDownload(dialog.name, dialog.entries)}
+          onZip={() => downloadZip(dialog.entries)}
+          onClose={() => setDialog((current) => (current?.kind === 'pick-destination' ? null : current))}
         />
       )}
       {dialog?.kind === 'delete' && (

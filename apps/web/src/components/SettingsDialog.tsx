@@ -125,7 +125,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 Automatique
                 <span className="choice-hint">
                   {canRecreateFolders()
-                    ? 'Recrée les dossiers sur votre ordinateur.'
+                    ? 'Recrée les dossiers sur votre ordinateur (voir ci-dessous pour le choix du dossier).'
                     : 'Ce navigateur ne sait pas recréer des dossiers : archive ZIP.'}
                 </span>
               </span>
@@ -141,7 +141,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
               />
               <span>
                 Recréer les dossiers
-                <span className="choice-hint">Chrome et Edge : reprise possible, les fichiers déjà complets sont ignorés.</span>
+                <span className="choice-hint">
+                  Chrome et Edge : reprise possible, les fichiers déjà complets sont ignorés. Choisissez un sous-dossier :
+                  Chrome refuse «&nbsp;Téléchargements&nbsp;», le Bureau ou votre dossier personnel eux-mêmes.
+                </span>
               </span>
             </label>
             <label className="choice">

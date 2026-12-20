@@ -66,3 +66,17 @@ export function readFolderDownloadMode(): FolderDownloadMode {
 export function writeFolderDownloadMode(mode: FolderDownloadMode): void {
   writeSetting(FOLDER_MODE_KEY, mode === 'auto' ? null : mode);
 }
+
+const FOLDER_PICKED_KEY = 'disbox:folder-picked';
+
+/**
+ * Vrai une fois qu'un dossier de destination a été accepté : le navigateur rouvre ensuite son
+ * sélecteur dans le dernier dossier choisi, l'explication préalable devient inutile.
+ */
+export function readFolderPicked(): boolean {
+  return readSetting(FOLDER_PICKED_KEY) === '1';
+}
+
+export function writeFolderPicked(): void {
+  writeSetting(FOLDER_PICKED_KEY, '1');
+}
