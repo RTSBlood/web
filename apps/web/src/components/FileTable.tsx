@@ -27,6 +27,8 @@ interface FileTableProps {
   readonly onSelect: (id: number, selected: boolean) => void;
   readonly onSelectAll: (selected: boolean) => void;
   readonly transfers: ReadonlyMap<number, Transfer>;
+  /** Fichiers signalés abîmés par la dernière vérification d'intégrité. */
+  readonly damaged?: ReadonlySet<number>;
   readonly actions: RowActions;
 }
 
@@ -52,8 +54,9 @@ function SortHeader({ label, column, sort, onSort }: { label: string; column: So
   );
 }
 
-function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
+function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions }: {
   entry: FileEntry;
+  damaged: boolean;
   locationOf: FileTableProps['locationOf'];
   selected: boolean;
   onSelect: FileTableProps['onSelect'];
@@ -103,6 +106,11 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
           <span className="badge badge-warning">Envoi interrompu</span>
         ) : entry.status === 'deleting' ? (
           <span className="badge badge-warning">Suppression interrompue</span>
+        ) : damaged ? (
+          <span className="badge badge-danger" title="Signalé par la dernière vérification d’intégrité (Paramètres)">
+            <Icon name="alert" />
+            Abîmé
+          </span>
         ) : null}
         </div>
       </th>
@@ -154,7 +162,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
   );
 }
 
-export function FileTable({ caption, entries, locationOf, sort, onSort, selection, onSelect, onSelectAll, transfers, actions }: FileTableProps) {
+export function FileTable({ caption, entries, locationOf, sort, onSort, selection, onSelect, onSelectAll, transfers, damaged, actions }: FileTableProps) {
   const captionId = useId();
   const allRef = useRef<HTMLInputElement>(null);
   const selectedCount = entries.filter((entry) => selection.has(entry.id)).length;
@@ -200,6 +208,7 @@ export function FileTable({ caption, entries, locationOf, sort, onSort, selectio
               selected={selection.has(entry.id)}
               onSelect={onSelect}
               transfer={transfers.get(entry.id)}
+              damaged={damaged?.has(entry.id) ?? false}
               actions={actions}
             />
           ))}

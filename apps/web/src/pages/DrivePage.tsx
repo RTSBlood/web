@@ -111,6 +111,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
 
   const [files, setFiles] = useState<readonly FileEntry[] | null>(null);
   const [trashCount, setTrashCount] = useState(0);
+  const [damaged, setDamaged] = useState<ReadonlySet<number>>(new Set());
   const [inTrash, setInTrash] = useState(readTrashFromUrl);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [folderId, setFolderId] = useState<number | null>(readFolderFromUrl);
@@ -172,6 +173,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         const listing = await api.files(drive.id, signal);
         setFiles(listing.files);
         setTrashCount(listing.trashCount);
+        setDamaged(new Set(listing.damaged));
         setLoadError(null);
       } catch (error) {
         if (!signal?.aborted) {
@@ -189,6 +191,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
       (listing) => {
         setFiles(listing.files);
         setTrashCount(listing.trashCount);
+        setDamaged(new Set(listing.damaged));
         setLoadError(null);
       },
       (error: unknown) => {
@@ -678,6 +681,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
                 }
                 onSelectAll={(selected) => setSelection(selected ? new Set(visible.map((entry) => entry.id)) : new Set())}
                 transfers={transferByFile}
+                damaged={damaged}
                 actions={actions}
               />
             )}
@@ -820,6 +824,9 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           }}
           onEncryptContentChange={async (encryptContent) => onDriveChanged(await api.updateDrive(drive.id, { encryptContent }))}
           onBackupEnabledChange={async (backupEnabled) => onDriveChanged(await api.updateDrive(drive.id, { backupEnabled }))}
+          driveBytes={(files ?? []).reduce((total, entry) => total + (entry.type === 'file' && entry.status === 'complete' ? entry.size : 0), 0)}
+          onOpenFolder={navigate}
+          onIntegrityFinished={() => void reload()}
           onAddDrive={onAddDrive}
           onRemoveDrive={() => setDialog({ kind: 'remove-drive' })}
           onClose={() => setDialog((current) => (current?.kind === 'settings' ? null : current))}

@@ -17,6 +17,7 @@ import { canRecreateFolders } from '../transfers/folder-download.ts';
 import { applyThemePreference, readThemePreference, useSystemScheme, type ThemePreference } from '../lib/theme.ts';
 import { canSaveWithPicker } from '../transfers/download.ts';
 import { BackupSettings } from './BackupSettings.tsx';
+import { IntegritySettings } from './IntegritySettings.tsx';
 import { Modal } from './Modal.tsx';
 import { TextField, useField } from './TextField.tsx';
 
@@ -28,6 +29,10 @@ interface SettingsDialogProps {
   readonly onRedetectChunkSize: () => Promise<void>;
   readonly onEncryptContentChange: (encrypt: boolean) => Promise<void>;
   readonly onBackupEnabledChange: (enabled: boolean) => Promise<void>;
+  /** Volume des fichiers du disque (vérification approfondie). */
+  readonly driveBytes: number;
+  readonly onOpenFolder: (folderId: number | null) => void;
+  readonly onIntegrityFinished: () => void;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
   readonly onClose: () => void;
@@ -263,6 +268,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </section>
 
           <BackupSettings drive={drive} onBackupEnabledChange={props.onBackupEnabledChange} onMessage={setMessage} />
+
+          <IntegritySettings
+            driveId={drive.id}
+            driveBytes={props.driveBytes}
+            onFinished={props.onIntegrityFinished}
+            onOpenFolder={(folderId) => {
+              close();
+              props.onOpenFolder(folderId);
+            }}
+          />
 
           <p role="status" className="settings-status">
             {message}

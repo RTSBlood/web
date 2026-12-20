@@ -770,6 +770,41 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .badge-danger {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    background: var(--danger-soft);
+    color: var(--danger);
+    outline: 1px solid currentColor;
+
+    & .icon {
+      inline-size: 0.9rem;
+      block-size: 0.9rem;
+    }
+  }
+
+  .integrity-report progress {
+    inline-size: 100%;
+    accent-color: var(--accent);
+  }
+
+  .integrity-problems {
+    display: grid;
+    gap: 0.25rem;
+    padding-inline-start: 1.2rem;
+    color: var(--danger);
+  }
+
+  .inline-confirm {
+    display: grid;
+    gap: 0.5rem;
+    justify-self: stretch;
+    padding: 0.75rem;
+    border-radius: var(--radius-small);
+    background: var(--warning-soft);
+  }
+
   .badge.counter {
     background: var(--accent-soft);
     color: var(--accent);

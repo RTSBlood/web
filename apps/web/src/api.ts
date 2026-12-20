@@ -5,6 +5,7 @@ import type {
   DriveSummary,
   FileDetail,
   FileEntry,
+  IntegrityReport,
   RestoreResult,
   ServerConfig,
   TrashItem,
@@ -83,7 +84,7 @@ export const api = {
 
   /** Arborescence (hors corbeille) et nombre d'éléments dans la corbeille. */
   files: (driveId: string, signal?: AbortSignal) =>
-    request<{ files: FileEntry[]; trashCount: number }>('GET', `${drivePath(driveId)}/files`, undefined, signal),
+    request<{ files: FileEntry[]; trashCount: number; damaged: number[] }>('GET', `${drivePath(driveId)}/files`, undefined, signal),
   file: async (driveId: string, id: number) => (await request<{ file: FileDetail }>('GET', filePath(driveId, id))).file,
   createFile: async (driveId: string, body: CreateFileBody) =>
     (await request<{ file: FileEntry }>('POST', `${drivePath(driveId)}/files`, body)).file,
@@ -103,6 +104,10 @@ export const api = {
     request<RestoreResult>('POST', `${drivePath(driveId)}/trash/${rootId}/restore`),
   purgeTrash: (driveId: string, rootId: number) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash/${rootId}`),
   emptyTrash: (driveId: string) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash`),
+  integrity: (driveId: string) => request<{ report: IntegrityReport | null }>('GET', `${drivePath(driveId)}/integrity`),
+  startIntegrity: (driveId: string, deep: boolean) =>
+    request<{ report: IntegrityReport }>('POST', `${drivePath(driveId)}/integrity`, { deep }),
+  cancelIntegrity: (driveId: string) => request<{ cancelled: boolean }>('DELETE', `${drivePath(driveId)}/integrity`),
   backups: () => request<BackupOverview>('GET', '/backups'),
   backupNow: () => request<{ running: boolean }>('POST', '/backups'),
   setRenameWebhook: (renameWebhook: boolean) => request<{ renameWebhook: boolean }>('PATCH', '/backups', { renameWebhook }),
