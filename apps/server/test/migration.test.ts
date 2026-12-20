@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { SCHEMA_VERSION, migrate, normalizeLegacyRows } from '../src/db.ts';
@@ -81,6 +82,33 @@ describe('migrate', () => {
     migrate(db);
     migrate(db);
     assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'drives'").get());
+    db.close();
+  });
+});
+
+describe('fixtures de migration', () => {
+  const load = (name: string): DatabaseSync => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+    return db;
+  };
+
+  it("la base d'origine passe en v2", () => {
+    const db = load('legacy-disbox.sql');
+    assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 0);
+    migrate(db);
+    assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
+    assert.equal((db.prepare('SELECT count(*) AS n FROM files').get() as { n: number }).n, 24);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    db.close();
+  });
+
+  it('la base v2 est cohérente', () => {
+    const db = load('v2-plain.sql');
+    assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 2);
+    assert.equal((db.prepare('SELECT count(*) AS n FROM drives').get() as { n: number }).n, 3);
+    assert.equal((db.prepare("SELECT count(*) AS n FROM files WHERE status = 'uploading'").get() as { n: number }).n, 2);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     db.close();
   });
 });
