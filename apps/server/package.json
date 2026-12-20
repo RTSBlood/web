@@ -1,6 +1,6 @@
 {
   "name": "@disbox/server",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Serveur Disbox : métadonnées, authentification, téléchargements en flux et interface web.",
   "license": "AGPL-3.0-only",

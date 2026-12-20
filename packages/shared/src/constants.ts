@@ -1,5 +1,5 @@
 /** Version commune au serveur, à l'interface et à l'extension. */
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '3.0.0';
 
 export const MIB = 1024 * 1024;
 
