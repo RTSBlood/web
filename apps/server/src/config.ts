@@ -28,6 +28,10 @@ export interface Config {
   readonly chunkReprobeDays: number;
   /** Jours en corbeille avant la suppression définitive ; 0 = suppression immédiate. */
   readonly trashDays: number;
+  /** Heures entre deux sauvegardes de la base sur Discord (si elle a changé) ; 0 = désactivé. */
+  readonly backupIntervalHours: number;
+  /** Sauvegardes conservées par disque. */
+  readonly backupKeep: number;
   readonly logLevel: LogLevel;
   readonly warnings: readonly string[];
 }
@@ -139,6 +143,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const chunkReprobeDays = readInteger(env.DISBOX_CHUNK_REPROBE_DAYS, 30, [0, 3650], 'DISBOX_CHUNK_REPROBE_DAYS', problems);
   const trashDays = readInteger(env.DISBOX_TRASH_DAYS, 30, [0, 3650], 'DISBOX_TRASH_DAYS', problems);
+  const backupIntervalHours = readInteger(env.DISBOX_BACKUP_INTERVAL_HOURS, 24, [0, 8760], 'DISBOX_BACKUP_INTERVAL_HOURS', problems);
+  const backupKeep = readInteger(env.DISBOX_BACKUP_KEEP, 7, [1, 100], 'DISBOX_BACKUP_KEEP', problems);
   const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
   const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
 
@@ -172,6 +178,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     chunkMode,
     chunkReprobeDays,
     trashDays,
+    backupIntervalHours,
+    backupKeep,
     logLevel,
     warnings,
   };

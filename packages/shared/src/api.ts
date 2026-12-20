@@ -59,6 +59,30 @@ export interface ServerConfig {
   readonly chunkReprobeDays: number;
   /** Jours en corbeille avant suppression définitive ; 0 = suppression immédiate. */
   readonly trashDays: number;
+  /** Heures entre deux sauvegardes automatiques de la base sur Discord ; 0 = désactivées. */
+  readonly backupIntervalHours: number;
+}
+
+export interface BackupState {
+  readonly driveId: string;
+  readonly createdAt: string;
+  readonly manifestId: string | null;
+  readonly size: number;
+  readonly status: 'running' | 'complete' | 'failed';
+  readonly error: string | null;
+}
+
+export interface BackupOverview {
+  readonly intervalHours: number;
+  readonly keep: number;
+  readonly renameWebhook: boolean;
+  readonly running: boolean;
+  readonly drives: readonly {
+    readonly driveId: string;
+    readonly name: string;
+    readonly backupEnabled: boolean;
+    readonly last: BackupState | null;
+  }[];
 }
 
 /** Élément mis à la corbeille par l'utilisateur (avec tout ce qu'il contient). */

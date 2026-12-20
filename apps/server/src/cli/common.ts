@@ -32,8 +32,12 @@ export async function runCli(main: () => Promise<void> | void): Promise<void> {
     if (error instanceof ConfigError) {
       console.error(`Configuration invalide :\n${error.problems.map((problem) => `  - ${problem}`).join('\n')}`);
       process.exitCode = 1;
-    } else if (error instanceof MasterKeyError || error instanceof MigrationError) {
+    } else if (error instanceof Error) {
+      // Erreurs attendues (clé, migration, sauvegarde illisible, Discord…) : message seul, en français.
       console.error(error.message);
+      if (process.env.DISBOX_LOG_LEVEL === 'debug' && !(error instanceof MasterKeyError || error instanceof MigrationError)) {
+        console.error(error.stack);
+      }
       process.exitCode = 1;
     } else {
       throw error;

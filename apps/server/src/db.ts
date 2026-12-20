@@ -237,6 +237,8 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       d'origine de la racine, détachée de son parent pour qu'aucune suppression en cascade ne l'emporte).
  *       L'unicité des noms ne porte plus que sur les éléments hors corbeille. Les suppressions
  *       interrompues de la v2 (statut `deleting`) passent à la corbeille, purge en cours.
+ * - 6 : sauvegardes sur Discord. Table `backups` (une ligne par sauvegarde et par disque : manifeste,
+ *       parties, taille, empreinte du contenu, état, erreur) et table `settings` (réglages de l'instance).
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -310,6 +312,29 @@ export const MIGRATIONS: readonly MigrationStep[] = [
         )
         .run(context.now);
       context.stats.converted += Number(moved.changes);
+    },
+  },
+  {
+    version: 6,
+    description: 'sauvegardes chiffrées sur Discord et réglages',
+    up(context) {
+      context.db.exec(`
+        CREATE TABLE backups (
+          id INTEGER PRIMARY KEY,
+          drive_id TEXT NOT NULL,
+          manifest_id TEXT,
+          parts TEXT NOT NULL DEFAULT '[]',
+          size INTEGER NOT NULL DEFAULT 0,
+          content_sha256 TEXT,
+          status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
+          error TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX backups_by_drive ON backups (drive_id, created_at);
+        CREATE TABLE settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );`);
     },
   },
 ];

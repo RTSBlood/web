@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import express, { type ErrorRequestHandler, type Request } from 'express';
-import { APP_VERSION, DiscordError, DiscordWebhookClient, type ServerConfig } from '@disbox/shared';
+import { APP_VERSION, DiscordError, DiscordWebhookClient, parseWebhookUrl, type ServerConfig } from '@disbox/shared';
 import {
   AttemptLimiter,
   clearSessionCookies,
@@ -14,9 +14,12 @@ import {
   verifySessionToken,
 } from './auth.ts';
 import type { Config } from './config.ts';
-import type { FieldCipher } from './crypto/envelope.ts';
 import type { MasterKeySource } from './crypto/master-key.ts';
-import { schemaVersion } from './db.ts';
+import { BackupService, downloadBackup, restoreInto } from './backup.ts';
+import { FieldCipher as Cipher } from './crypto/envelope.ts';
+import { unlockKeyring } from './crypto/keyring.ts';
+import { MasterKeyError } from './crypto/master-key.ts';
+import { SCHEMA_VERSION, migrate, schemaVersion } from './db.ts';
 import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
 import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
@@ -38,9 +41,11 @@ export interface AppDeps {
   readonly config: Config;
   readonly db: DatabaseSync;
   /** Chiffreur des colonnes sensibles (trousseau déverrouillé). */
-  readonly cipher: FieldCipher;
+  readonly cipher: Cipher;
   /** Origine de la clé maîtresse, affichée par `/api/health` (jamais la clé). */
   readonly keySource?: MasterKeySource;
+  /** Clé maîtresse : seulement pour restaurer une sauvegarde depuis l'écran d'accueil. */
+  readonly masterKey?: Buffer;
   readonly logger: Logger;
   /** Injecté par les tests ; `fetch` global sinon. */
   readonly fetch?: typeof fetch;
@@ -129,6 +134,7 @@ export function createApp({
   db,
   cipher,
   keySource,
+  masterKey,
   logger,
   fetch: fetchImpl = globalThis.fetch,
   now = Date.now,
@@ -165,6 +171,24 @@ export function createApp({
         return null;
       }
     },
+  });
+
+  const safeClientFor = (driveId: string): DiscordWebhookClient | null => {
+    try {
+      return clientFor(driveId);
+    } catch {
+      return null;
+    }
+  };
+  const backups = new BackupService({
+    db,
+    dataDir: config.dataDir,
+    logger,
+    clientFor: safeClientFor,
+    intervalHours: config.backupIntervalHours,
+    keep: config.backupKeep,
+    chunkCeilingMib: config.chunkCeilingMib,
+    now,
   });
 
   const driveParam = (req: Request): string => {
@@ -248,6 +272,7 @@ export function createApp({
       chunkMode: config.chunkMode,
       chunkReprobeDays: config.chunkReprobeDays,
       trashDays: config.trashDays,
+      backupIntervalHours: config.backupIntervalHours,
     };
     res.json(body);
   });
@@ -373,6 +398,85 @@ export function createApp({
     }
   });
 
+  /** État des sauvegardes chiffrées sur Discord, disque par disque. */
+  api.get('/backups', (_req, res) => {
+    const last = backups.lastByDrive();
+    res.json({
+      intervalHours: config.backupIntervalHours,
+      keep: config.backupKeep,
+      renameWebhook: backups.renameWebhook,
+      running: backups.running,
+      drives: drives.list().map((drive) => ({
+        driveId: drive.id,
+        name: drive.name,
+        backupEnabled: drive.backupEnabled,
+        last: last.get(drive.id) ?? null,
+      })),
+    });
+  });
+
+  /** « Sauvegarder maintenant » : tous les disques dont la sauvegarde est activée, même sans changement. */
+  api.post('/backups', (_req, res) => {
+    void backups.run({ force: true });
+    res.status(202).json({ running: true });
+  });
+
+  api.patch('/backups', (req, res) => {
+    const value = (req.body as { renameWebhook?: unknown } | undefined)?.renameWebhook;
+    if (typeof value !== 'boolean') {
+      throw new HttpError('VALIDATION', 'renameWebhook doit valoir true ou false.');
+    }
+    backups.renameWebhook = value;
+    res.json({ renameWebhook: value });
+  });
+
+  /**
+   * Restauration depuis l'écran d'accueil : seulement sur une base vide (aucun disque, aucun fichier),
+   * avec la clé maîtresse du serveur, qui doit être celle de l'installation sauvegardée.
+   */
+  api.post('/restore', async (req, res) => {
+    const body = (req.body ?? {}) as { webhookUrl?: unknown; manifestId?: unknown };
+    const webhook = typeof body.webhookUrl === 'string' ? parseWebhookUrl(body.webhookUrl) : null;
+    if (!webhook) {
+      throw new HttpError('VALIDATION', 'URL de webhook Discord invalide.');
+    }
+    const manifestId = typeof body.manifestId === 'string' && /^\d{17,20}$/.test(body.manifestId.trim()) ? body.manifestId.trim() : null;
+    const used = db.prepare('SELECT (SELECT count(*) FROM drives) + (SELECT count(*) FROM files) AS total').get() as { total: number };
+    if (used.total > 0) {
+      throw new HttpError('CONFLICT', 'La restauration n’est possible que sur une installation vide (aucun disque, aucun fichier).');
+    }
+    if (!masterKey || config.databasePath === ':memory:') {
+      throw new HttpError('CONFLICT', 'Restauration indisponible sur ce serveur.');
+    }
+    const client = new DiscordWebhookClient(webhook, { fetch: fetchImpl });
+    const { data } = await downloadBackup(client, fetchImpl, manifestId).catch((error: unknown) => {
+      if (error instanceof HttpError || error instanceof DiscordError) {
+        throw error;
+      }
+      throw new HttpError('UPSTREAM', error instanceof Error ? error.message : 'Sauvegarde illisible.', { cause: error });
+    });
+    try {
+      await restoreInto(data, masterKey, config.databasePath, config.dataDir, SCHEMA_VERSION);
+    } catch (error) {
+      if (error instanceof MasterKeyError) {
+        throw new HttpError(
+          'CONFLICT',
+          'Cette sauvegarde a été chiffrée avec une autre clé maîtresse : mettez dans DISBOX_MASTER_KEY celle de ' +
+            'l’installation d’origine, redémarrez, puis recommencez.',
+          { cause: error },
+        );
+      }
+      throw new HttpError('CONFLICT', error instanceof Error ? error.message : 'Restauration impossible.', { cause: error });
+    }
+    // La base vient d'être remplacée : schéma à jour, puis trousseau restauré pour tous les dépôts.
+    const restored = Cipher.fromKeyring(unlockKeyring(db, masterKey));
+    migrate(db, { keys: { cipherFor: () => restored } });
+    cipher.adopt(restored);
+    clients.clear();
+    logger.info('Base restaurée depuis une sauvegarde Discord', { drives: drives.list().length });
+    res.json({ drives: drives.list() });
+  });
+
   const rootParam = (req: Request): number => {
     const id = readPositiveId(typeof req.params.rootId === 'string' ? req.params.rootId : undefined);
     if (id === null) {
@@ -424,12 +528,13 @@ export function createApp({
 
   app.use('/api', api);
   app.locals.purger = purger;
+  app.locals.backups = backups;
   mountWebApp(app, config.webDir, logger);
   app.use(errorHandler(logger));
   return app;
 }
 
 /** Tâches de fond de l'application (démarrées par le serveur, pilotées par les tests). */
-export function jobsOf(app: express.Express): { purger: TrashPurger } {
-  return { purger: app.locals.purger as TrashPurger };
+export function jobsOf(app: express.Express): { purger: TrashPurger; backups: BackupService } {
+  return { purger: app.locals.purger as TrashPurger, backups: app.locals.backups as BackupService };
 }

@@ -15,6 +15,8 @@ import type { Logger } from './logger.ts';
 export interface OpenedStore extends Store {
   /** D'où vient la clé maîtresse (jamais la clé). */
   readonly keySource: MasterKeySource;
+  /** Clé maîtresse (restauration d'une sauvegarde) ; à ne jamais journaliser. */
+  readonly masterKey: Buffer;
 }
 
 export interface OpenStoreOptions {
@@ -74,5 +76,5 @@ export function openStore(config: Config, { env = process.env, logger, kdf }: Op
     logger.warn(warning);
   }
   logger.info(`Chiffrement au repos actif (clé maîtresse : ${MASTER_KEY_SOURCES[masterKey.source]}, clé ${store.cipher.activeKeyId})`);
-  return { ...store, keySource: masterKey.source };
+  return { ...store, keySource: masterKey.source, masterKey: masterKey.secret };
 }

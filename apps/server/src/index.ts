@@ -44,9 +44,9 @@ try {
   throw error;
 }
 const { db } = store;
-const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, logger });
+const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, masterKey: store.masterKey, logger });
 const server = createServer(app);
-const { purger } = jobsOf(app);
+const { purger, backups } = jobsOf(app);
 
 server.on('error', (error) => {
   logger.error('Impossible de démarrer le serveur HTTP', { error });
@@ -58,11 +58,14 @@ server.listen(config.port, config.host, () => {
   logger.info(`Disbox ${APP_VERSION} prêt sur http://${host}:${config.port}`, { data: config.dataDir });
   // Corbeille : purges interrompues reprises au démarrage, rétention vérifiée toutes les heures.
   purger.start();
+  // Sauvegarde chiffrée de la base sur Discord : première vérification une minute après le démarrage.
+  backups.start();
 });
 
 function shutdown(signal: string): void {
   logger.info(`Signal ${signal} reçu : arrêt en cours…`);
   purger.stop();
+  backups.stop();
   server.close(() => {
     db.close();
     process.exit(0);

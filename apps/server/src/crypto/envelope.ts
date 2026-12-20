@@ -51,9 +51,9 @@ const fieldAad = (table: string, column: string, rowId: RowId): string => `disbo
 
 /** Chiffre et déchiffre les colonnes sensibles de la base ; testable avec une clé fixe. */
 export class FieldCipher {
-  readonly #keys: ReadonlyMap<string, DataKeys>;
-  readonly #activeId: string;
-  readonly #active: DataKeys;
+  #keys: ReadonlyMap<string, DataKeys>;
+  #activeId: string;
+  #active: DataKeys;
 
   constructor(deks: ReadonlyMap<string, Buffer>, activeKeyId: string) {
     const keys = new Map<string, DataKeys>();
@@ -78,6 +78,16 @@ export class FieldCipher {
 
   get activeKeyId(): string {
     return this.#activeId;
+  }
+
+  /**
+   * Reprend les clés d'un autre chiffreur (base restaurée depuis une sauvegarde) : les dépôts qui
+   * partagent ce chiffreur lisent aussitôt les données restaurées.
+   */
+  adopt(other: FieldCipher): void {
+    this.#keys = other.#keys;
+    this.#activeId = other.#activeId;
+    this.#active = other.#active;
   }
 
   #seal(key: Buffer, aad: string, plaintext: Buffer): string {

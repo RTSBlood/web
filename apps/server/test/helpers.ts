@@ -10,6 +10,7 @@ import { MasterKeyring } from '../src/crypto/at-rest.ts';
 import type { FieldCipher } from '../src/crypto/envelope.ts';
 import { DEFAULT_KDF } from '../src/crypto/master-key.ts';
 import { openDatabase, type Store } from '../src/db.ts';
+import type { BackupService } from '../src/backup.ts';
 import type { TrashPurger } from '../src/trash.ts';
 import { silentLogger } from '../src/logger.ts';
 
@@ -46,6 +47,8 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     chunkMode: 'auto',
     chunkReprobeDays: 30,
     trashDays: 30,
+    backupIntervalHours: 24,
+    backupKeep: 7,
     logLevel: 'error',
     warnings: [],
     ...overrides,
@@ -59,13 +62,14 @@ export interface TestServer {
   readonly db: DatabaseSync;
   readonly cipher: FieldCipher;
   readonly purger: TrashPurger;
+  readonly backups: BackupService;
   request(path: string, init?: TestInit): Promise<Response>;
   login(): Promise<void>;
   close(): Promise<void>;
 }
 
 export async function startServer(
-  options: { fetch?: typeof fetch; config?: Partial<Config>; store?: Store; now?: () => number } = {},
+  options: { fetch?: typeof fetch; config?: Partial<Config>; store?: Store; now?: () => number; masterKey?: Buffer } = {},
 ): Promise<TestServer> {
   const { db, cipher } = options.store ?? memoryStore();
   const app = createApp({
@@ -75,8 +79,9 @@ export async function startServer(
     logger: silentLogger,
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.masterKey ? { masterKey: options.masterKey } : {}),
   });
-  const { purger } = jobsOf(app);
+  const { purger, backups } = jobsOf(app);
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -101,6 +106,7 @@ export async function startServer(
     db,
     cipher,
     purger,
+    backups,
     request,
     async login() {
       const response = await request('/api/session', { method: 'POST', json: { password: PASSWORD } });
@@ -111,6 +117,7 @@ export async function startServer(
     },
     close() {
       purger.stop();
+      backups.stop();
       return new Promise<void>((resolve) => {
         server.closeAllConnections();
         server.close(() => {

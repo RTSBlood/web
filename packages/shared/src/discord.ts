@@ -10,6 +10,8 @@ export interface DiscordAttachment {
 
 export interface DiscordMessage {
   readonly id: string;
+  /** Texte du message (manifeste de sauvegarde). */
+  readonly content?: string;
   readonly attachments: readonly DiscordAttachment[];
 }
 
@@ -75,7 +77,7 @@ export interface WebhookClientOptions {
   readonly onRetry?: (event: RetryEvent) => void;
 }
 
-type Route = 'info' | 'send' | 'get' | 'delete';
+type Route = 'info' | 'send' | 'get' | 'delete' | 'modify';
 
 interface Bucket {
   remaining: number;
@@ -87,6 +89,7 @@ interface RequestOptions {
   readonly body?: () => RequestInit['body'];
   readonly timeoutMs?: number;
   readonly maxAttempts?: number | undefined;
+  readonly headers?: Record<string, string>;
 }
 
 export interface SendFileOptions {
@@ -218,6 +221,29 @@ export class DiscordWebhookClient {
     return (await response.json()) as DiscordMessage;
   }
 
+  /** Envoie un message texte (2 000 caractères au plus), sans mention possible. */
+  async sendMessage(content: string, signal?: AbortSignal): Promise<DiscordMessage> {
+    const response = await this.#request('send', 'POST', '?wait=true', {
+      signal,
+      body: () => {
+        const form = new FormData();
+        form.set('payload_json', JSON.stringify({ content, allowed_mentions: { parse: [] } }));
+        return form;
+      },
+    });
+    return (await response.json()) as DiscordMessage;
+  }
+
+  /** Renomme le webhook (80 caractères au plus ; ni « clyde » ni « discord »). */
+  async rename(name: string, signal?: AbortSignal): Promise<void> {
+    const response = await this.#request('modify', 'PATCH', '', {
+      signal,
+      body: () => JSON.stringify({ name }),
+      headers: { 'content-type': 'application/json' },
+    });
+    await response.body?.cancel();
+  }
+
   /** Relit un message : Discord y place une URL de CDN fraîchement signée. */
   async getMessage(messageId: string, signal?: AbortSignal): Promise<DiscordMessage> {
     const response = await this.#request('get', 'GET', `/messages/${messageId}`, { signal });
@@ -255,6 +281,7 @@ export class DiscordWebhookClient {
       try {
         response = await this.#fetch(`${this.#base}${path}`, {
           method,
+          ...(options.headers ? { headers: options.headers } : {}),
           body: options.body?.(),
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         });
