@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from 'react';
-import type { FileEntry } from '@disbox/shared';
+import { previewTypeOf, type FileEntry } from '@disbox/shared';
 import { categoryOf, splitName } from '../lib/files.ts';
 import { formatBytes, formatDate, formatPercent } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
@@ -14,6 +14,8 @@ export interface RowActions {
   readonly move: (entry: FileEntry) => void;
   readonly remove: (entry: FileEntry) => void;
   readonly resume: (entry: FileEntry) => void;
+  /** Aperçu dans le navigateur (types pris en charge seulement). */
+  readonly preview: (entry: FileEntry) => void;
 }
 
 interface FileTableProps {
@@ -66,8 +68,13 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
   const busy = transfer !== undefined && (transfer.status === 'running' || transfer.status === 'queued');
   const isFolder = entry.type === 'directory';
   const quoted = `« ${entry.name} »`;
+  const previewable = !isFolder && entry.status === 'complete' && previewTypeOf(entry.name) !== null;
   return (
-    <tr data-status={entry.status} aria-busy={busy || undefined}>
+    <tr
+      data-status={entry.status}
+      aria-busy={busy || undefined}
+      onDoubleClick={previewable ? () => actions.preview(entry) : undefined}
+    >
       <td className="col-select">
         <input
           type="checkbox"
@@ -92,6 +99,12 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
             <Icon name="folder" className="entry-icon folder" />
             <FileName name={entry.name} />
           </a>
+        ) : previewable ? (
+          // Entrée, clic ou double-clic sur le nom : aperçu.
+          <button type="button" className="entry-link entry-button" onClick={() => actions.preview(entry)}>
+            <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
+            <FileName name={entry.name} />
+          </button>
         ) : (
           <span className="entry-link">
             <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
@@ -127,6 +140,11 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
       </td>
       <td className="col-actions">
         <div className="row-actions">
+          {previewable && (
+            <button type="button" className="icon-button" aria-label={`Aperçu de ${quoted}`} title="Aperçu" onClick={() => actions.preview(entry)}>
+              <Icon name="eye" />
+            </button>
+          )}
           {entry.status === 'complete' && (
             <button
               type="button"

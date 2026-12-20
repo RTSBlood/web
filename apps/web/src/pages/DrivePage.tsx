@@ -3,6 +3,7 @@ import {
   DiscordWebhookClient,
   chunkPayloadSize,
   localFileName,
+  previewTypeOf,
   nextAvailableName,
   parseWebhookUrl,
   type DriveSummary,
@@ -15,6 +16,7 @@ import { Breadcrumbs } from '../components/Breadcrumbs.tsx';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { FileTable, type RowActions } from '../components/FileTable.tsx';
 import { FolderExistsDialog } from '../components/FolderExistsDialog.tsx';
+import { PreviewDialog } from '../components/PreviewDialog.tsx';
 import { Icon, Logo } from '../components/Icon.tsx';
 import { MoveDialog } from '../components/MoveDialog.tsx';
 import { NameDialog } from '../components/NameDialog.tsx';
@@ -61,6 +63,7 @@ type DialogState =
   | { readonly kind: 'settings' }
   | { readonly kind: 'remove-drive' }
   | { readonly kind: 'logout' }
+  | { readonly kind: 'preview'; readonly id: number }
   | {
       readonly kind: 'folder-exists';
       readonly parent: FileSystemDirectoryHandle;
@@ -414,6 +417,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         resumeTarget.current = entry;
         resumeInput.current?.click();
       },
+      preview: (entry) => setDialog({ kind: 'preview', id: entry.id }),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- removeEntries lit l'arbre courant à chaque appel
     [navigate, store, drive.id, getClient, notify, downloadMany, config.trashDays, tree],
@@ -855,6 +859,15 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         >
           <p>Des transferts sont en cours : ils seront interrompus. Les envois pourront être repris plus tard.</p>
         </ConfirmDialog>
+      )}
+      {dialog?.kind === 'preview' && (
+        <PreviewDialog
+          driveId={drive.id}
+          entries={visible.filter((entry) => entry.type === 'file' && entry.status === 'complete' && previewTypeOf(entry.name) !== null)}
+          startId={dialog.id}
+          onDownload={(entry) => actions.download(entry)}
+          onClose={() => setDialog((current) => (current?.kind === 'preview' ? null : current))}
+        />
       )}
       {dialog?.kind === 'folder-exists' && (
         <FolderExistsDialog

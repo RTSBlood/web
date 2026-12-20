@@ -770,6 +770,104 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* Visionneuse */
+  .modal.preview {
+    inline-size: min(76rem, calc(100vw - 2rem));
+  }
+
+  .preview-body {
+    display: grid;
+    gap: 0.75rem;
+    padding: 0 1.25rem 1.25rem;
+  }
+
+  .preview-stage {
+    display: grid;
+    place-items: center;
+    min-block-size: 12rem;
+    max-block-size: 72dvh;
+    overflow: auto;
+    border-radius: var(--radius-small);
+    background: var(--surface-2, var(--surface-1));
+  }
+
+  .preview-image {
+    max-inline-size: 100%;
+    max-block-size: 72dvh;
+    object-fit: contain;
+  }
+
+  .preview-media {
+    inline-size: 100%;
+    max-block-size: 72dvh;
+    background: #000;
+  }
+
+  .preview-audio {
+    inline-size: min(36rem, 100%);
+    margin: 2rem;
+  }
+
+  .preview-pdf {
+    inline-size: 100%;
+    block-size: 72dvh;
+    border: 0;
+  }
+
+  .preview-text {
+    justify-self: stretch;
+    margin: 0;
+    padding: 1rem;
+    max-block-size: 72dvh;
+    overflow: auto;
+    font-size: 0.9rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .preview-note {
+    padding: 0.5rem;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+
+  .preview-confirm {
+    display: grid;
+    gap: 0.75rem;
+    justify-items: center;
+    padding: 2rem;
+    text-align: center;
+  }
+
+  .preview-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+  }
+
+  .preview-position {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .preview-size {
+    margin-inline-start: auto;
+    color: var(--text-muted);
+  }
+
+  .icon-button.flip .icon {
+    scale: -1 1;
+  }
+
+  .entry-button {
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+
   .badge-danger {
     display: inline-flex;
     gap: 0.25rem;

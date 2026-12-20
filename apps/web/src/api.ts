@@ -96,6 +96,7 @@ export const api = {
     (await request<{ key: string | null }>('GET', `${filePath(driveId, id)}/key`)).key,
 
   downloadUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/download`,
+  previewUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/preview`,
   trashFile: (driveId: string, id: number) =>
     request<{ item: TrashItem; purging: boolean }>('POST', `${filePath(driveId, id)}/trash`),
   trash: (driveId: string, signal?: AbortSignal) =>

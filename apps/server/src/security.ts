@@ -68,8 +68,8 @@ export function previewSecurityHeaders(framed: boolean): Record<string, string> 
     "img-src 'self'",
     "media-src 'self'",
     "style-src 'unsafe-inline'",
-    // La visionneuse PDF de Chromium ne fonctionne pas dans un document en bac à sable.
-    ...(framed ? [] : ['sandbox']),
+    // Vérifié dans Chromium : sa visionneuse PDF fonctionne aussi dans un document en bac à sable.
+    'sandbox',
     framed ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
   ].join('; ');
   return {

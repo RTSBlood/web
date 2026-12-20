@@ -59,7 +59,7 @@ describe('aperçu', () => {
     const id = await add('rapport.pdf', '%PDF-1.4 factice');
     const response = await preview(id);
     assert.equal(response.headers.get('content-type'), 'application/pdf');
-    assert.match(response.headers.get('content-security-policy') ?? '', /frame-ancestors 'self'/);
+    assert.match(response.headers.get('content-security-policy') ?? '', /sandbox; frame-ancestors 'self'/);
     assert.equal(response.headers.get('x-frame-options'), 'SAMEORIGIN');
     await response.body?.cancel();
   });
