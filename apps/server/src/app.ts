@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import express, { type ErrorRequestHandler, type Request } from 'express';
-import { APP_VERSION, DiscordError, DiscordWebhookClient, parseWebhookUrl, type ServerConfig } from '@disbox/shared';
+import { APP_VERSION, DiscordError, DiscordWebhookClient, parseWebhookUrl, previewTypeOf, type ServerConfig } from '@disbox/shared';
 import {
   AttemptLimiter,
   clearSessionCookies,
@@ -30,6 +30,7 @@ import {
   buildContentSecurityPolicy,
   fetchMetadataGuard,
   inlineScriptHashes,
+  previewSecurityHeaders,
   requireJsonBody,
   securityHeaders,
 } from './security.ts';
@@ -345,6 +346,24 @@ export function createApp({
     const file = files.detail(driveId, fileParam(req));
     const fileKey = file.encryption === null ? null : files.fileKey(driveId, file.id);
     await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger, fileKey });
+  });
+
+  /**
+   * Aperçu : flux `inline` avec `Range` (lecture vidéo, premier Mio d'un texte), déchiffrement compris,
+   * pour une liste blanche de types ; le texte (HTML compris) est servi en text/plain.
+   */
+  api.get('/drives/:driveId/files/:fileId/preview', async (req, res) => {
+    const driveId = driveParam(req);
+    const file = files.detail(driveId, fileParam(req));
+    const type = previewTypeOf(file.name);
+    if (!type || file.type !== 'file') {
+      throw new HttpError('UNSUPPORTED_MEDIA_TYPE', 'Pas d’aperçu pour ce type de fichier : téléchargez-le.');
+    }
+    const fileKey = file.encryption === null ? null : files.fileKey(driveId, file.id);
+    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger, fileKey }, 'inline', {
+      'Content-Type': type.contentType,
+      ...previewSecurityHeaders(type.kind === 'pdf'),
+    });
   });
 
   /** Prépare une archive ZIP (dossier ou sélection) ; le navigateur la télécharge ensuite par un lien. */
