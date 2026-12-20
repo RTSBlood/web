@@ -26,6 +26,8 @@ export interface Config {
   readonly chunkMode: 'auto' | 'fixed';
   /** Ancienneté (jours) d'une détection au-delà de laquelle un palier plus haut est retenté ; 0 = jamais. */
   readonly chunkReprobeDays: number;
+  /** Jours en corbeille avant la suppression définitive ; 0 = suppression immédiate. */
+  readonly trashDays: number;
   readonly logLevel: LogLevel;
   readonly warnings: readonly string[];
 }
@@ -136,6 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     );
   }
   const chunkReprobeDays = readInteger(env.DISBOX_CHUNK_REPROBE_DAYS, 30, [0, 3650], 'DISBOX_CHUNK_REPROBE_DAYS', problems);
+  const trashDays = readInteger(env.DISBOX_TRASH_DAYS, 30, [0, 3650], 'DISBOX_TRASH_DAYS', problems);
   const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
   const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
 
@@ -168,6 +171,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     chunkCeilingMib,
     chunkMode,
     chunkReprobeDays,
+    trashDays,
     logLevel,
     warnings,
   };

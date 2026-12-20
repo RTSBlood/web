@@ -108,7 +108,14 @@ describe('migration vers le chiffrement au repos (v3)', () => {
         const { webhookUrl } = await apiJson<{ webhookUrl: string }>(server, `/api/drives/${driveId}/credentials`);
         assert.equal(webhookUrl, drive.webhook_url);
         const { files } = await apiJson<{ files: FileEntry[] }>(server, `/api/drives/${driveId}/files`);
-        const expected = before.files.filter((file) => file.user_id === driveId);
+        // Les suppressions interrompues de la v2 passent à la corbeille, en attente de purge.
+        const expected = before.files.filter((file) => file.user_id === driveId && file.status !== 'deleting');
+        const interrupted = before.files.filter((file) => file.user_id === driveId && file.status === 'deleting');
+        const { items } = await apiJson<{ items: { name: string; purging: boolean }[] }>(server, `/api/drives/${driveId}/trash`);
+        assert.deepEqual(
+          items.map((item) => [item.name, item.purging]),
+          interrupted.map((file) => [file.name, true]),
+        );
         assert.deepEqual(
           files.map((file) => [file.id, file.parentId, file.name, file.type, file.size, file.status]).sort(),
           expected.map((file) => [file.id, file.parent_id, file.name, file.type, file.size, file.status]).sort(),

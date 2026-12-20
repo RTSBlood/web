@@ -30,6 +30,7 @@ import {
   requireJsonBody,
   securityHeaders,
 } from './security.ts';
+import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
 
@@ -137,6 +138,7 @@ export function createApp({
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
   const archives = new ArchiveTokens(now);
+  const trash = new TrashRepo(db, cipher, files, config.trashDays);
 
   const clientFor = (driveId: string): DiscordWebhookClient => {
     let client = clients.get(driveId);
@@ -149,6 +151,21 @@ export function createApp({
     }
     return client;
   };
+
+  const purger = new TrashPurger({
+    db,
+    cipher,
+    logger,
+    retentionDays: config.trashDays,
+    now,
+    clientFor: (driveId) => {
+      try {
+        return clientFor(driveId);
+      } catch {
+        return null;
+      }
+    },
+  });
 
   const driveParam = (req: Request): string => {
     const id = req.params.driveId;
@@ -230,6 +247,7 @@ export function createApp({
       chunkCeilingMib: config.chunkCeilingMib,
       chunkMode: config.chunkMode,
       chunkReprobeDays: config.chunkReprobeDays,
+      trashDays: config.trashDays,
     };
     res.json(body);
   });
@@ -265,7 +283,7 @@ export function createApp({
   api.get('/drives/:driveId/files', (req, res) => {
     const id = driveParam(req);
     drives.get(id);
-    res.json({ files: files.list(id) });
+    res.json({ files: files.list(id), trashCount: trash.count(id) });
   });
 
   api.post('/drives/:driveId/files', (req, res) => {
@@ -355,12 +373,63 @@ export function createApp({
     }
   });
 
+  const rootParam = (req: Request): number => {
+    const id = readPositiveId(typeof req.params.rootId === 'string' ? req.params.rootId : undefined);
+    if (id === null) {
+      throw new HttpError('NOT_FOUND', 'Élément introuvable dans la corbeille.');
+    }
+    return id;
+  };
+
+  /** Met un élément (et son contenu) à la corbeille ; sans rétention, la suppression est immédiate. */
+  api.post('/drives/:driveId/files/:fileId/trash', (req, res) => {
+    const driveId = driveParam(req);
+    const item = trash.trash(driveId, fileParam(req));
+    const immediate = config.trashDays === 0;
+    if (immediate) {
+      trash.markForPurge(driveId, item.id);
+      purger.schedule();
+    }
+    res.json({ item, purging: immediate });
+  });
+
+  api.get('/drives/:driveId/trash', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    res.json({ items: trash.list(driveId), retentionDays: config.trashDays });
+  });
+
+  api.post('/drives/:driveId/trash/:rootId/restore', (req, res) => {
+    res.json(trash.restore(driveParam(req), rootParam(req)));
+  });
+
+  /** Suppression définitive (messages Discord compris), faite par le serveur en arrière-plan. */
+  api.delete('/drives/:driveId/trash/:rootId', (req, res) => {
+    trash.markForPurge(driveParam(req), rootParam(req));
+    purger.schedule();
+    res.status(202).json({ purging: true });
+  });
+
+  api.delete('/drives/:driveId/trash', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    const count = trash.markForPurge(driveId, null);
+    purger.schedule();
+    res.status(202).json({ purging: count > 0 });
+  });
+
   api.use(() => {
     throw new HttpError('NOT_FOUND', 'Ressource introuvable.');
   });
 
   app.use('/api', api);
+  app.locals.purger = purger;
   mountWebApp(app, config.webDir, logger);
   app.use(errorHandler(logger));
   return app;
+}
+
+/** Tâches de fond de l'application (démarrées par le serveur, pilotées par les tests). */
+export function jobsOf(app: express.Express): { purger: TrashPurger } {
+  return { purger: app.locals.purger as TrashPurger };
 }

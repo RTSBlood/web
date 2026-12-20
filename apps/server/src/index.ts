@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { APP_VERSION } from '@disbox/shared';
-import { createApp } from './app.ts';
+import { createApp, jobsOf } from './app.ts';
 import { ConfigError, loadConfig, REPO_ROOT, type Config } from './config.ts';
 import { MasterKeyError } from './crypto/master-key.ts';
 import { MigrationError } from './db.ts';
@@ -44,7 +44,9 @@ try {
   throw error;
 }
 const { db } = store;
-const server = createServer(createApp({ config, db, cipher: store.cipher, keySource: store.keySource, logger }));
+const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, logger });
+const server = createServer(app);
+const { purger } = jobsOf(app);
 
 server.on('error', (error) => {
   logger.error('Impossible de démarrer le serveur HTTP', { error });
@@ -54,10 +56,13 @@ server.on('error', (error) => {
 server.listen(config.port, config.host, () => {
   const host = config.host.includes(':') ? `[${config.host}]` : config.host;
   logger.info(`Disbox ${APP_VERSION} prêt sur http://${host}:${config.port}`, { data: config.dataDir });
+  // Corbeille : purges interrompues reprises au démarrage, rétention vérifiée toutes les heures.
+  purger.start();
 });
 
 function shutdown(signal: string): void {
   logger.info(`Signal ${signal} reçu : arrêt en cours…`);
+  purger.stop();
   server.close(() => {
     db.close();
     process.exit(0);

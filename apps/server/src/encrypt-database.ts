@@ -81,14 +81,16 @@ export function sealPlainValues(db: DatabaseSync, cipher: FieldCipher, options: 
   const files = db
     .prepare(options.allPlain ? 'SELECT id, user_id, parent_id, name, content, source, name_hmac FROM files ORDER BY id' : NEEDS_WORK_FILES)
     .all() as unknown as FileRow[];
-  // Empreintes déjà prises par dossier, chargées à la demande.
+  // Empreintes déjà prises par dossier, chargées à la demande (hors corbeille quand elle existe).
+  const hasTrash = (db.prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'deleted_at'").get() ?? null) !== null;
+  const live = hasTrash ? ' AND deleted_at IS NULL' : '';
   const groups = new Map<string, Set<string>>();
   const takenHmacs = (row: FileRow): Set<string> => {
     const key = groupKey(row.user_id, row.parent_id);
     let set = groups.get(key);
     if (!set) {
       const rows = db
-        .prepare('SELECT name_hmac FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ? AND name_hmac IS NOT NULL')
+        .prepare(`SELECT name_hmac FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ? AND name_hmac IS NOT NULL${live}`)
         .all(row.user_id, row.parent_id ?? 0) as { name_hmac: string }[];
       set = new Set(rows.map((entry) => entry.name_hmac));
       groups.set(key, set);
@@ -97,7 +99,7 @@ export function sealPlainValues(db: DatabaseSync, cipher: FieldCipher, options: 
   };
   const siblingNames = (row: FileRow): Set<string> => {
     const rows = db
-      .prepare('SELECT id, name FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ?')
+      .prepare(`SELECT id, name FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ?${live}`)
       .all(row.user_id, row.parent_id ?? 0) as { id: number; name: string }[];
     return new Set(rows.map((entry) => cipher.decrypt('files', 'name', entry.id, entry.name)));
   };

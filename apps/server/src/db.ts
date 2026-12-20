@@ -232,6 +232,11 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       NULL : les tailles apprises avant la v3 sont à re-tester), `drives.encrypt_content` (chiffrer les
  *       nouveaux fichiers, activé par défaut), `drives.backup_enabled` (sauvegarde de la base sur ce disque,
  *       activée par défaut), `files.file_key` (clé du fichier chiffrée, NULL : contenu en clair sur Discord).
+ * - 5 : corbeille. `files.deleted_at` (date de mise à la corbeille), `files.trash_root` (élément supprimé
+ *       par l'utilisateur : tout son sous-arbre porte cette valeur), `files.original_parent_id` (dossier
+ *       d'origine de la racine, détachée de son parent pour qu'aucune suppression en cascade ne l'emporte).
+ *       L'unicité des noms ne porte plus que sur les éléments hors corbeille. Les suppressions
+ *       interrompues de la v2 (statut `deleting`) passent à la corbeille, purge en cours.
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -284,6 +289,27 @@ export const MIGRATIONS: readonly MigrationStep[] = [
         ALTER TABLE drives ADD COLUMN encrypt_content INTEGER NOT NULL DEFAULT 1 CHECK (encrypt_content IN (0, 1));
         ALTER TABLE drives ADD COLUMN backup_enabled INTEGER NOT NULL DEFAULT 1 CHECK (backup_enabled IN (0, 1));
         ALTER TABLE files ADD COLUMN file_key TEXT;`);
+    },
+  },
+  {
+    version: 5,
+    description: 'corbeille',
+    up(context) {
+      const { db } = context;
+      db.exec(`
+        ALTER TABLE files ADD COLUMN deleted_at TEXT;
+        ALTER TABLE files ADD COLUMN trash_root INTEGER;
+        ALTER TABLE files ADD COLUMN original_parent_id INTEGER;
+        DROP INDEX IF EXISTS files_unique_name_hmac;
+        CREATE UNIQUE INDEX files_unique_name_hmac ON files (user_id, ifnull(parent_id, 0), name_hmac) WHERE deleted_at IS NULL;
+        CREATE INDEX files_in_trash ON files (user_id, trash_root) WHERE deleted_at IS NOT NULL;`);
+      const moved = db
+        .prepare(
+          `UPDATE files SET deleted_at = ?, trash_root = id, original_parent_id = parent_id, parent_id = NULL
+           WHERE status = 'deleting'`,
+        )
+        .run(context.now);
+      context.stats.converted += Number(moved.changes);
     },
   },
 ];

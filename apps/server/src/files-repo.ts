@@ -115,7 +115,9 @@ export class FilesRepo {
 
   /** Arborescence d'un disque, triée par dossier parent puis par nom (le SQL ne peut plus trier des noms chiffrés). */
   list(driveId: string): FileEntry[] {
-    const rows = this.#db.prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ?`).all(driveId) as unknown as StoredRow[];
+    const rows = this.#db
+      .prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ? AND deleted_at IS NULL`)
+      .all(driveId) as unknown as StoredRow[];
     return rows
       .map((row) => toEntry(this.#decode(row)))
       .sort((a, b) => (a.parentId ?? 0) - (b.parentId ?? 0) || collator.compare(a.name, b.name) || a.id - b.id);
@@ -260,20 +262,27 @@ export class FilesRepo {
     return toEntry(this.#row(driveId, id));
   }
 
+  /**
+   * Suppression immédiate, réservée à ce qui n'a rien sur Discord (envoi abandonné avant le premier
+   * morceau, dossier vide) ou dont les messages ont déjà été supprimés par un ancien onglet (v2).
+   * Tout le reste passe par la corbeille, dont la purge supprime aussi les messages.
+   */
   remove(driveId: string, id: number): void {
     const row = this.#row(driveId, id);
     if (row.type === 'directory') {
       const child = this.#db.prepare('SELECT 1 FROM files WHERE user_id = ? AND parent_id = ? LIMIT 1').get(driveId, id);
       if (child !== undefined) {
-        throw new HttpError('NOT_EMPTY', 'Le dossier n’est pas vide : supprimez d’abord son contenu.');
+        throw new HttpError('NOT_EMPTY', 'Le dossier n’est pas vide : mettez-le à la corbeille.');
       }
+    } else if (row.status !== 'deleting' && this.#chunksOf(row).chunks.length > 0) {
+      throw new HttpError('CONFLICT', 'Ce fichier a des morceaux sur Discord : mettez-le à la corbeille (rechargez la page si besoin).');
     }
     this.#db.prepare('DELETE FROM files WHERE user_id = ? AND id = ?').run(driveId, id);
   }
 
   /** Clé de chiffrement du contenu d'un fichier, ou `null` s'il est en clair sur Discord. */
   fileKey(driveId: string, id: number): Buffer | null {
-    const row = this.#db.prepare('SELECT file_key FROM files WHERE user_id = ? AND id = ?').get(driveId, id) as
+    const row = this.#db.prepare('SELECT file_key FROM files WHERE user_id = ? AND id = ? AND deleted_at IS NULL').get(driveId, id) as
       | { file_key: string | null }
       | undefined;
     if (!row) {
@@ -294,7 +303,7 @@ export class FilesRepo {
   /** Noms (en clair) des éléments d'un dossier. */
   namesIn(driveId: string, parentId: number | null): Set<string> {
     const rows = this.#db
-      .prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ?`)
+      .prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ? AND deleted_at IS NULL`)
       .all(driveId, parentId ?? 0) as unknown as StoredRow[];
     return new Set(rows.map((row) => this.#decode(row).name));
   }
@@ -346,7 +355,9 @@ export class FilesRepo {
   }
 
   #row(driveId: string, id: number): FileRow {
-    const row = this.#db.prepare('SELECT * FROM files WHERE user_id = ? AND id = ?').get(driveId, id) as StoredRow | undefined;
+    const row = this.#db.prepare('SELECT * FROM files WHERE user_id = ? AND id = ? AND deleted_at IS NULL').get(driveId, id) as
+      | StoredRow
+      | undefined;
     if (!row) {
       throw notFound();
     }
@@ -354,7 +365,7 @@ export class FilesRepo {
   }
 
   #requireDirectory(driveId: string, id: number): void {
-    const parent = this.#db.prepare('SELECT type FROM files WHERE user_id = ? AND id = ?').get(driveId, id) as
+    const parent = this.#db.prepare('SELECT type FROM files WHERE user_id = ? AND id = ? AND deleted_at IS NULL').get(driveId, id) as
       | { type: FileType }
       | undefined;
     if (!parent) {

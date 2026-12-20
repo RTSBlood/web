@@ -4,12 +4,13 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { createApp } from '../src/app.ts';
+import { createApp, jobsOf } from '../src/app.ts';
 import type { Config } from '../src/config.ts';
 import { MasterKeyring } from '../src/crypto/at-rest.ts';
 import type { FieldCipher } from '../src/crypto/envelope.ts';
 import { DEFAULT_KDF } from '../src/crypto/master-key.ts';
 import { openDatabase, type Store } from '../src/db.ts';
+import type { TrashPurger } from '../src/trash.ts';
 import { silentLogger } from '../src/logger.ts';
 
 export const PASSWORD = 'mot-de-passe-de-test';
@@ -44,6 +45,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     chunkCeilingMib: 100,
     chunkMode: 'auto',
     chunkReprobeDays: 30,
+    trashDays: 30,
     logLevel: 'error',
     warnings: [],
     ...overrides,
@@ -56,13 +58,14 @@ export interface TestServer {
   readonly url: string;
   readonly db: DatabaseSync;
   readonly cipher: FieldCipher;
+  readonly purger: TrashPurger;
   request(path: string, init?: TestInit): Promise<Response>;
   login(): Promise<void>;
   close(): Promise<void>;
 }
 
 export async function startServer(
-  options: { fetch?: typeof fetch; config?: Partial<Config>; store?: Store } = {},
+  options: { fetch?: typeof fetch; config?: Partial<Config>; store?: Store; now?: () => number } = {},
 ): Promise<TestServer> {
   const { db, cipher } = options.store ?? memoryStore();
   const app = createApp({
@@ -71,7 +74,9 @@ export async function startServer(
     cipher,
     logger: silentLogger,
     ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.now ? { now: options.now } : {}),
   });
+  const { purger } = jobsOf(app);
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -95,6 +100,7 @@ export async function startServer(
     url,
     db,
     cipher,
+    purger,
     request,
     async login() {
       const response = await request('/api/session', { method: 'POST', json: { password: PASSWORD } });
@@ -104,6 +110,7 @@ export async function startServer(
       cookie = setCookie.split(';')[0];
     },
     close() {
+      purger.stop();
       return new Promise<void>((resolve) => {
         server.closeAllConnections();
         server.close(() => {

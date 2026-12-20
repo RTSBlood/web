@@ -57,6 +57,34 @@ export interface ServerConfig {
   readonly chunkMode: 'auto' | 'fixed';
   /** Jours avant de retenter un palier plus haut ; 0 = jamais. */
   readonly chunkReprobeDays: number;
+  /** Jours en corbeille avant suppression définitive ; 0 = suppression immédiate. */
+  readonly trashDays: number;
+}
+
+/** Élément mis à la corbeille par l'utilisateur (avec tout ce qu'il contient). */
+export interface TrashItem {
+  readonly id: number;
+  readonly name: string;
+  readonly type: FileType;
+  /** Taille totale des fichiers concernés. */
+  readonly size: number;
+  /** Nombre d'éléments concernés, l'élément lui-même compris. */
+  readonly count: number;
+  readonly deletedAt: string;
+  /** Chemin du dossier d'origine (« / » pour la racine), ou `null` s'il n'existe plus. */
+  readonly originalPath: string | null;
+  /** Date de suppression définitive automatique, ou `null` si la purge est immédiate. */
+  readonly purgeAt: string | null;
+  /** Suppression définitive en cours. */
+  readonly purging: boolean;
+}
+
+export interface RestoreResult {
+  readonly file: FileEntry;
+  /** Nouveau nom, si un élément du même nom occupait déjà la place. */
+  readonly renamedTo: string | null;
+  /** Le dossier d'origine n'existe plus : restauré à la racine. */
+  readonly movedToRoot: boolean;
 }
 
 export interface CreateDriveBody {
