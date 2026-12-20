@@ -1,9 +1,13 @@
 import {
   DISCORD_CDN_HOSTS,
+  decodeBase64Url,
+  decryptChunk,
+  importFileKey,
   sha256Hex,
   type DiscordWebhookClient,
   type FileDetail,
   type FileEntry,
+  type FileKey,
 } from '@disbox/shared';
 import type { Api } from '../api.ts';
 import type { TaskContext } from './store.ts';
@@ -84,9 +88,35 @@ async function readExactly(response: Response, size: number, onBytes: (count: nu
   return buffer;
 }
 
-/** Lit chaque morceau directement sur le CDN, vérifie taille et empreinte, puis l'écrit. */
-async function copyDirect(deps: DownloadDeps, file: FileDetail, writable: FileSystemWritableFileStream, context: TaskContext): Promise<void> {
+/** Destination d'un fichier : fichier choisi par l'utilisateur, ou fichier d'un dossier recréé. */
+export interface ContentTarget {
+  write(bytes: Uint8Array<ArrayBuffer>): Promise<void>;
+}
+
+/** Ce dont a besoin la copie d'un fichier : annulation et progression (octets en clair écrits). */
+export interface CopyContext {
+  readonly signal: AbortSignal;
+  progress(written: number): void;
+}
+
+async function fileKeyOf(deps: DownloadDeps, file: FileDetail): Promise<FileKey | null> {
+  if (!file.encryption) {
+    return null;
+  }
+  const raw = await deps.api.fileKey(deps.driveId, file.id);
+  if (raw === null) {
+    throw new Error('La clé de ce fichier chiffré est introuvable.');
+  }
+  return importFileKey(decodeBase64Url(raw));
+}
+
+/**
+ * Lit chaque morceau directement sur le CDN, vérifie taille et empreinte, le déchiffre au besoin
+ * (le tag est vérifié avant d'écrire quoi que ce soit), puis l'écrit.
+ */
+async function copyDirect(deps: DownloadDeps, file: FileDetail, writable: ContentTarget, context: CopyContext): Promise<void> {
   const client = await deps.client();
+  const key = await fileKeyOf(deps, file);
   let written = 0;
   for (const [index, chunk] of file.chunks.entries()) {
     let bytes: Uint8Array<ArrayBuffer> | undefined;
@@ -129,7 +159,7 @@ async function copyDirect(deps: DownloadDeps, file: FileDetail, writable: FileSy
         continue;
       }
       try {
-        bytes = await readExactly(response, size, (count) => context.progress(written + count, file.size));
+        bytes = await readExactly(response, size, (count) => context.progress(written + Math.min(count, chunk.plainSize ?? count)));
       } catch (error) {
         // Connexion coupée en pleine lecture : le morceau est relu en entier, comme après un échec de `fetch`.
         if (context.signal.aborted) {
@@ -145,14 +175,20 @@ async function copyDirect(deps: DownloadDeps, file: FileDetail, writable: FileSy
     if (chunk.sha256 && (await sha256Hex(bytes)) !== chunk.sha256) {
       throw new Error(`Empreinte SHA-256 invalide pour le morceau ${index + 1} : fichier altéré.`);
     }
-    await writable.write(bytes);
-    written += bytes.length;
-    context.progress(written, file.size);
+    const plain =
+      key === null
+        ? bytes
+        : await decryptChunk(key, file.id, chunk.offset ?? -1, chunk.plainSize ?? -1, bytes).catch((error: unknown) => {
+            throw new Error(`Morceau ${index + 1} altéré ou déplacé : déchiffrement refusé.`, { cause: error });
+          });
+    await writable.write(plain);
+    written += plain.length;
+    context.progress(written);
   }
 }
 
-/** Reçoit le flux déjà vérifié par le serveur et l'écrit sur le disque. */
-async function copyFromServer(deps: DownloadDeps, file: FileDetail, writable: FileSystemWritableFileStream, context: TaskContext): Promise<void> {
+/** Reçoit le flux déjà vérifié (et déchiffré) par le serveur et l'écrit sur le disque. */
+async function copyFromServer(deps: DownloadDeps, file: FileDetail, writable: ContentTarget, context: CopyContext): Promise<void> {
   const response = await fetch(deps.api.downloadUrl(deps.driveId, file.id), {
     credentials: 'same-origin',
     signal: context.signal,
@@ -170,11 +206,36 @@ async function copyFromServer(deps: DownloadDeps, file: FileDetail, writable: Fi
     }
     await writable.write(value);
     written += value.length;
-    context.progress(written, file.size);
+    context.progress(written);
   }
   if (written !== file.size) {
     throw new Error('Téléchargement interrompu : fichier incomplet.');
   }
+}
+
+/**
+ * Écrit le contenu d'un fichier : lecture directe depuis Discord quand le navigateur le permet,
+ * sinon via le serveur. Renvoie le chemin réellement emprunté.
+ */
+export async function writeFileContent(
+  deps: DownloadDeps,
+  file: FileDetail,
+  target: ContentTarget,
+  context: CopyContext,
+): Promise<'direct' | 'server'> {
+  if (!directBlocked) {
+    try {
+      await copyDirect(deps, file, target, context);
+      return 'direct';
+    } catch (error) {
+      if (!(error instanceof DirectUnavailable)) {
+        throw error;
+      }
+      directBlocked = true;
+    }
+  }
+  await copyFromServer(deps, file, target, context);
+  return 'server';
 }
 
 /** Télécharge vers un fichier choisi par l'utilisateur ; renvoie le chemin réellement emprunté. */
@@ -188,21 +249,10 @@ export async function downloadToHandle(
   try {
     const file = await deps.api.file(deps.driveId, entry.id);
     context.progress(0, file.size);
-    let route: 'direct' | 'server' = directBlocked ? 'server' : 'direct';
-    if (route === 'direct') {
-      try {
-        await copyDirect(deps, file, writable, context);
-      } catch (error) {
-        if (!(error instanceof DirectUnavailable)) {
-          throw error;
-        }
-        directBlocked = true;
-        route = 'server';
-      }
-    }
-    if (route === 'server') {
-      await copyFromServer(deps, file, writable, context);
-    }
+    const route = await writeFileContent(deps, file, writable, {
+      signal: context.signal,
+      progress: (written) => context.progress(written, file.size),
+    });
     await writable.close();
     return route;
   } catch (error) {

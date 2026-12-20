@@ -294,7 +294,8 @@ export function createApp({
   api.get('/drives/:driveId/files/:fileId/download', async (req, res) => {
     const driveId = driveParam(req);
     const file = files.detail(driveId, fileParam(req));
-    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger });
+    const fileKey = file.encryption === null ? null : files.fileKey(driveId, file.id);
+    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger, fileKey });
   });
 
   api.use(() => {
