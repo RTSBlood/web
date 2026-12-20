@@ -119,8 +119,14 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
       </td>
       <td className="col-actions">
         <div className="row-actions">
-          {entry.status === 'complete' && !isFolder && (
-            <button type="button" className="icon-button" aria-label={`Télécharger ${quoted}`} title="Télécharger" onClick={() => actions.download(entry)}>
+          {entry.status === 'complete' && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={isFolder ? `Télécharger le dossier ${quoted}` : `Télécharger ${quoted}`}
+              title={isFolder ? 'Télécharger le dossier' : 'Télécharger'}
+              onClick={() => actions.download(entry)}
+            >
               <Icon name="download" />
             </button>
           )}

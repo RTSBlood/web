@@ -5,11 +5,15 @@ import { formatBytes, formatDate } from '../lib/format.ts';
 import {
   UPLOAD_CONCURRENCY_CHOICES,
   readDownloadMode,
+  readFolderDownloadMode,
   readUploadConcurrency,
   writeDownloadMode,
+  writeFolderDownloadMode,
   writeUploadConcurrency,
   type DownloadMode,
+  type FolderDownloadMode,
 } from '../lib/storage.ts';
+import { canRecreateFolders } from '../transfers/folder-download.ts';
 import { applyThemePreference, readThemePreference, useSystemScheme, type ThemePreference } from '../lib/theme.ts';
 import { canSaveWithPicker } from '../transfers/download.ts';
 import { Modal } from './Modal.tsx';
@@ -30,6 +34,11 @@ interface SettingsDialogProps {
 export function SettingsDialog(props: SettingsDialogProps) {
   const { drive, config } = props;
   const [concurrency, setConcurrency] = useState(readUploadConcurrency);
+  const [folderMode, setFolderMode] = useState<FolderDownloadMode>(readFolderDownloadMode);
+  const chooseFolderMode = (value: FolderDownloadMode): void => {
+    setFolderMode(value);
+    writeFolderDownloadMode(value);
+  };
   const [encrypting, setEncrypting] = useState(false);
   const systemScheme = useSystemScheme();
   const [theme, setTheme] = useState<ThemePreference>(readThemePreference);
@@ -95,6 +104,42 @@ export function SettingsDialog(props: SettingsDialogProps) {
               <span>
                 Toujours via le serveur
                 <span className="choice-hint">Le gestionnaire de téléchargements du navigateur prend le relais. Fonctionne partout.</span>
+              </span>
+            </label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Téléchargement de dossiers</legend>
+            <label className="choice">
+              <input type="radio" name="folder-mode" value="auto" checked={folderMode === 'auto'} onChange={() => chooseFolderMode('auto')} />
+              <span>
+                Automatique
+                <span className="choice-hint">
+                  {canRecreateFolders()
+                    ? 'Recrée les dossiers sur votre ordinateur.'
+                    : 'Ce navigateur ne sait pas recréer des dossiers : archive ZIP.'}
+                </span>
+              </span>
+            </label>
+            <label className="choice">
+              <input
+                type="radio"
+                name="folder-mode"
+                value="folders"
+                checked={folderMode === 'folders'}
+                disabled={!canRecreateFolders()}
+                onChange={() => chooseFolderMode('folders')}
+              />
+              <span>
+                Recréer les dossiers
+                <span className="choice-hint">Chrome et Edge : reprise possible, les fichiers déjà complets sont ignorés.</span>
+              </span>
+            </label>
+            <label className="choice">
+              <input type="radio" name="folder-mode" value="zip" checked={folderMode === 'zip'} onChange={() => chooseFolderMode('zip')} />
+              <span>
+                Archive ZIP
+                <span className="choice-hint">Tous les navigateurs : le ZIP est écrit au fur et à mesure, sans reprise possible.</span>
               </span>
             </label>
           </fieldset>

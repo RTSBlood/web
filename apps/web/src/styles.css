@@ -1113,8 +1113,13 @@
     & section {
       display: grid;
       gap: 0.6rem;
+      justify-items: start;
       padding-block: 0.75rem;
       border-block-start: 1px solid var(--border);
+
+      & > :is(.inline-form, p, .settings-actions) {
+        justify-self: stretch;
+      }
     }
 
     & .modal-actions {

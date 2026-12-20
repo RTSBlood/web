@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DiscordWebhookClient,
   chunkPayloadSize,
+  localFileName,
   nextAvailableName,
   parseWebhookUrl,
   type DriveSummary,
@@ -13,6 +14,7 @@ import { api, errorMessage } from '../api.ts';
 import { Breadcrumbs } from '../components/Breadcrumbs.tsx';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { FileTable, type RowActions } from '../components/FileTable.tsx';
+import { FolderExistsDialog } from '../components/FolderExistsDialog.tsx';
 import { Icon, Logo } from '../components/Icon.tsx';
 import { MoveDialog } from '../components/MoveDialog.tsx';
 import { NameDialog } from '../components/NameDialog.tsx';
@@ -21,7 +23,7 @@ import { SettingsDialog } from '../components/SettingsDialog.tsx';
 import { Spinner } from '../components/Spinner.tsx';
 import { countLabel, formatDuration } from '../lib/format.ts';
 import { pushFolder, readFolderFromUrl, replaceFolder } from '../lib/navigation.ts';
-import { readDownloadMode, readUploadConcurrency } from '../lib/storage.ts';
+import { readDownloadMode, readFolderDownloadMode, readUploadConcurrency } from '../lib/storage.ts';
 import {
   ancestorsOf,
   buildTree,
@@ -34,6 +36,16 @@ import {
   type SortKey,
 } from '../lib/tree.ts';
 import { canSaveWithPicker, downloadToHandle, pickSaveTarget, startBrowserDownload } from '../transfers/download.ts';
+import {
+  canRecreateFolders,
+  downloadFolder,
+  ensureWritable,
+  existingDirectory,
+  folderSummary,
+  localNames,
+  pickDirectory,
+  planFolderDownload,
+} from '../transfers/folder-download.ts';
 import { fromDataTransfer, fromFileList, planUploads, type PickedFile } from '../transfers/plan.ts';
 import { removeEntries } from '../transfers/remove.ts';
 import { UploadSlots } from '../transfers/slots.ts';
@@ -48,6 +60,13 @@ type DialogState =
   | { readonly kind: 'settings' }
   | { readonly kind: 'remove-drive' }
   | { readonly kind: 'logout' }
+  | {
+      readonly kind: 'folder-exists';
+      readonly parent: FileSystemDirectoryHandle;
+      readonly name: string;
+      readonly alternative: string;
+      readonly entries: readonly FileEntry[];
+    }
   | null;
 
 interface DrivePageProps {
@@ -277,10 +296,81 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
     [drive.id, tree, currentFolderId, reload, store, uploadDeps, notify, tiers],
   );
 
+  /** Télécharge un dossier recréé sur le disque local (Chrome, Edge) dans `parent`/`name`. */
+  const startFolderDownload = useCallback(
+    (parent: FileSystemDirectoryHandle, name: string, entries: readonly FileEntry[], verify: boolean) => {
+      store.enqueue('download', `« ${name} »`, async (context) => {
+        const target = await parent.getDirectoryHandle(name, { create: true });
+        const plan = planFolderDownload(tree, entries);
+        const result = await downloadFolder({ api, driveId: drive.id, client: getClient }, target, plan, { verify }, context);
+        const summary = folderSummary(result);
+        if (result.failed.length > 0) {
+          throw new Error(summary);
+        }
+        return summary;
+      });
+    },
+    [store, tree, drive.id, getClient],
+  );
+
+  /**
+   * Dossiers et sélections : arborescence recréée si le navigateur le permet (et si le réglage
+   * le demande), sinon archive ZIP écrite en flux par le serveur.
+   */
+  const downloadMany = useCallback(
+    (entries: readonly FileEntry[], baseName?: string) => {
+      const [first] = entries;
+      if (!first) {
+        return;
+      }
+      const name = baseName ?? (entries.length === 1 ? localFileName(first.name) : `Disbox-${new Date().toISOString().slice(0, 10)}`);
+      if (readFolderDownloadMode() !== 'zip' && canRecreateFolders()) {
+        // Le sélecteur doit s'ouvrir pendant le clic : aucune attente avant cet appel.
+        pickDirectory()
+          .then(async (parent) => {
+            if (!parent) {
+              return;
+            }
+            if (!(await ensureWritable(parent))) {
+              notify('Disbox n’a pas le droit d’écrire dans ce dossier.', 'error');
+              return;
+            }
+            if (await existingDirectory(parent, name)) {
+              const taken = await localNames(parent);
+              let index = 2;
+              while (taken.has(`${name} (${index})`.toLowerCase())) {
+                index += 1;
+              }
+              setDialog({ kind: 'folder-exists', parent, name, alternative: `${name} (${index})`, entries });
+              return;
+            }
+            startFolderDownload(parent, name, entries, false);
+          })
+          .catch((error: unknown) => notify(errorMessage(error), 'error'));
+        return;
+      }
+      api
+        .createArchive(
+          drive.id,
+          entries.map((entry) => entry.id),
+        )
+        .then(({ url, name: archive }) => {
+          startBrowserDownload(url);
+          notify(`Archive « ${archive} » : le navigateur l’enregistre au fur et à mesure.`);
+        })
+        .catch((error: unknown) => notify(errorMessage(error), 'error'));
+    },
+    [drive.id, notify, startFolderDownload],
+  );
+
   const actions = useMemo<RowActions>(
     () => ({
       open: (entry) => navigate(entry.id),
       download: (entry) => {
+        if (entry.type === 'directory') {
+          downloadMany([entry]);
+          return;
+        }
         if (readDownloadMode() === 'auto' && canSaveWithPicker()) {
           // Le sélecteur doit s'ouvrir pendant le clic : aucune attente avant cet appel.
           pickSaveTarget(entry.name)
@@ -314,7 +404,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         resumeInput.current?.click();
       },
     }),
-    [navigate, store, drive.id, getClient, notify],
+    [navigate, store, drive.id, getClient, notify, downloadMany],
   );
 
   const onSort = (key: SortKey): void => {
@@ -454,11 +544,21 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
                 <Icon name="folder-plus" />
                 <span>Nouveau dossier</span>
               </button>
+              {folder && (
+                <button type="button" className="button" onClick={() => downloadMany([folder])}>
+                  <Icon name="download" />
+                  <span>Télécharger ce dossier</span>
+                </button>
+              )}
             </div>
           </div>
           {selectedEntries.length > 0 && (
             <div className="selection-bar">
               <span>{countLabel(selectedEntries.length, 'élément sélectionné', 'éléments sélectionnés')}</span>
+              <button type="button" className="button small" onClick={() => downloadMany(selectedEntries)}>
+                <Icon name="download" />
+                <span>Télécharger</span>
+              </button>
               <button type="button" className="button small" onClick={() => setDialog({ kind: 'move', entries: selectedEntries })}>
                 <Icon name="move" />
                 <span>Déplacer</span>
@@ -680,6 +780,18 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         >
           <p>Des transferts sont en cours : ils seront interrompus. Les envois pourront être repris plus tard.</p>
         </ConfirmDialog>
+      )}
+      {dialog?.kind === 'folder-exists' && (
+        <FolderExistsDialog
+          name={dialog.name}
+          alternative={dialog.alternative}
+          onChoose={(choice) =>
+            choice.kind === 'resume'
+              ? startFolderDownload(dialog.parent, dialog.name, dialog.entries, choice.verify)
+              : startFolderDownload(dialog.parent, dialog.alternative, dialog.entries, false)
+          }
+          onClose={() => setDialog((current) => (current?.kind === 'folder-exists' ? null : current))}
+        />
       )}
     </>
   );

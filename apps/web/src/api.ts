@@ -91,6 +91,9 @@ export const api = {
     (await request<{ key: string | null }>('GET', `${filePath(driveId, id)}/key`)).key,
 
   downloadUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/download`,
+  /** Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes). */
+  createArchive: (driveId: string, ids: readonly number[]) =>
+    request<{ name: string; url: string }>('POST', `${drivePath(driveId)}/archives`, { ids }),
 };
 
 export type Api = typeof api;

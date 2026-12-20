@@ -53,3 +53,16 @@ export function readUploadConcurrency(): number {
 export function writeUploadConcurrency(value: number): void {
   writeSetting(CONCURRENCY_KEY, value === DEFAULT_UPLOAD_CONCURRENCY ? null : String(value));
 }
+
+export type FolderDownloadMode = 'auto' | 'folders' | 'zip';
+const FOLDER_MODE_KEY = 'disbox:folder-download';
+
+/** Réglage « Téléchargement de dossiers » : recréer les dossiers (Chrome, Edge) ou archive ZIP. */
+export function readFolderDownloadMode(): FolderDownloadMode {
+  const value = readSetting(FOLDER_MODE_KEY);
+  return value === 'folders' || value === 'zip' ? value : 'auto';
+}
+
+export function writeFolderDownloadMode(mode: FolderDownloadMode): void {
+  writeSetting(FOLDER_MODE_KEY, mode === 'auto' ? null : mode);
+}
