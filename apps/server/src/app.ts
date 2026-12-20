@@ -17,7 +17,8 @@ import type { Config } from './config.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import type { MasterKeySource } from './crypto/master-key.ts';
 import { schemaVersion } from './db.ts';
-import { sendFileDownload } from './download.ts';
+import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
+import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
 import { HttpError } from './errors.ts';
 import { FilesRepo } from './files-repo.ts';
@@ -30,6 +31,7 @@ import {
   securityHeaders,
 } from './security.ts';
 import { readPositiveId } from './validate.ts';
+import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
 
 export interface AppDeps {
   readonly config: Config;
@@ -134,6 +136,7 @@ export function createApp({
   const drives = new DrivesRepo(db, files, cipher);
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
+  const archives = new ArchiveTokens(now);
 
   const clientFor = (driveId: string): DiscordWebhookClient => {
     let client = clients.get(driveId);
@@ -296,6 +299,60 @@ export function createApp({
     const file = files.detail(driveId, fileParam(req));
     const fileKey = file.encryption === null ? null : files.fileKey(driveId, file.id);
     await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger, fileKey });
+  });
+
+  /** Prépare une archive ZIP (dossier ou sélection) ; le navigateur la télécharge ensuite par un lien. */
+  api.post('/drives/:driveId/archives', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    const ids = readArchiveIds(req.body);
+    const roots = selectedRoots(files.list(driveId), ids);
+    const name = archiveName(roots, new Date(now()));
+    const token = archives.create(driveId, ids, name);
+    res.status(201).json({ name, url: `/api/drives/${driveId}/archives/${token}/download` });
+  });
+
+  /**
+   * ZIP écrit en flux : le gestionnaire de téléchargements l'enregistre au fur et à mesure.
+   * `Content-Length` exact quand toutes les tailles sont connues ; pas de reprise `Range`.
+   */
+  api.get('/drives/:driveId/archives/:token/download', async (req, res) => {
+    const driveId = driveParam(req);
+    const pending = archives.get(driveId, typeof req.params.token === 'string' ? req.params.token : '');
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        controller.abort();
+      }
+    });
+    const { signal } = controller;
+    const client = clientFor(driveId);
+    const items = archiveItems(files, driveId, pending.ids, (fileKey) => ({ client, fetch: fetchImpl, logger, fileKey }), signal);
+    const size = await archiveSize(items);
+    res.status(200);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', contentDisposition(pending.name));
+    res.setHeader('Cache-Control', 'no-store');
+    if (size !== null) {
+      res.setHeader('Content-Length', String(size));
+    }
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.flushHeaders();
+    try {
+      await writeArchive(new ZipWriter(responseSink(res, signal)), items);
+      res.end();
+    } catch (error) {
+      if (signal.aborted) {
+        logger.debug('Archive interrompue par le navigateur', { drive: driveId.slice(0, 12) });
+        return;
+      }
+      logger.error('Échec de l’archive ZIP', { drive: driveId.slice(0, 12), error });
+      // Jamais de ZIP silencieusement tronqué : le navigateur marque le téléchargement en échec.
+      res.destroy(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 
   api.use(() => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { MAX_NAME_LENGTH } from '../src/constants.ts';
-import { nextAvailableName, normalizeName, validateName } from '../src/names.ts';
+import { localFileName, nextAvailableName, normalizeName, uniqueLocalName, validateName } from '../src/names.ts';
 
 describe('validateName', () => {
   it('accepte les noms usuels, accents et espaces compris', () => {
@@ -43,5 +43,36 @@ describe('nextAvailableName', () => {
     const result = nextAvailableName(long, new Set([long]));
     assert.ok(result.length <= MAX_NAME_LENGTH);
     assert.ok(result.endsWith(' (1).bin'));
+  });
+});
+
+describe('noms de fichiers locaux (Windows)', () => {
+  it('remplace les caractères interdits et retire points et espaces finaux', () => {
+    assert.equal(localFileName('a<b>c:d"e/f\\g|h?i*j.txt'), 'a_b_c_d_e_f_g_h_i_j.txt');
+    assert.equal(localFileName('fin. . '), 'fin');
+    assert.equal(localFileName('tab\tnul\u0000.txt'), 'tab_nul_.txt');
+    assert.equal(localFileName('...'), '_');
+    assert.equal(localFileName('Été 🎒.png'), 'Été 🎒.png');
+  });
+
+  it('suffixe les noms réservés, avec ou sans extension', () => {
+    assert.equal(localFileName('CON'), 'CON_');
+    assert.equal(localFileName('nul.txt'), 'nul_.txt');
+    assert.equal(localFileName('com1.tar.gz'), 'com1_.tar.gz');
+    assert.equal(localFileName('Lpt9'), 'Lpt9_');
+    assert.equal(localFileName('console.txt'), 'console.txt');
+  });
+
+  it('limite à 255 caractères en gardant l’extension', () => {
+    const name = localFileName(`${'x'.repeat(300)}.pdf`);
+    assert.equal(name.length, 255);
+    assert.ok(name.endsWith('.pdf'));
+  });
+
+  it('départage les homonymes après nettoyage, sans tenir compte de la casse', () => {
+    const taken = new Set<string>();
+    assert.equal(uniqueLocalName('a:b.txt', taken), 'a_b.txt');
+    assert.equal(uniqueLocalName('a?b.txt', taken), 'a_b (1).txt');
+    assert.equal(uniqueLocalName('A_B.TXT', taken), 'A_B (2).TXT');
   });
 });

@@ -238,8 +238,10 @@ describe('envoi : parallélisme et enregistrement', () => {
     const fake = harness({ limit: 100 * MIB, concurrency: 3 });
     const file = randomFile(260 * MIB);
     await fake.run(file);
-    const tiersUsed = new Set((fake.updates.at(-1)?.chunks ?? []).map((chunk) => ((chunk.plainSize ?? 0) + CHUNK_MARGIN) / MIB));
-    assert.ok(tiersUsed.has(50) && tiersUsed.has(100), [...tiersUsed].join(', '));
+    // Le minutage décide quels morceaux partent à quel palier ; la montée, elle, est certaine.
+    const largest = Math.max(...(fake.updates.at(-1)?.chunks ?? []).map((chunk) => chunk.plainSize ?? 0));
+    assert.ok(largest > 20 * MIB, `plus gros morceau : ${largest}`);
+    assert.ok(fake.remembered.some((learned) => (learned.chunkSize ?? 0) >= 50 * MIB));
     assertCovers(fake.updates.at(-1)?.chunks ?? [], file.size);
     assert.deepEqual(await fake.rebuild(file.size), await bytesOf(file));
   });

@@ -44,3 +44,38 @@ export function nextAvailableName(name: string, taken: ReadonlySet<string>): str
     }
   }
 }
+
+// eslint-disable-next-line no-control-regex -- caractères interdits par Windows, contrôles compris
+const WINDOWS_FORBIDDEN = /[<>:"/\\|?*\u0000-\u001f]/g;
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i;
+
+/**
+ * Nom utilisable sur Windows (et donc partout) pour un fichier ou un dossier recréé sur le disque
+ * local ou dans un ZIP : caractères interdits remplacés, points et espaces finaux retirés, noms
+ * réservés suffixés, 255 caractères au plus.
+ */
+export function localFileName(name: string): string {
+  let safe = name.normalize('NFC').replace(WINDOWS_FORBIDDEN, '_').replace(/[. ]+$/, '');
+  const dot = safe.indexOf('.');
+  const base = dot > 0 ? safe.slice(0, dot) : safe;
+  if (WINDOWS_RESERVED.test(base.trimEnd())) {
+    safe = `${base}_${dot > 0 ? safe.slice(dot) : ''}`;
+  }
+  if (safe.length > MAX_NAME_LENGTH) {
+    const extension = safe.lastIndexOf('.');
+    const tail = extension > 0 && safe.length - extension <= 16 ? safe.slice(extension) : '';
+    safe = `${safe.slice(0, MAX_NAME_LENGTH - tail.length).replace(/[. ]+$/, '')}${tail}`;
+  }
+  return safe === '' || safe === '.' || safe === '..' ? '_' : safe;
+}
+
+/**
+ * Attribue un nom local libre dans un dossier : `taken` contient les noms déjà pris, en minuscules
+ * (Windows et macOS ne distinguent pas « A.txt » de « a.txt »).
+ */
+export function uniqueLocalName(name: string, taken: Set<string>): string {
+  const view = { has: (candidate: string) => taken.has(candidate.toLowerCase()) } as ReadonlySet<string>;
+  const chosen = nextAvailableName(localFileName(name), view);
+  taken.add(chosen.toLowerCase());
+  return chosen;
+}
