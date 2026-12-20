@@ -1,4 +1,5 @@
 export * from './api.ts';
+export * from './chunk-tiers.ts';
 export * from './chunks.ts';
 export * from './constants.ts';
 export * from './discord.ts';
