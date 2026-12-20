@@ -1,8 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import express, { type ErrorRequestHandler, type Request } from 'express';
-import { APP_VERSION, DiscordError, DiscordWebhookClient, type ServerConfig } from '@disbox/shared';
+import { APP_VERSION, DiscordError, DiscordWebhookClient, parseWebhookUrl, previewTypeOf, type ServerConfig } from '@disbox/shared';
 import {
   AttemptLimiter,
   clearSessionCookies,
@@ -14,7 +14,14 @@ import {
   verifySessionToken,
 } from './auth.ts';
 import type { Config } from './config.ts';
-import { sendFileDownload } from './download.ts';
+import type { MasterKeySource } from './crypto/master-key.ts';
+import { BackupService, downloadBackup, restoreInto } from './backup.ts';
+import { FieldCipher as Cipher } from './crypto/envelope.ts';
+import { unlockKeyring } from './crypto/keyring.ts';
+import { MasterKeyError } from './crypto/master-key.ts';
+import { SCHEMA_VERSION, migrate, schemaVersion } from './db.ts';
+import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
+import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
 import { HttpError } from './errors.ts';
 import { FilesRepo } from './files-repo.ts';
@@ -23,18 +30,31 @@ import {
   buildContentSecurityPolicy,
   fetchMetadataGuard,
   inlineScriptHashes,
+  previewSecurityHeaders,
   requireJsonBody,
   securityHeaders,
 } from './security.ts';
+import { IntegrityChecker } from './integrity.ts';
+import { PasskeyService, type WebAuthnVerifier } from './passkeys.ts';
+import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
+import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
 
 export interface AppDeps {
   readonly config: Config;
   readonly db: DatabaseSync;
+  /** Chiffreur des colonnes sensibles (trousseau déverrouillé). */
+  readonly cipher: Cipher;
+  /** Origine de la clé maîtresse, affichée par `/api/health` (jamais la clé). */
+  readonly keySource?: MasterKeySource;
+  /** Clé maîtresse : seulement pour restaurer une sauvegarde depuis l'écran d'accueil. */
+  readonly masterKey?: Buffer;
   readonly logger: Logger;
   /** Injecté par les tests ; `fetch` global sinon. */
   readonly fetch?: typeof fetch;
   readonly now?: () => number;
+  /** Tests : vérification WebAuthn simulée. */
+  readonly webauthn?: WebAuthnVerifier;
 }
 
 const DRIVE_ID = /^[0-9a-f]{64}$/;
@@ -114,11 +134,24 @@ function mountWebApp(app: express.Express, webDir: string, logger: Logger): void
   });
 }
 
-export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fetch, now = Date.now }: AppDeps): express.Express {
-  const files = new FilesRepo(db);
-  const drives = new DrivesRepo(db, files);
+export function createApp({
+  config,
+  db,
+  cipher,
+  keySource,
+  masterKey,
+  logger,
+  fetch: fetchImpl = globalThis.fetch,
+  now = Date.now,
+  webauthn,
+}: AppDeps): express.Express {
+  const files = new FilesRepo(db, cipher);
+  const drives = new DrivesRepo(db, files, cipher);
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
+  const archives = new ArchiveTokens(now);
+  const passkeys = new PasskeyService({ db, publicOrigin: config.publicOrigin, now, ...(webauthn ? { verifier: webauthn } : {}) });
+  const trash = new TrashRepo(db, cipher, files, config.trashDays);
 
   const clientFor = (driveId: string): DiscordWebhookClient => {
     let client = clients.get(driveId);
@@ -131,6 +164,41 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
     }
     return client;
   };
+
+  const purger = new TrashPurger({
+    db,
+    cipher,
+    logger,
+    retentionDays: config.trashDays,
+    now,
+    clientFor: (driveId) => {
+      try {
+        return clientFor(driveId);
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  const safeClientFor = (driveId: string): DiscordWebhookClient | null => {
+    try {
+      return clientFor(driveId);
+    } catch {
+      return null;
+    }
+  };
+  const backups = new BackupService({
+    db,
+    dataDir: config.dataDir,
+    logger,
+    clientFor: safeClientFor,
+    intervalHours: config.backupIntervalHours,
+    keep: config.backupKeep,
+    chunkCeilingMib: config.chunkCeilingMib,
+    now,
+  });
+
+  const integrity = new IntegrityChecker({ db, files, clientFor, fetch: fetchImpl, logger, now });
 
   const driveParam = (req: Request): string => {
     const id = req.params.driveId;
@@ -164,12 +232,46 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   api.use(requireJsonBody);
 
   api.get('/health', (_req, res) => {
-    res.json({ status: 'ok', version: APP_VERSION });
+    res.json({
+      status: 'ok',
+      version: APP_VERSION,
+      schema: schemaVersion(db),
+      encryption: { atRest: true, keySource: keySource ?? null, keyId: cipher.activeKeyId },
+    });
   });
 
   api.get('/session', (req, res) => {
     const token = sessionTokenOf(req);
-    res.json({ authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()) });
+    res.json({
+      authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()),
+      passkeys: passkeys.count() > 0,
+    });
+  });
+
+  /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
+  api.post('/session/passkey/options', async (req, res) => {
+    res.json(await passkeys.authenticationOptions(req));
+  });
+
+  api.post('/session/passkey', express.json({ limit: '64kb' }), async (req, res) => {
+    const key = req.ip ?? 'inconnu';
+    const waitMs = loginAttempts.blockedFor(key);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
+    }
+    const result = await passkeys.authenticate(req, req.body);
+    if (result !== 'ok') {
+      loginAttempts.fail(key);
+      logger.warn('Échec de connexion par passkey', { ip: key });
+      // 404 : le navigateur peut signaler au gestionnaire de mots de passe une clé qui n'existe plus ici.
+      throw result === 'unknown'
+        ? new HttpError('NOT_FOUND', 'Cette clé d’accès n’est plus enregistrée sur ce Disbox.')
+        : new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
+    }
+    loginAttempts.reset(key);
+    setSessionCookie(req, res, createSessionToken(config.sessionSecret, now() + config.sessionTtlMs), config.sessionTtlMs);
+    res.status(204).end();
   });
 
   // Sans session, seul le petit corps de la connexion est lu.
@@ -202,8 +304,77 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   api.use(express.json({ limit: '16mb' }));
 
   api.get('/config', (_req, res) => {
-    const body: ServerConfig = { version: APP_VERSION, defaultChunkSize: config.defaultChunkSize };
+    const body: ServerConfig = {
+      version: APP_VERSION,
+      chunkCeilingMib: config.chunkCeilingMib,
+      chunkMode: config.chunkMode,
+      chunkReprobeDays: config.chunkReprobeDays,
+      trashDays: config.trashDays,
+      backupIntervalHours: config.backupIntervalHours,
+    };
     res.json(body);
+  });
+
+  /**
+   * Copies d'avant migration (non chiffrées : elles contiennent les webhooks en clair) : à supprimer
+   * une fois la migration vérifiée.
+   */
+  const migrationBackupsDir = join(config.dataDir, 'backups');
+  const MIGRATION_BACKUP = /^disbox-avant-[\w.-]+\.db$/;
+  api.get('/migration-backups', (_req, res) => {
+    const names = existsSync(migrationBackupsDir) ? readdirSync(migrationBackupsDir).filter((name) => MIGRATION_BACKUP.test(name)) : [];
+    const files = names
+      .map((name) => {
+        const stats = statSync(join(migrationBackupsDir, name));
+        return { name, size: stats.size, createdAt: stats.mtime.toISOString() };
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    res.json({ files });
+  });
+
+  api.delete('/migration-backups/:name', (req, res) => {
+    const name = String(req.params.name);
+    const path = join(migrationBackupsDir, name);
+    if (!MIGRATION_BACKUP.test(name) || !existsSync(path)) {
+      throw new HttpError('NOT_FOUND', 'Copie introuvable.');
+    }
+    rmSync(path);
+    logger.info('Copie d’avant migration supprimée', { file: name });
+    res.status(204).end();
+  });
+
+  api.get('/passkeys', (req, res) => {
+    res.json({ passkeys: passkeys.list(), rpID: passkeys.relyingParty(req).rpID, userId: passkeys.userId() });
+  });
+
+  /** Ajouter une passkey est une opération sensible : le mot de passe est redemandé. */
+  api.post('/passkeys/options', async (req, res) => {
+    const key = req.ip ?? 'inconnu';
+    const waitMs = loginAttempts.blockedFor(key);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
+    }
+    if (!passwordMatches((req.body as { password?: unknown } | undefined)?.password, config.password)) {
+      loginAttempts.fail(key);
+      throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
+    }
+    loginAttempts.reset(key);
+    res.json(await passkeys.registrationOptions(req));
+  });
+
+  api.post('/passkeys', async (req, res) => {
+    res.status(201).json({ passkey: await passkeys.register(req, req.body) });
+  });
+
+  api.patch('/passkeys/:passkeyId', (req, res) => {
+    passkeys.rename(String(req.params.passkeyId), (req.body as { name?: unknown } | undefined)?.name);
+    res.status(204).end();
+  });
+
+  api.delete('/passkeys/:passkeyId', (req, res) => {
+    passkeys.remove(String(req.params.passkeyId));
+    res.status(204).end();
   });
 
   api.get('/drives', (_req, res) => {
@@ -237,13 +408,14 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   api.get('/drives/:driveId/files', (req, res) => {
     const id = driveParam(req);
     drives.get(id);
-    res.json({ files: files.list(id) });
+    res.json({ files: files.list(id), trashCount: trash.count(id), damaged: integrity.damagedFiles(id) });
   });
 
   api.post('/drives/:driveId/files', (req, res) => {
     const id = driveParam(req);
     drives.get(id);
-    res.status(201).json({ file: files.create(id, req.body) });
+    const { encryptContent } = drives.get(id);
+    res.status(201).json({ file: files.create(id, req.body, { encryptContent }) });
   });
 
   api.get('/drives/:driveId/files/:fileId', (req, res) => {
@@ -259,10 +431,232 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
     res.status(204).end();
   });
 
+  /** Clé du contenu d'un fichier chiffré, pour l'envoi, la reprise et la lecture directe depuis Discord. */
+  api.get('/drives/:driveId/files/:fileId/key', (req, res) => {
+    const key = files.fileKey(driveParam(req), fileParam(req));
+    res.json({ key: key === null ? null : key.toString('base64url') });
+  });
+
   api.get('/drives/:driveId/files/:fileId/download', async (req, res) => {
     const driveId = driveParam(req);
     const file = files.detail(driveId, fileParam(req));
-    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger });
+    const fileKey = file.encryption === null ? null : files.fileKey(driveId, file.id);
+    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger, fileKey });
+  });
+
+  /**
+   * Aperçu : flux `inline` avec `Range` (lecture vidéo, premier Mio d'un texte), déchiffrement compris,
+   * pour une liste blanche de types ; le texte (HTML compris) est servi en text/plain.
+   */
+  api.get('/drives/:driveId/files/:fileId/preview', async (req, res) => {
+    const driveId = driveParam(req);
+    const file = files.detail(driveId, fileParam(req));
+    const type = previewTypeOf(file.name);
+    if (!type || file.type !== 'file') {
+      throw new HttpError('UNSUPPORTED_MEDIA_TYPE', 'Pas d’aperçu pour ce type de fichier : téléchargez-le.');
+    }
+    const fileKey = file.encryption === null ? null : files.fileKey(driveId, file.id);
+    await sendFileDownload(req, res, file, { client: clientFor(driveId), fetch: fetchImpl, logger, fileKey }, 'inline', {
+      'Content-Type': type.contentType,
+      ...previewSecurityHeaders(type.kind === 'pdf'),
+    });
+  });
+
+  /** Prépare une archive ZIP (dossier ou sélection) ; le navigateur la télécharge ensuite par un lien. */
+  api.post('/drives/:driveId/archives', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    const ids = readArchiveIds(req.body);
+    const roots = selectedRoots(files.list(driveId), ids);
+    const name = archiveName(roots, new Date(now()));
+    const token = archives.create(driveId, ids, name);
+    res.status(201).json({ name, url: `/api/drives/${driveId}/archives/${token}/download` });
+  });
+
+  /**
+   * ZIP écrit en flux : le gestionnaire de téléchargements l'enregistre au fur et à mesure.
+   * `Content-Length` exact quand toutes les tailles sont connues ; pas de reprise `Range`.
+   */
+  api.get('/drives/:driveId/archives/:token/download', async (req, res) => {
+    const driveId = driveParam(req);
+    const pending = archives.get(driveId, typeof req.params.token === 'string' ? req.params.token : '');
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        controller.abort();
+      }
+    });
+    const { signal } = controller;
+    const client = clientFor(driveId);
+    const items = archiveItems(files, driveId, pending.ids, (fileKey) => ({ client, fetch: fetchImpl, logger, fileKey }), signal);
+    const size = await archiveSize(items);
+    res.status(200);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', contentDisposition(pending.name));
+    res.setHeader('Cache-Control', 'no-store');
+    if (size !== null) {
+      res.setHeader('Content-Length', String(size));
+    }
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.flushHeaders();
+    try {
+      await writeArchive(new ZipWriter(responseSink(res, signal)), items);
+      res.end();
+    } catch (error) {
+      if (signal.aborted) {
+        logger.debug('Archive interrompue par le navigateur', { drive: driveId.slice(0, 12) });
+        return;
+      }
+      logger.error('Échec de l’archive ZIP', { drive: driveId.slice(0, 12), error });
+      // Jamais de ZIP silencieusement tronqué : le navigateur marque le téléchargement en échec.
+      res.destroy(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+
+  /** État des sauvegardes chiffrées sur Discord, disque par disque. */
+  api.get('/backups', (_req, res) => {
+    const last = backups.lastByDrive();
+    res.json({
+      intervalHours: config.backupIntervalHours,
+      keep: config.backupKeep,
+      renameWebhook: backups.renameWebhook,
+      running: backups.running,
+      drives: drives.list().map((drive) => ({
+        driveId: drive.id,
+        name: drive.name,
+        backupEnabled: drive.backupEnabled,
+        last: last.get(drive.id) ?? null,
+      })),
+    });
+  });
+
+  /** « Sauvegarder maintenant » : tous les disques dont la sauvegarde est activée, même sans changement. */
+  api.post('/backups', (_req, res) => {
+    void backups.run({ force: true });
+    res.status(202).json({ running: true });
+  });
+
+  api.patch('/backups', (req, res) => {
+    const value = (req.body as { renameWebhook?: unknown } | undefined)?.renameWebhook;
+    if (typeof value !== 'boolean') {
+      throw new HttpError('VALIDATION', 'renameWebhook doit valoir true ou false.');
+    }
+    backups.renameWebhook = value;
+    res.json({ renameWebhook: value });
+  });
+
+  /**
+   * Restauration depuis l'écran d'accueil : seulement sur une base vide (aucun disque, aucun fichier),
+   * avec la clé maîtresse du serveur, qui doit être celle de l'installation sauvegardée.
+   */
+  api.post('/restore', async (req, res) => {
+    const body = (req.body ?? {}) as { webhookUrl?: unknown; manifestId?: unknown };
+    const webhook = typeof body.webhookUrl === 'string' ? parseWebhookUrl(body.webhookUrl) : null;
+    if (!webhook) {
+      throw new HttpError('VALIDATION', 'URL de webhook Discord invalide.');
+    }
+    const manifestId = typeof body.manifestId === 'string' && /^\d{17,20}$/.test(body.manifestId.trim()) ? body.manifestId.trim() : null;
+    const used = db.prepare('SELECT (SELECT count(*) FROM drives) + (SELECT count(*) FROM files) AS total').get() as { total: number };
+    if (used.total > 0) {
+      throw new HttpError('CONFLICT', 'La restauration n’est possible que sur une installation vide (aucun disque, aucun fichier).');
+    }
+    if (!masterKey || config.databasePath === ':memory:') {
+      throw new HttpError('CONFLICT', 'Restauration indisponible sur ce serveur.');
+    }
+    const client = new DiscordWebhookClient(webhook, { fetch: fetchImpl });
+    const { data } = await downloadBackup(client, fetchImpl, manifestId).catch((error: unknown) => {
+      if (error instanceof HttpError || error instanceof DiscordError) {
+        throw error;
+      }
+      throw new HttpError('UPSTREAM', error instanceof Error ? error.message : 'Sauvegarde illisible.', { cause: error });
+    });
+    try {
+      await restoreInto(data, masterKey, config.databasePath, config.dataDir, SCHEMA_VERSION);
+    } catch (error) {
+      if (error instanceof MasterKeyError) {
+        throw new HttpError(
+          'CONFLICT',
+          'Cette sauvegarde a été chiffrée avec une autre clé maîtresse : mettez dans DISBOX_MASTER_KEY celle de ' +
+            'l’installation d’origine, redémarrez (cette installation vide est alors recréée avec cette clé), puis recommencez.',
+          { cause: error },
+        );
+      }
+      throw new HttpError('CONFLICT', error instanceof Error ? error.message : 'Restauration impossible.', { cause: error });
+    }
+    // La base vient d'être remplacée : schéma à jour, puis trousseau restauré pour tous les dépôts.
+    const restored = Cipher.fromKeyring(unlockKeyring(db, masterKey));
+    migrate(db, { keys: { cipherFor: () => restored } });
+    cipher.adopt(restored);
+    clients.clear();
+    logger.info('Base restaurée depuis une sauvegarde Discord', { drives: drives.list().length });
+    res.json({ drives: drives.list() });
+  });
+
+  /** Vérification d'intégrité : rapide (messages, pièces jointes, tailles) ou approfondie (empreintes). */
+  api.post('/drives/:driveId/integrity', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    const deep = (req.body as { deep?: unknown } | undefined)?.deep === true;
+    res.status(202).json({ report: integrity.start(driveId, deep) });
+  });
+
+  api.get('/drives/:driveId/integrity', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    res.json({ report: integrity.report(driveId) });
+  });
+
+  api.delete('/drives/:driveId/integrity', (req, res) => {
+    integrity.cancel(driveParam(req));
+    res.status(202).json({ cancelled: true });
+  });
+
+  const rootParam = (req: Request): number => {
+    const id = readPositiveId(typeof req.params.rootId === 'string' ? req.params.rootId : undefined);
+    if (id === null) {
+      throw new HttpError('NOT_FOUND', 'Élément introuvable dans la corbeille.');
+    }
+    return id;
+  };
+
+  /** Met un élément (et son contenu) à la corbeille ; sans rétention, la suppression est immédiate. */
+  api.post('/drives/:driveId/files/:fileId/trash', (req, res) => {
+    const driveId = driveParam(req);
+    const item = trash.trash(driveId, fileParam(req));
+    const immediate = config.trashDays === 0;
+    if (immediate) {
+      trash.markForPurge(driveId, item.id);
+      purger.schedule();
+    }
+    res.json({ item, purging: immediate });
+  });
+
+  api.get('/drives/:driveId/trash', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    res.json({ items: trash.list(driveId), retentionDays: config.trashDays });
+  });
+
+  api.post('/drives/:driveId/trash/:rootId/restore', (req, res) => {
+    res.json(trash.restore(driveParam(req), rootParam(req)));
+  });
+
+  /** Suppression définitive (messages Discord compris), faite par le serveur en arrière-plan. */
+  api.delete('/drives/:driveId/trash/:rootId', (req, res) => {
+    trash.markForPurge(driveParam(req), rootParam(req));
+    purger.schedule();
+    res.status(202).json({ purging: true });
+  });
+
+  api.delete('/drives/:driveId/trash', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    const count = trash.markForPurge(driveId, null);
+    purger.schedule();
+    res.status(202).json({ purging: count > 0 });
   });
 
   api.use(() => {
@@ -270,7 +664,19 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   });
 
   app.use('/api', api);
+  app.locals.purger = purger;
+  app.locals.backups = backups;
+  app.locals.integrity = integrity;
   mountWebApp(app, config.webDir, logger);
   app.use(errorHandler(logger));
   return app;
+}
+
+/** Tâches de fond de l'application (démarrées par le serveur, pilotées par les tests). */
+export function jobsOf(app: express.Express): { purger: TrashPurger; backups: BackupService; integrity: IntegrityChecker } {
+  return {
+    purger: app.locals.purger as TrashPurger,
+    backups: app.locals.backups as BackupService,
+    integrity: app.locals.integrity as IntegrityChecker,
+  };
 }

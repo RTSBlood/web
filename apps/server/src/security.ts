@@ -26,6 +26,9 @@ export function buildContentSecurityPolicy(scriptHashes: readonly string[] = [])
     `script-src ${["'self'", ...scriptHashes.map((hash) => `'sha256-${hash}'`)].join(' ')}`,
     "style-src 'self'",
     "img-src 'self'",
+    // Aperçus : vidéo et audio, PDF dans un cadre, servis par l'API de même origine.
+    "media-src 'self'",
+    "frame-src 'self'",
     "font-src 'self'",
     `connect-src 'self' https://discord.com ${DISCORD_CDN_HOSTS.map((host) => `https://${host}`).join(' ')}`,
     "manifest-src 'self'",
@@ -52,6 +55,27 @@ export function securityHeaders(contentSecurityPolicy: string): RequestHandler {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     }
     next();
+  };
+}
+
+/**
+ * CSP propre à une ressource d'aperçu : rien ne s'exécute (bac à sable), aucune requête vers ailleurs.
+ * Seul un PDF peut être affiché dans un cadre de l'application.
+ */
+export function previewSecurityHeaders(framed: boolean): Record<string, string> {
+  const policy = [
+    "default-src 'none'",
+    "img-src 'self'",
+    "media-src 'self'",
+    "style-src 'unsafe-inline'",
+    // Vérifié dans Chromium : sa visionneuse PDF fonctionne aussi dans un document en bac à sable.
+    'sandbox',
+    framed ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
+  ].join('; ');
+  return {
+    'Content-Security-Policy': policy,
+    'X-Frame-Options': framed ? 'SAMEORIGIN' : 'DENY',
+    'X-Content-Type-Options': 'nosniff',
   };
 }
 

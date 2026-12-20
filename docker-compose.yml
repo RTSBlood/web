@@ -11,6 +11,10 @@ services:
       HOST: 0.0.0.0
       PORT: 8080
       DISBOX_DATA_DIR: /data
+      # Clé maîtresse en secret Docker plutôt que dans .env (décommentez aussi « secrets » plus bas) :
+      # DISBOX_MASTER_KEY_FILE: /run/secrets/disbox_master_key
+    # secrets:
+    #   - disbox_master_key
     ports:
       # Par défaut, accessible uniquement depuis cette machine (127.0.0.1).
       - "${DISBOX_BIND:-127.0.0.1}:${DISBOX_PORT:-8080}:8080"
@@ -26,3 +30,9 @@ services:
 
 volumes:
   disbox-data:
+
+# Secret Docker pour la clé maîtresse : créez le fichier (une ligne, 32 caractères ou plus), protégez-le
+# (chmod 600), gardez-en une copie ailleurs, puis décommentez ces lignes et celles du service.
+# secrets:
+#   disbox_master_key:
+#     file: ./disbox_master_key.txt

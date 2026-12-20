@@ -1,0 +1,32 @@
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+
+/** Charge une fixture SQL (`test/fixtures/*.sql`) dans une base en mémoire. */
+export function loadFixture(name: string): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+  return db;
+}
+
+/** Représentation complète d'une base (schéma, lignes, version) pour vérifier qu'elle n'a pas bougé. */
+export function snapshot(db: DatabaseSync): string {
+  const objects = db
+    .prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+    .all() as { type: string; name: string; sql: string | null }[];
+  const tables = Object.fromEntries(
+    objects
+      .filter((object) => object.type === 'table')
+      .map((table) => [table.name, db.prepare(`SELECT * FROM "${table.name}" ORDER BY rowid`).all()]),
+  );
+  return JSON.stringify({ version: db.prepare('PRAGMA user_version').get(), objects, tables });
+}
+
+/** Comme `snapshot`, pour une base sur disque ouverte en lecture seule puis refermée. */
+export function snapshotFile(path: string): string {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return snapshot(db);
+  } finally {
+    db.close();
+  }
+}

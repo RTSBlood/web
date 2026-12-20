@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import {
   DiscordError,
   MIB,
+  encryptChunk,
+  importFileKey,
   sha256Hex,
   type DiscordMessage,
   type DiscordWebhookClient,
@@ -13,6 +15,8 @@ import type { Api } from '../src/api.ts';
 import { downloadToHandle } from '../src/transfers/download.ts';
 import { fromFileList, safeName } from '../src/transfers/plan.ts';
 import { TransferStore, type TaskContext, type Transfer } from '../src/transfers/store.ts';
+import { UploadSlots } from '../src/transfers/slots.ts';
+import { TierSession } from '../src/transfers/tiers.ts';
 import { uploadFile, type UploadDeps } from '../src/transfers/upload.ts';
 
 function deferred() {
@@ -26,6 +30,7 @@ function uploadHarness(send: (index: number) => Promise<DiscordMessage>) {
   let sent = 0;
   const api = {
     createFile: () => Promise.resolve(entry),
+    fileKey: () => Promise.resolve(null),
     updateFile: () => {
       calls.updates += 1;
       return Promise.resolve(entry);
@@ -43,8 +48,8 @@ function uploadHarness(send: (index: number) => Promise<DiscordMessage>) {
     api,
     driveId: 'disque',
     client: () => Promise.resolve(client),
-    chunkSize: () => MIB,
-    learnChunkSize: () => Promise.resolve(),
+    tiers: new TierSession({ learned: { chunkSize: null, probedAt: null }, ceilingMib: 1, reprobeDays: 30, remember: () => Promise.resolve() }),
+    slots: new UploadSlots(() => 1),
   };
   const context: TaskContext = { signal: new AbortController().signal, progress() {}, note() {}, bindFile() {} };
   const file = new File([new Uint8Array(2 * MIB + 10)], 'archive.bin');
@@ -82,6 +87,34 @@ describe('file des transferts', () => {
       ['a', 'done', 'a ok'],
       ['b', 'done', 'b ok'],
     ]);
+  });
+
+  it('envoie jusqu’à trois petits fichiers ensemble, un gros fichier seul', async () => {
+    const store = new TransferStore();
+    const gates = Array.from({ length: 5 }, deferred);
+    const log: string[] = [];
+    const task = (name: string, gate: { promise: Promise<void> }) => async () => {
+      log.push(`${name}:début`);
+      await gate.promise;
+      return name;
+    };
+    for (const [index, name] of ['p1', 'p2', 'p3', 'p4'].entries()) {
+      store.enqueue('upload', name, task(name, gates[index] ?? deferred()), null, { parallel: true });
+    }
+    store.enqueue('upload', 'gros', task('gros', gates[4] ?? deferred()));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(log, ['p1:début', 'p2:début', 'p3:début']);
+    gates[0]?.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(log, ['p1:début', 'p2:début', 'p3:début', 'p4:début']);
+    gates[1]?.resolve();
+    gates[2]?.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(log.length, 4, 'le gros fichier attend la fin des petits');
+    gates[3]?.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(log.at(-1), 'gros:début');
+    gates[4]?.resolve();
   });
 
   it('lance les téléchargements sans attendre la file', async () => {
@@ -163,7 +196,7 @@ describe('envoi d’un fichier', () => {
 
   it('garde l’envoi interrompu dès qu’un morceau est enregistré', async () => {
     const harness = uploadHarness((index) =>
-      index === 0 ? Promise.resolve(chunkMessage('m0', MIB)) : Promise.reject(new Error('Connexion perdue.')),
+      index === 0 ? Promise.resolve(chunkMessage('m0', MIB - 64 * 1024)) : Promise.reject(new Error('Connexion perdue.')),
     );
     await assert.rejects(harness.run(), { message: 'Connexion perdue.' });
     assert.equal(harness.calls.updates, 1);
@@ -226,6 +259,69 @@ describe('téléchargement direct depuis le CDN', () => {
       assert.equal(route, 'direct');
       assert.equal(requests, 2);
       assert.deepEqual(Buffer.concat(written), Buffer.from(data));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('téléchargement direct d’un fichier chiffré', () => {
+  it('déchiffre chaque morceau et refuse un morceau altéré', async () => {
+    const rawKey = crypto.getRandomValues(new Uint8Array(32));
+    const key = await importFileKey(rawKey);
+    const plain = [new TextEncoder().encode('premier morceau'), new TextEncoder().encode('second')];
+    const sealed = [await encryptChunk(key, 9, 0, plain[0] ?? new Uint8Array()), await encryptChunk(key, 9, 15, plain[1] ?? new Uint8Array())];
+    const ids = ['111111111111111111', '222222222222222222'];
+    const chunks = await Promise.all(
+      sealed.map(async (bytes, index) => ({
+        messageId: ids[index] ?? '',
+        size: bytes.length,
+        sha256: await sha256Hex(bytes),
+        offset: index === 0 ? 0 : 15,
+        plainSize: plain[index]?.length,
+      })),
+    );
+    const detail = { id: 9, name: 'secret.txt', size: 21, encryption: 'DBX1-A256GCM', chunks } as unknown as FileDetail;
+    const api = {
+      file: () => Promise.resolve(detail),
+      fileKey: () => Promise.resolve(Buffer.from(rawKey).toString('base64url')),
+    } as unknown as Api;
+    const bodies = new Map(ids.map((id, index) => [id, sealed[index] ?? new Uint8Array()]));
+    const client = {
+      getMessage: (id: string) => Promise.resolve(chunkMessage(id, bodies.get(id)?.length ?? 0)),
+    } as unknown as DiscordWebhookClient;
+    const written: Uint8Array[] = [];
+    const writable = {
+      write: (bytes: Uint8Array) => {
+        written.push(bytes);
+        return Promise.resolve();
+      },
+      close: () => Promise.resolve(),
+      abort: () => Promise.resolve(),
+    };
+    const handle = { createWritable: () => Promise.resolve(writable) } as unknown as FileSystemFileHandle;
+    const context: TaskContext = { signal: new AbortController().signal, progress() {}, note() {}, bindFile() {} };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input) => {
+      const id = String(input instanceof Request ? input.url : input).split('/').at(-1) ?? '';
+      return Promise.resolve(new Response(bodies.get(id)));
+    };
+    try {
+      await downloadToHandle({ api, driveId: 'disque', client: () => Promise.resolve(client) }, detail, handle, context);
+      assert.equal(new TextDecoder().decode(Buffer.concat(written)), 'premier morceausecond');
+      // Morceau altéré (empreinte recalculée pour passer le premier contrôle) : déchiffrement refusé.
+      const tampered = (sealed[1] ?? new Uint8Array()).slice();
+      tampered[20] = (tampered[20] ?? 0) ^ 1;
+      bodies.set(ids[1] ?? '', tampered);
+      const second = chunks[1];
+      if (second) {
+        second.sha256 = await sha256Hex(tampered);
+      }
+      written.length = 0;
+      await assert.rejects(
+        downloadToHandle({ api, driveId: 'disque', client: () => Promise.resolve(client) }, detail, handle, context),
+        /déchiffrement refusé/,
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

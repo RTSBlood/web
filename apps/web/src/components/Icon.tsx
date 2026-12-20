@@ -103,6 +103,19 @@ const ICONS = {
     </>
   ),
   plus: <path d="M12 5v14M5 12h14" />,
+  restore: (
+    <>
+      <path d="M4 5v5h5" />
+      <path d="M4 10a8 8 0 1 1 2.3 5.7" />
+    </>
+  ),
+  back: <path d="M19 12H5m6-6-6 6 6 6" />,
+  key: (
+    <>
+      <circle cx="8" cy="15" r="4" />
+      <path d="m10.8 12.2 8.2-8.2M16 7l2 2M14 9l2 2" />
+    </>
+  ),
   drive: (
     <>
       <path d="M4 15h16v4H4Z" />

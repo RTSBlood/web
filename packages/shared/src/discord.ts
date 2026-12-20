@@ -10,6 +10,8 @@ export interface DiscordAttachment {
 
 export interface DiscordMessage {
   readonly id: string;
+  /** Texte du message (manifeste de sauvegarde). */
+  readonly content?: string;
   readonly attachments: readonly DiscordAttachment[];
 }
 
@@ -75,7 +77,7 @@ export interface WebhookClientOptions {
   readonly onRetry?: (event: RetryEvent) => void;
 }
 
-type Route = 'info' | 'send' | 'get' | 'delete';
+type Route = 'info' | 'send' | 'get' | 'delete' | 'modify';
 
 interface Bucket {
   remaining: number;
@@ -86,6 +88,16 @@ interface RequestOptions {
   readonly signal?: AbortSignal | undefined;
   readonly body?: () => RequestInit['body'];
   readonly timeoutMs?: number;
+  readonly maxAttempts?: number | undefined;
+  readonly headers?: Record<string, string>;
+}
+
+export interface SendFileOptions {
+  /**
+   * Tentatives sur erreur réseau ou délai dépassé. Au-dessus du palier garanti, un envoi coupé
+   * deux fois de suite peut signifier que Discord refuse la taille sans répondre.
+   */
+  readonly maxAttempts?: number;
 }
 
 /** Attente interruptible par un `AbortSignal`. */
@@ -194,10 +206,11 @@ export class DiscordWebhookClient {
   }
 
   /** Envoie un morceau ; `?wait=true` renvoie le message créé avec sa pièce jointe. */
-  async sendFile(filename: string, data: Blob, signal?: AbortSignal): Promise<DiscordMessage> {
+  async sendFile(filename: string, data: Blob, signal?: AbortSignal, options: SendFileOptions = {}): Promise<DiscordMessage> {
     const response = await this.#request('send', 'POST', '?wait=true', {
       signal,
       timeoutMs: this.#uploadTimeoutMs,
+      maxAttempts: options.maxAttempts,
       body: () => {
         const form = new FormData();
         form.set('payload_json', JSON.stringify({ attachments: [{ id: 0, filename }] }));
@@ -206,6 +219,29 @@ export class DiscordWebhookClient {
       },
     });
     return (await response.json()) as DiscordMessage;
+  }
+
+  /** Envoie un message texte (2 000 caractères au plus), sans mention possible. */
+  async sendMessage(content: string, signal?: AbortSignal): Promise<DiscordMessage> {
+    const response = await this.#request('send', 'POST', '?wait=true', {
+      signal,
+      body: () => {
+        const form = new FormData();
+        form.set('payload_json', JSON.stringify({ content, allowed_mentions: { parse: [] } }));
+        return form;
+      },
+    });
+    return (await response.json()) as DiscordMessage;
+  }
+
+  /** Renomme le webhook (80 caractères au plus ; ni « clyde » ni « discord »). */
+  async rename(name: string, signal?: AbortSignal): Promise<void> {
+    const response = await this.#request('modify', 'PATCH', '', {
+      signal,
+      body: () => JSON.stringify({ name }),
+      headers: { 'content-type': 'application/json' },
+    });
+    await response.body?.cancel();
   }
 
   /** Relit un message : Discord y place une URL de CDN fraîchement signée. */
@@ -233,14 +269,19 @@ export class DiscordWebhookClient {
     let rateLimits = 0;
     for (;;) {
       signal?.throwIfAborted();
-      await this.#sleep(this.#delayFor(route), signal);
-      signal?.throwIfAborted();
+      // Vérification et réservation dans le même tour de boucle : des envois parallèles ne
+      // peuvent pas consommer tous ensemble la dernière requête d'un seau.
+      for (let wait = this.#delayFor(route); wait > 0; wait = this.#delayFor(route)) {
+        await this.#sleep(wait, signal);
+        signal?.throwIfAborted();
+      }
       this.#consume(route);
       const timeout = AbortSignal.timeout(options.timeoutMs ?? this.#timeoutMs);
       let response: Response;
       try {
         response = await this.#fetch(`${this.#base}${path}`, {
           method,
+          ...(options.headers ? { headers: options.headers } : {}),
           body: options.body?.(),
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         });
@@ -249,7 +290,7 @@ export class DiscordWebhookClient {
           throw signal.reason as Error;
         }
         failures += 1;
-        if (failures >= this.#maxAttempts) {
+        if (failures >= (options.maxAttempts ?? this.#maxAttempts)) {
           throw new DiscordError(isTimeout(error) ? 'timeout' : 'network', { cause: error });
         }
         await this.#backoff('network', failures, signal);

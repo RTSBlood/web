@@ -112,3 +112,14 @@ export function readPositiveId(value: string | undefined): number | null {
   const id = Number(value);
   return id > 0 ? id : null;
 }
+
+/** Booléen facultatif : `undefined` s'il est absent, erreur s'il n'est pas un booléen. */
+export function readOptionalBoolean(value: unknown, name: string): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'boolean') {
+    throw validationError(`${name} doit valoir true ou false.`);
+  }
+  return value;
+}

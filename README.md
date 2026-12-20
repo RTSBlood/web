@@ -2,23 +2,44 @@
 
 Disbox stocke vos fichiers sur Discord : chaque fichier est découpé en morceaux envoyés dans un salon via un
 webhook, et une petite base SQLite sur **votre** serveur garde l'arborescence (noms, dossiers, liste des
-morceaux). Cette version est pensée pour un usage personnel : interface en français, un seul mot de passe,
-aucun service tiers, démarrage en une commande.
+morceaux). Cette version est pensée pour un usage personnel : interface en français, un seul mot de passe
+(ou des clés d'accès), aucun service tiers, démarrage en une commande.
 
 > Basé sur [DisboxApp](https://github.com/DisboxApp) (web, serveur, extension), entièrement audité et réécrit.
 > Le rapport d'audit et le suivi des corrections sont dans [`docs/AUDIT.md`](docs/AUDIT.md).
+
+## Nouveautés de la version 3
+
+- **Chiffrement au repos de la base** : URL des webhooks, noms des disques, des fichiers et des dossiers, listes
+  de morceaux et clés des fichiers sont chiffrés (AES-256-GCM), sous une clé protégée par un échange de clés
+  **post-quantique hybride X25519 + ML-KEM-768**. Les anciennes bases sont converties automatiquement.
+- **Chiffrement du contenu** : les nouveaux fichiers sont chiffrés dans votre navigateur avant d'arriver sur
+  Discord (réglable par disque).
+- **Morceaux au maximum** : 20 Mio garantis, puis 50 et 100 Mio si votre serveur Discord les accepte, détectés
+  tout seuls (paliers), sans jamais bloquer un envoi.
+- **Envois parallèles** et **reprise** d'un envoi interrompu, même avec des trous.
+- **Téléchargement de dossiers** : arborescence recréée sur votre ordinateur (Chrome, Edge), avec reprise, ou
+  archive **ZIP** écrite au fur et à mesure (tous navigateurs) ; sélection multiple.
+- **Corbeille** avec « Annuler », restauration et suppression définitive faite par le serveur.
+- **Sauvegarde chiffrée de la base sur Discord** et restauration avec la seule clé maîtresse.
+- **Vérification d'intégrité** des fichiers sur Discord (rapide ou approfondie).
+- **Aperçu** des images, vidéos, sons, PDF et textes dans le navigateur.
+- **Clés d'accès (passkeys)** pour se connecter sans mot de passe.
 
 ## Sommaire
 
 - [Fonctionnement](#fonctionnement)
 - [Démarrage rapide avec Docker](#démarrage-rapide-avec-docker)
+- [Mettre à jour depuis la v2 (Docker)](#mettre-à-jour-depuis-la-v2-docker)
+- [Revenir en arrière](#revenir-en-arrière)
 - [Démarrage sans Docker](#démarrage-sans-docker)
 - [Configuration](#configuration)
+- [Chiffrement et clé maîtresse](#chiffrement-et-clé-maîtresse)
 - [Créer le webhook Discord](#créer-le-webhook-discord)
-- [Extension de navigateur (facultative)](#extension-de-navigateur-facultative)
 - [Utilisation](#utilisation)
+- [Sauvegardes et restauration](#sauvegardes-et-restauration)
+- [Extension de navigateur (facultative)](#extension-de-navigateur-facultative)
 - [Sécurité et confidentialité](#sécurité-et-confidentialité)
-- [Sauvegarde et migration](#sauvegarde-et-migration)
 - [Limites connues](#limites-connues)
 - [Développement](#développement)
 - [Crédits et licence](#crédits-et-licence)
@@ -26,18 +47,18 @@ aucun service tiers, démarrage en une commande.
 ## Fonctionnement
 
 ```
-Navigateur ──(mot de passe, cookie de session)──▶ Serveur Disbox ──▶ SQLite (métadonnées)
-    │                                                   │
-    │  envoi des morceaux (API Discord v10)             │  téléchargement en flux
-    └──────────────────────────▶ Discord ◀──────────────┘  (CDN, URL signées renouvelées)
+Navigateur ──(mot de passe ou clé d'accès, cookie de session)──▶ Serveur Disbox ──▶ SQLite (chiffrée)
+    │                                                                 │
+    │  envoi des morceaux (chiffrés), API Discord v10                 │  téléchargement en flux, ZIP,
+    └──────────────────────────▶ Discord ◀────────────────────────────┘  aperçu, sauvegardes, corbeille
 ```
 
-- **Envoi** : le navigateur découpe le fichier (8 Mio par défaut) et envoie chaque morceau directement au
-  webhook, avec une empreinte SHA-256. Après chaque morceau, la progression est enregistrée sur le serveur :
-  un envoi interrompu se **reprend** là où il s'est arrêté.
-- **Téléchargement** : le serveur relit chaque message Discord (URL du CDN fraîchement signée), vérifie taille
-  et empreinte, et renvoie le fichier reconstitué **en flux**, avec reprise (`Range`). Sous Chrome ou Edge,
-  Disbox peut aussi lire le CDN directement et écrire le fichier là où vous le choisissez.
+- **Envoi** : le navigateur découpe le fichier au plus grand palier accepté par Discord, chiffre chaque
+  morceau (si le disque le demande) et l'envoie directement au webhook, plusieurs à la fois. La liste des
+  morceaux est enregistrée au fur et à mesure : un envoi interrompu **reprend** ce qui manque.
+- **Téléchargement** : le serveur relit chaque message Discord (URL du CDN fraîchement signée), vérifie taille,
+  empreinte et chiffrement, puis renvoie le fichier en clair **en flux**, avec reprise (`Range`). Sous Chrome ou
+  Edge, Disbox peut aussi lire le CDN directement et écrire le fichier (ou un dossier entier) là où vous voulez.
 - **Interface et API sur la même origine** : le serveur sert l'interface ; pas de CORS, cookie `HttpOnly`,
   politique de sécurité (CSP) stricte.
 
@@ -46,25 +67,72 @@ Navigateur ──(mot de passe, cookie de session)──▶ Serveur Disbox ─�
 Prérequis : Docker avec Compose (Docker Desktop démarré sous Windows et macOS).
 
 ```sh
-cp .env.example .env          # puis renseignez DISBOX_PASSWORD dans .env
+cp .env.example .env          # puis renseignez DISBOX_PASSWORD et DISBOX_MASTER_KEY dans .env
 docker compose up -d --build
 ```
 
-Ouvrez <http://localhost:8080>, connectez-vous, puis ajoutez votre webhook. Les données sont conservées dans
-le volume Docker `disbox-data`.
+Pour créer la clé maîtresse : `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`
+(ou n'importe quelle phrase de 32 caractères ou plus). **Gardez-en une copie** dans votre gestionnaire de mots
+de passe.
+
+Ouvrez <http://localhost:8080>, connectez-vous, puis ajoutez votre webhook (ou restaurez une sauvegarde). Les
+données sont conservées dans le volume Docker `disbox-data`.
 
 Par défaut, Disbox n'écoute que sur `127.0.0.1`. Pour y accéder depuis votre réseau local, mettez
 `DISBOX_BIND=0.0.0.0` dans `.env` ; pour un accès depuis Internet, placez-le derrière un reverse proxy HTTPS
-(Caddy, Traefik, nginx) et réglez `DISBOX_TRUST_PROXY=1`.
+(Caddy, Traefik, nginx) et réglez `DISBOX_TRUST_PROXY=1` et `DISBOX_PUBLIC_ORIGIN`.
+
+## Mettre à jour depuis la v2 (Docker)
+
+La mise à jour se fait par une simple reconstruction : la base est convertie automatiquement au démarrage,
+**aucune variable nouvelle n'est obligatoire**.
+
+1. Générez une clé maîtresse (commande ci-dessus), ajoutez-la à `.env` (`DISBOX_MASTER_KEY=…`) et
+   sauvegardez-la ailleurs (gestionnaire de mots de passe).
+2. Dans `.env`, remplacez `DISBOX_CHUNK_SIZE_MIB=8` par `DISBOX_CHUNK_SIZE_MIB=auto` (sinon les morceaux restent
+   limités à 8 Mio ; un avertissement vous le rappelle).
+3. Récupérez la nouvelle version et reconstruisez :
+
+   ```sh
+   git pull
+   docker compose up -d --build
+   ```
+
+4. Vérifiez les journaux (`docker compose logs disbox`) : « Migration v2 → v8 réussie (… éléments chiffrés) »,
+   suivi du chemin de la **copie d'avant migration** (`/data/backups/disbox-avant-v8-….db`). Cette copie n'est
+   **pas chiffrée** : une fois que tout fonctionne, supprimez-la depuis **Paramètres → Copies d'avant migration**.
+
+Sans `DISBOX_MASTER_KEY`, Disbox génère une clé et la range dans le volume de données (`/data/master-key`), avec un
+avertissement à chaque démarrage : tout fonctionne, mais une copie volée du volume serait lisible. Pour corriger
+plus tard, copiez la valeur de ce fichier dans `.env` (`DISBOX_MASTER_KEY=…`), redémarrez, puis supprimez le
+fichier (`docker compose exec disbox rm /data/master-key`).
+
+En cas d'échec de la migration (disque plein, base endommagée…), rien n'est modifié : le serveur s'arrête avec
+un message en français, et la base reste dans son état d'origine.
+
+## Revenir en arrière
+
+1. Arrêtez Disbox : `docker compose down`.
+2. Remettez la copie d'avant migration à la place de la base :
+
+   ```sh
+   docker run --rm -v disbox_disbox-data:/data alpine sh -c \
+     'cp /data/disbox.db /data/disbox-v3.db && cp /data/backups/disbox-avant-v8-AAAAMMJJ-HHMMSS.db /data/disbox.db && rm -f /data/disbox.db-wal /data/disbox.db-shm'
+   ```
+
+   (Le nom du volume dépend du dossier du projet : `docker volume ls` le donne.)
+3. Revenez à l'ancienne version (`git checkout <version v2>`), puis `docker compose up -d --build`.
+
+Les fichiers envoyés **après** la mise à jour ne seront pas visibles dans l'ancienne version.
 
 ## Démarrage sans Docker
 
-Prérequis : **Node.js 24** ou plus récent (le serveur exécute directement son code TypeScript et utilise le
-SQLite intégré à Node.js ; aucune compilation native).
+Prérequis : **Node.js 24.11** ou plus récent, avec OpenSSL 3.5 (le serveur exécute directement son code
+TypeScript, utilise le SQLite intégré à Node.js et ML-KEM d'OpenSSL ; aucune compilation native).
 
 ```sh
 npm install
-cp .env.example .env          # puis renseignez DISBOX_PASSWORD
+cp .env.example .env          # puis renseignez DISBOX_PASSWORD et DISBOX_MASTER_KEY
 npm run build                 # compile l'interface
 npm start                     # http://127.0.0.1:8080
 ```
@@ -78,18 +146,64 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `DISBOX_PASSWORD` | *(obligatoire)* | Mot de passe de l'interface (12 caractères ou plus recommandés). |
+| `DISBOX_MASTER_KEY` | générée | Clé maîtresse du chiffrement au repos (32 caractères ou plus). Vide : générée dans le dossier de données (avertissement). |
+| `DISBOX_MASTER_KEY_FILE` | — | Fichier contenant la clé maîtresse (secret Docker `/run/secrets/…`). |
 | `DISBOX_SESSION_SECRET` | généré | Secret de signature des sessions (32 caractères minimum). Vide : généré et conservé dans le dossier de données. |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | Adresse et port d'écoute (imposés dans le conteneur Docker). |
-| `DISBOX_DATA_DIR` | `./data` | Dossier de la base SQLite et du secret généré. |
-| `DISBOX_CHUNK_SIZE_MIB` | `8` | Taille des morceaux envoyés à Discord (1 à 100 Mio). |
+| `DISBOX_DATA_DIR` | `./data` | Dossier de la base, des copies d'avant migration et des fichiers temporaires. |
+| `DISBOX_CHUNK_SIZE_MIB` | `auto` | `auto` (le maximum accepté par Discord) ou un plafond de 1 à 100 Mio. |
+| `DISBOX_CHUNK_REPROBE_DAYS` | `30` | Jours avant de retenter un palier plus haut ; `0` = jamais. |
+| `DISBOX_TRASH_DAYS` | `30` | Jours en corbeille avant la suppression définitive ; `0` = immédiate. |
+| `DISBOX_BACKUP_INTERVAL_HOURS` | `24` | Sauvegarde chiffrée de la base sur Discord (si elle a changé) ; `0` = désactivée. |
+| `DISBOX_BACKUP_KEEP` | `7` | Sauvegardes conservées par disque. |
+| `DISBOX_PUBLIC_ORIGIN` | — | Adresse publique (`https://disbox.exemple.fr`) derrière un proxy : identité des clés d'accès. |
 | `DISBOX_SESSION_DAYS` | `30` | Durée d'une session. |
 | `DISBOX_TRUST_PROXY` | `false` | Nombre de reverse proxys devant Disbox (1 en général), pour HTTPS et les adresses IP. |
-| `DISBOX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error`. Les jetons de webhook ne sont jamais journalisés. |
+| `DISBOX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error`. Ni clé, ni jeton de webhook, ni nom de fichier dans les journaux. |
 | `DISBOX_BIND` / `DISBOX_PORT` | `127.0.0.1` / `8080` | Docker uniquement : adresse et port publiés sur l'hôte. |
 
-**Taille des morceaux** : la limite d'envoi d'un webhook dépend du serveur Discord (niveau de boost). Si
-Discord refuse un morceau, Disbox divise la taille par deux, réessaie et retient la nouvelle valeur pour ce
-disque (visible dans **Paramètres**). Sur un serveur boosté, vous pouvez augmenter `DISBOX_CHUNK_SIZE_MIB`.
+**Taille des morceaux.** Discord accepte au moins 20 Mio par fichier, plus sur un serveur boosté, sans
+l'annoncer à un webhook. Disbox commence donc à 20 Mio, essaie 50 puis 100 Mio sur les morceaux suivants, et
+redescend d'un palier dès que Discord refuse (le morceau refusé est simplement renvoyé plus petit). La taille
+trouvée est retenue pour le disque (**Paramètres**, avec un bouton « Redétecter »).
+
+## Chiffrement et clé maîtresse
+
+**Ce qui est chiffré dans la base** : URL des webhooks, noms des disques, noms des fichiers et des dossiers,
+listes de morceaux, empreintes des envois interrompus et clés des fichiers. **Ce qui reste en clair** (le SQL en
+a besoin) : identifiants, structure des dossiers, tailles, dates, états. Les noms restent uniques par dossier
+grâce à une empreinte HMAC.
+
+**Comment.** Chaque valeur est chiffrée en AES-256-GCM avec une clé de données. Cette clé est protégée par un
+échange de clés hybride **X25519 + ML-KEM-768** (sûr tant que l'un des deux tient), dont les clés privées sont
+elles-mêmes chiffrées par une clé dérivée de la clé maîtresse (Argon2id). AES-256 résiste déjà à un futur
+ordinateur quantique ; le risque quantique porte sur la partie « clé publique », d'où ML-KEM.
+
+**Contenu des fichiers.** Avec « Chiffrer les nouveaux fichiers » (activé par défaut, **Paramètres**), chaque
+fichier reçoit sa propre clé et ses morceaux sont chiffrés dans le navigateur avant l'envoi (Discord ne voit
+qu'un nom neutre et des données illisibles). Les fichiers déjà envoyés restent lisibles tels quels.
+
+**Ce que ça protège.** Une copie volée de la base ou d'une sauvegarde. **Pas** une session ouverte dans le
+navigateur, qui reçoit l'URL du webhook pour envoyer directement à Discord.
+
+**Ce qu'on perd si on la perd.** Sans la clé maîtresse, la base et ses sauvegardes sont illisibles, et les
+fichiers chiffrés sont **irrécupérables**. Perdre la base **et** toutes ses sauvegardes a le même effet.
+
+**Où la mettre.** Dans `.env` (`DISBOX_MASTER_KEY`) ou dans un secret Docker (`DISBOX_MASTER_KEY_FILE`), hors
+du dossier de données, avec une copie dans un gestionnaire de mots de passe.
+
+Une clé fournie qui n'ouvre pas la base arrête le serveur sans rien modifier. Seule exception : une installation
+encore **vide** (aucun disque, aucun fichier), par exemple démarrée une première fois sans clé ; elle est mise de
+côté dans `backups/` et recréée avec la nouvelle clé (pratique avant une restauration).
+
+```sh
+npm run key:status -w @disbox/server      # origine de la clé, clé active, algorithme (jamais la clé)
+DISBOX_NEW_MASTER_KEY=… npm run key:rotate -w @disbox/server   # changer de clé maîtresse
+```
+
+Avec Docker : `docker compose exec disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/key-status.ts`
+(et `-e DISBOX_NEW_MASTER_KEY=…` pour `key-rotate.ts`). Le changement de clé ne rechiffre aucune donnée : il
+ré-enveloppe les clés privées, puis il suffit de remplacer la variable et de redémarrer.
 
 ## Créer le webhook Discord
 
@@ -98,9 +212,66 @@ disque (visible dans **Paramètres**). Sur un serveur boosté, vous pouvez augme
 3. **Paramètres du salon** → **Intégrations** → **Webhooks** → **Nouveau webhook**.
 4. **Copier l'URL du webhook**, puis collez-la dans Disbox (écran « Ajouter un disque »).
 
-L'URL du webhook donne un accès complet à vos fichiers : elle est enregistrée sur votre serveur Disbox et ne
-doit être partagée avec personne. Ne supprimez ni le webhook ni le salon : ils contiennent vos fichiers.
-Vous pouvez ajouter plusieurs disques (plusieurs webhooks) et passer de l'un à l'autre.
+L'URL du webhook donne un accès complet à vos fichiers : elle est enregistrée (chiffrée) sur votre serveur
+Disbox et ne doit être partagée avec personne. Ne supprimez ni le webhook ni le salon : ils contiennent vos
+fichiers. Vous pouvez ajouter plusieurs disques (plusieurs webhooks) et passer de l'un à l'autre.
+
+## Utilisation
+
+- **Envoyer** : « Envoyer des fichiers », « Envoyer un dossier », ou glisser-déposer (dossiers compris). Les
+  petits fichiers partent par trois, les gros morceau par morceau en parallèle (**Paramètres → Envois
+  simultanés**, 1 à 4).
+- **Reprendre un envoi interrompu** : la ligne est marquée « Envoi interrompu » ; cliquez sur ↻ et sélectionnez
+  **le même fichier** : seuls les morceaux manquants sont renvoyés.
+- **Télécharger** : bouton ⬇ sur un fichier ou un dossier, « Télécharger » pour une sélection, « Télécharger ce
+  dossier » dans un dossier. Sous Chrome et Edge, l'arborescence est recréée dans le dossier de votre choix ; si
+  ce dossier existe déjà, Disbox propose de **reprendre** (les fichiers complets sont ignorés, vérification des
+  empreintes en option). Ailleurs, ou si vous le choisissez dans **Paramètres**, Disbox produit une archive **ZIP**
+  écrite au fur et à mesure (pas de reprise possible pour un ZIP).
+- **Aperçu** : icône œil, clic ou Entrée sur le nom : images, vidéos, sons, PDF et textes (premier Mio).
+  Flèches ← → pour passer d'un fichier à l'autre, Échap pour fermer.
+- **Supprimer** : les éléments vont à la **corbeille** (« Annuler » dans la notification). La corbeille permet
+  de restaurer ou de supprimer définitivement ; après `DISBOX_TRASH_DAYS` jours, le serveur supprime aussi les
+  messages Discord, même si votre navigateur est fermé.
+- **Vérifier l'intégrité** : **Paramètres → Intégrité des fichiers**. Le mode rapide vérifie que chaque morceau
+  existe encore sur Discord avec la bonne taille ; le mode approfondi télécharge tout pour comparer les
+  empreintes. Les fichiers abîmés sont signalés dans la liste.
+- **Clés d'accès** : **Paramètres → Clés d'accès** (le mot de passe est redemandé), puis « Se connecter avec
+  une clé d'accès » sur l'écran de connexion. Elles exigent HTTPS (ou `localhost`). Le mot de passe reste
+  toujours utilisable.
+- **Rechercher** : dans tout le disque, sans tenir compte des accents ; `ext:pdf` filtre par extension.
+- **Thème** : clair, sombre ou celui du système, dans **Paramètres**.
+
+## Sauvegardes et restauration
+
+Toutes les `DISBOX_BACKUP_INTERVAL_HOURS` heures (si la base a changé), et à la demande (**Paramètres →
+Sauvegardes → Sauvegarder maintenant**), Disbox envoie une copie **chiffrée** de la base entière dans le salon de
+chaque disque dont la sauvegarde est activée, puis un petit message « manifeste ». Un webhook ne sait pas
+lister ses messages : l'identifiant du dernier manifeste est rangé dans le **nom du webhook**
+(`Disbox · 1234567890…`) — désactivable — et affiché dans **Paramètres** et les journaux. Les
+`DISBOX_BACKUP_KEEP` dernières sauvegardes sont conservées.
+
+**Restaurer** (il faut la clé maîtresse de l'installation d'origine) :
+
+- sur une installation vide, depuis l'écran d'accueil : « Restaurer une sauvegarde depuis Discord » ;
+- en ligne de commande, serveur arrêté :
+
+  ```sh
+  npm run restore -w @disbox/server -- "https://discord.com/api/webhooks/…" [--manifest=<id>] [--force]
+  ```
+
+  Avec Docker : `docker compose stop disbox`, puis
+  `docker compose run --rm disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts "<URL>"`,
+  puis `docker compose start disbox`. Une base non vide n'est remplacée qu'avec `--force`, après une copie de
+  sécurité.
+
+Vous pouvez aussi copier le dossier de données (`./data` ou le volume `disbox-data`) serveur arrêté : la base
+seule ne suffit pas, il faut aussi la clé maîtresse.
+
+**Depuis Disbox d'origine** : une base de l'ancien serveur (`disbox.db`) copiée dans le dossier de données est
+convertie automatiquement. Depuis l'instance publique (`disbox-server.fly.dev`) :
+`npm run import:upstream -w @disbox/server -- "https://discord.com/api/webhooks/…"`. Relancée, la commande
+n'importe que les fichiers qui ne sont pas déjà dans Disbox.
 
 ## Extension de navigateur (facultative)
 
@@ -117,52 +288,26 @@ Installation (Chrome, Edge, Brave, Opera) :
 
 L'extension ne collecte ni ne transmet aucune donnée.
 
-## Utilisation
-
-- **Envoyer** : bouton « Envoyer des fichiers », « Envoyer un dossier », ou glisser-déposer (dossiers compris).
-  Les envois passent un par un ; leur progression s'affiche en bas à droite.
-- **Reprendre un envoi interrompu** : la ligne est marquée « Envoi interrompu » ; cliquez sur ↻ et
-  sélectionnez **le même fichier** (Disbox vérifie son empreinte).
-- **Télécharger** : bouton ⬇. Le mode se choisit dans **Paramètres** (automatique ou toujours via le serveur).
-- **Organiser** : nouveau dossier, renommer, déplacer, supprimer (y compris des dossiers non vides), sélection
-  multiple avec les cases à cocher.
-- **Rechercher** : dans tout le disque, sans tenir compte des accents ; `ext:pdf` filtre par extension.
-- **Thème** : clair, sombre ou celui du système, dans **Paramètres**.
-
 ## Sécurité et confidentialité
 
-- Accès protégé par mot de passe (comparaison en temps constant, 5 essais par tranche de 5 minutes et par IP),
-  session dans un cookie `HttpOnly`, `SameSite=Strict`, signé (HMAC-SHA256).
-- API refusée aux autres sites (Fetch Metadata, JSON obligatoire), CSP stricte sans aucun script tiers
-  (seul le petit script de thème est autorisé par son empreinte SHA-256), Trusted Types, `frame-ancestors 'none'`.
+- Accès protégé par mot de passe (comparaison en temps constant) ou par clé d'accès, 5 essais par tranche de 5
+  minutes et par IP, session dans un cookie `HttpOnly`, `SameSite=Strict`, signé (HMAC-SHA256).
+- Base chiffrée au repos (voir plus haut) ; contenu des nouveaux fichiers chiffré avant Discord.
+- API refusée aux autres sites (Fetch Metadata, JSON obligatoire), CSP stricte sans aucun script tiers, Trusted
+  Types, `frame-ancestors 'none'` ; les aperçus ont leur propre CSP, en bac à sable.
 - Aucune télémétrie, aucune police ni bibliothèque chargée depuis un CDN, aucun proxy tiers.
-- **Discord voit le contenu de vos fichiers** : ils y sont stockés en clair, comme toute pièce jointe.
-  Chiffrez au préalable ce qui est sensible (archive 7-Zip avec mot de passe, par exemple).
-- Protégez le dossier de données : il contient les URL de vos webhooks.
-
-## Sauvegarde et migration
-
-- **Sauvegarde** : copiez le dossier de données (`./data`, ou le volume Docker `disbox-data`) quand le serveur
-  est arrêté. Sans la base, les morceaux restent sur Discord mais ne peuvent plus être retrouvés : un webhook
-  ne sait pas lister ses messages.
-- **Base de Disbox d'origine** : une base créée par l'ancien serveur (`disbox.db`, ou `sqlite.db` dans son
-  image Docker) est convertie automatiquement au démarrage : identifiants conservés, incohérences réparées.
-  Copiez-la dans le dossier de données sous le nom `disbox.db`, puis ajoutez le même webhook dans l'interface.
-- **Depuis l'instance publique** (`disbox-server.fly.dev`) : si vous utilisiez le site public, importez votre
-  arborescence (seules les métadonnées sont copiées, vos fichiers restent sur Discord) :
-
-  ```sh
-  npm run import:upstream -w @disbox/server -- "https://discord.com/api/webhooks/…"
-  ```
+- Les fichiers envoyés en clair (avant la v3, ou si vous désactivez le chiffrement) restent lisibles par
+  Discord, comme toute pièce jointe.
 
 ## Limites connues
 
-- Les morceaux d'un fichier sont envoyés les uns après les autres : le débit dépend de votre connexion et des
-  limites de Discord (Disbox les respecte et réessaie automatiquement).
-- Un fichier peut compter environ 130 000 morceaux, soit 1 Tio avec des morceaux de 8 Mio.
+- Les **tailles** des fichiers et la **structure** des dossiers restent visibles dans la base (le SQL en a
+  besoin), ainsi que la taille des morceaux sur Discord.
+- Une vérification d'intégrité ne détecte pas les messages en trop dans le salon (un webhook ne liste pas ses
+  messages).
+- Le ZIP ne se reprend pas ; la recréation des dossiers nécessite Chrome ou Edge.
+- Un fichier peut compter environ 75 000 morceaux (environ 1,5 Tio avec des morceaux de 20 Mio, davantage avec 50 ou 100 Mio).
 - Le partage de liens publics de Disbox d'origine a été retiré : ses liens expiraient au bout de 24 h.
-- L'écriture directe sur le disque pendant un téléchargement suivi dans Disbox nécessite Chrome ou Edge ;
-  ailleurs, le gestionnaire de téléchargements du navigateur prend le relais.
 
 ## Développement
 
@@ -172,7 +317,7 @@ Monorepo npm (workspaces) :
 apps/server      Node.js 24 + Express 5, SQLite intégré, TypeScript exécuté directement
 apps/web         React 19 + Vite, TypeScript, HTML et CSS natifs (dialog, popover, progress…)
 apps/extension   Extension MV3 en JavaScript vérifié par TypeScript (checkJs)
-packages/shared  Contrat d'API typé, client Discord (limites de débit, reprises), formats communs
+packages/shared  Contrat d'API typé, client Discord, paliers, formats de morceaux et de chiffrement
 ```
 
 | Commande | Effet |
@@ -180,10 +325,13 @@ packages/shared  Contrat d'API typé, client Discord (limites de débit, reprise
 | `npm run dev` | Serveur et interface avec rechargement automatique. |
 | `npm run lint` | ESLint (règles TypeScript avec types, React Hooks). |
 | `npm run typecheck` | Vérification TypeScript de tous les projets. |
-| `npm test` | Tests (`node:test`) : partagé, serveur (API, migration, téléchargement en flux), interface. |
+| `npm test` | Tests (`node:test`) : partagé, serveur (API, migrations, chiffrement, ZIP, corbeille, sauvegardes…), interface. |
 | `npm run build` | Compile l'interface dans `apps/web/dist`. |
 | `npm run check` | Tout ce qui précède, dans l'ordre. |
 | `npm run icons` | Régénère les icônes PNG à partir du logo. |
+
+Les fixtures des tests de migration (`apps/server/test/fixtures/*.sql`) sont générées par
+`node scripts/generate-migration-fixtures.mjs --repo=<copie de la v2>` à partir du code de la v2.
 
 ## Crédits et licence
 
@@ -194,5 +342,4 @@ Projet dérivé de DisboxApp : voir [`NOTICE.md`](NOTICE.md). Distribué sous li
 [Claude Code](https://claude.com/claude-code) (Anthropic), co-auteur des commits (`Co-Authored-By: Claude`).
 L'interface et l'extension ont été modernisées en suivant le skill
 [modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) de l'équipe Chrome de Google :
-les guides appliqués (sécurité, boîtes de dialogue natives, thème clair/sombre, tableaux adaptatifs,
-formulaires accessibles…) sont listés dans [`docs/AUDIT.md`](docs/AUDIT.md#guides-modern-web-guidance-appliqués).
+les guides appliqués sont listés dans [`docs/AUDIT.md`](docs/AUDIT.md).

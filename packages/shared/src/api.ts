@@ -1,4 +1,4 @@
-import type { ChunkRef } from './chunks.ts';
+import type { ChunkRef, ContentEncryption } from './chunks.ts';
 
 /* Contrat de l'API HTTP entre l'interface et le serveur (préfixe `/api`). */
 
@@ -29,6 +29,8 @@ export interface UploadSource {
 
 export interface FileDetail extends FileEntry {
   readonly chunks: readonly ChunkRef[];
+  /** Chiffrement du contenu sur Discord (`null` : en clair). */
+  readonly encryption: ContentEncryption;
   readonly source: UploadSource | null;
 }
 
@@ -36,15 +38,113 @@ export interface DriveSummary {
   /** SHA-256 de l'URL canonique du webhook. */
   readonly id: string;
   readonly name: string;
-  /** Taille de morceau propre à ce disque (apprise après un refus de Discord), sinon `null`. */
+  /** Taille de morceau apprise pour ce disque (palier accepté par Discord), sinon `null`. */
   readonly chunkSize: number | null;
+  /** Date de la dernière détection complète de la limite, ou `null` si elle est à refaire. */
+  readonly chunkProbedAt: string | null;
+  /** Les nouveaux fichiers de ce disque sont chiffrés avant l'envoi à Discord. */
+  readonly encryptContent: boolean;
+  /** La base est sauvegardée (chiffrée) sur ce disque. */
+  readonly backupEnabled: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
 
 export interface ServerConfig {
   readonly version: string;
-  readonly defaultChunkSize: number;
+  /** Plafond des morceaux en Mio (`DISBOX_CHUNK_SIZE_MIB`, 100 en mode `auto`). */
+  readonly chunkCeilingMib: number;
+  readonly chunkMode: 'auto' | 'fixed';
+  /** Jours avant de retenter un palier plus haut ; 0 = jamais. */
+  readonly chunkReprobeDays: number;
+  /** Jours en corbeille avant suppression définitive ; 0 = suppression immédiate. */
+  readonly trashDays: number;
+  /** Heures entre deux sauvegardes automatiques de la base sur Discord ; 0 = désactivées. */
+  readonly backupIntervalHours: number;
+}
+
+export type IntegrityReason =
+  | 'missing-message'
+  | 'missing-attachment'
+  | 'unexpected-host'
+  | 'size-mismatch'
+  | 'hash-mismatch'
+  | 'unreadable-list';
+
+export interface IntegrityProblem {
+  readonly fileId: number;
+  /** Nom et dossier actuels du fichier (`null` s'il a disparu depuis). */
+  readonly name: string | null;
+  readonly parentId: number | null;
+  /** Numéro du morceau (à partir de 1), ou `null` pour le fichier entier. */
+  readonly chunk: number | null;
+  readonly reason: IntegrityReason;
+  /** Raison en français. */
+  readonly message: string;
+}
+
+export interface IntegrityReport {
+  readonly id: number;
+  readonly deep: boolean;
+  readonly status: 'running' | 'complete' | 'cancelled' | 'interrupted' | 'failed';
+  readonly checkedFiles: number;
+  readonly totalFiles: number;
+  readonly checkedChunks: number;
+  readonly totalChunks: number;
+  /** Volume à télécharger en mode approfondi. */
+  readonly totalBytes: number;
+  readonly problems: readonly IntegrityProblem[];
+  readonly error: string | null;
+  readonly startedAt: string;
+  readonly finishedAt: string | null;
+}
+
+export interface BackupState {
+  readonly driveId: string;
+  readonly createdAt: string;
+  readonly manifestId: string | null;
+  readonly size: number;
+  readonly status: 'running' | 'complete' | 'failed';
+  readonly error: string | null;
+}
+
+export interface BackupOverview {
+  readonly intervalHours: number;
+  readonly keep: number;
+  readonly renameWebhook: boolean;
+  readonly running: boolean;
+  readonly drives: readonly {
+    readonly driveId: string;
+    readonly name: string;
+    readonly backupEnabled: boolean;
+    readonly last: BackupState | null;
+  }[];
+}
+
+/** Élément mis à la corbeille par l'utilisateur (avec tout ce qu'il contient). */
+export interface TrashItem {
+  readonly id: number;
+  readonly name: string;
+  readonly type: FileType;
+  /** Taille totale des fichiers concernés. */
+  readonly size: number;
+  /** Nombre d'éléments concernés, l'élément lui-même compris. */
+  readonly count: number;
+  readonly deletedAt: string;
+  /** Chemin du dossier d'origine (« / » pour la racine), ou `null` s'il n'existe plus. */
+  readonly originalPath: string | null;
+  /** Date de suppression définitive automatique, ou `null` si la purge est immédiate. */
+  readonly purgeAt: string | null;
+  /** Suppression définitive en cours. */
+  readonly purging: boolean;
+}
+
+export interface RestoreResult {
+  readonly file: FileEntry;
+  /** Nouveau nom, si un élément du même nom occupait déjà la place. */
+  readonly renamedTo: string | null;
+  /** Le dossier d'origine n'existe plus : restauré à la racine. */
+  readonly movedToRoot: boolean;
 }
 
 export interface CreateDriveBody {
@@ -54,7 +154,12 @@ export interface CreateDriveBody {
 
 export interface UpdateDriveBody {
   readonly name?: string;
+  /** Taille apprise ; `null` pour tout redétecter. */
   readonly chunkSize?: number | null;
+  /** Avec `chunkSize` : la détection est allée au bout (date posée par le serveur). */
+  readonly chunkProbed?: boolean;
+  readonly encryptContent?: boolean;
+  readonly backupEnabled?: boolean;
 }
 
 export interface CreateFileBody {

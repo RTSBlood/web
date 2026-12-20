@@ -469,6 +469,81 @@ Relecture complète du monorepo (serveur, interface, extension, paquet partagé,
 
 ---
 
+## 10. Version 3 (décembre 2026)
+
+### Chiffrement au repos : choix et justification
+
+| Élément | Choix | Pourquoi |
+|---|---|---|
+| Données (valeurs en base, contenu des fichiers, sauvegardes) | AES-256-GCM, nonce aléatoire de 96 bits | Chiffrement authentifié standard, natif (`node:crypto`, WebCrypto). AES-256 garde une marge confortable face à Grover (sécurité réduite de moitié, 128 bits). |
+| Clé de données | 32 octets aléatoires ; sous-clés HKDF-SHA-256 distinctes (`disbox/v3/field`, `…/name-hmac`, `…/file-key`) | Une clé par usage : une fuite ou une erreur sur un usage n'entraîne pas les autres. |
+| Protection de la clé de données | KEM hybride **X25519 + ML-KEM-768**, secrets combinés comme X-Wing (draft-connolly-cfrg-xwing-kem-11, § 5.3) : `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ "\.//^\")` | Sûr tant que l'un des deux tient (X25519 face aux attaques actuelles, ML-KEM-768 face à un futur ordinateur quantique) ; c'est la recommandation des agences (ANSSI, BSI) pour la transition. L'étiquette est **à la fin** depuis la révision 04 du draft (la spécification interne la plaçait au début : on suit le draft). Les deux paires sont générées séparément par OpenSSL (pas de graine X-Wing commune), d'où l'identifiant propre `X25519MLKEM768`. |
+| Clé de chiffrement de clés | Argon2id (64 Mio, 3 passes, parallélisme 1, sel de 16 octets), paramètres rangés avec le trousseau | Résiste à la force brute d'une phrase de passe ; ~80 ms une fois au démarrage. |
+| Enveloppe des champs | `dbx3.<id de clé>.<base64url(nonce ‖ chiffré ‖ tag)>`, donnée associée `disbox/v3/<table>/<colonne>/<id>` | Une valeur copiée sur une autre ligne ou colonne est rejetée. Le préfixe distingue une ancienne valeur en clair (convertie au démarrage). |
+| Unicité des noms | HMAC-SHA-256 du nom normalisé, index unique sur l'empreinte | Garde la règle « pas deux noms identiques dans un dossier » sans révéler le nom. |
+| Morceaux chiffrés (DBX1) | `'DBX1' ‖ version ‖ nonce ‖ chiffré ‖ tag`, donnée associée `disbox/v3/chunk/<fichier>/<position>/<taille>` | Empêche de réordonner, déplacer ou substituer des morceaux ; nonce toujours aléatoire (un même index peut porter un autre contenu après un changement de palier). |
+| Sauvegardes (DBXB) | zstd, segments de 1 Mio AES-256-GCM (nonce = préfixe ‖ compteur, donnée associée = SHA-256(en-tête) ‖ « dernier ») vers la clé publique du trousseau | Aucune clé maîtresse n'est nécessaire pour sauvegarder ; troncature, permutation et altération détectées ; restauration avec la seule clé maîtresse (le trousseau est dans l'en-tête). |
+| Agilité | Identifiant de KEM et de clé dans chaque valeur et dans le trousseau | Ajouter `X25519MLKEM1024` (CNSA 2.0) ou une nouvelle clé active sans rechiffrer l'existant. Une nouvelle clé active imposera de recalculer les empreintes de noms. |
+
+**Menace couverte** : copie volée de la base, du volume Docker sans la clé, ou d'une sauvegarde sur Discord ;
+Discord lui-même pour le contenu des fichiers chiffrés. **Non couverte** : une session ouverte dans le
+navigateur (elle reçoit l'URL du webhook pour envoyer directement), un serveur compromis en fonctionnement (la
+clé de données est en mémoire), la clé générée dans le dossier de données (repli B2, signalé à chaque démarrage).
+**Restent visibles** : tailles, structure des dossiers, dates, états, tailles des morceaux sur Discord.
+
+**Clé maîtresse** : `DISBOX_MASTER_KEY`, puis `DISBOX_MASTER_KEY_FILE`, puis `<données>/master-key`. Une clé n'est
+générée que si aucune source n'existe **et** qu'aucun trousseau n'existe : une base chiffrée sans clé refuse de
+démarrer, et une mauvaise clé est refusée avant toute écriture (copie de sécurité comprise).
+
+### Migrations
+
+Liste ordonnée d'étapes (2 : base d'origine → v2 ; 3 : chiffrement au repos ; 4 : paliers, chiffrement du
+contenu, sauvegardes ; 5 : corbeille ; 6 : sauvegardes et réglages ; 7 : intégrité ; 8 : passkeys). Avant
+toute migration d'une base existante : copie `VACUUM INTO` dans `<données>/backups/` (échec = arrêt, base
+intacte). Toutes les étapes s'exécutent dans **une seule transaction**, vérifiée avant `COMMIT` (chaque valeur
+chiffrée est relue et comparée, nombres de lignes, `foreign_key_check`, `integrity_check`) ; au moindre
+échec, `ROLLBACK`. Testé avec des fixtures générées depuis le code de la v2 (base d'origine et base v2 avec
+cas tordus), panne injectée au milieu, copie impossible, mauvaise clé, clé absente.
+
+### Guides modern-web-guidance appliqués (v3)
+
+`break-up-long-tasks`, `progress`, `dialog`, `light-dismiss-a-dialog`, `single-line-overflow`,
+`persistent-toast-notifications` (action « Annuler », annoncée), `responsive-table`, `skeleton` (consulté : la
+visionneuse garde le `spinner`, la mise en page n'étant pas connue d'avance), `lazy-load-video-and-audio`
+(`preload="metadata"`), `calculate-event-differentials` (consulté : `Intl.RelativeTimeFormat` retenu, Temporal
+n'étant pas disponible dans Safari), `validate-input-after-interaction`, `passkeys`, `passkey-registration`,
+`passkey-authentication`, `passkey-management` (API WebAuthn natives, `parse…FromJSON` / `toJSON` avec repli
+base64url maison, API Signal, médiation `conditional`).
+
+**Verrou** : le guide `client-side-encryption` est verrouillé (fonction « volatile » `tmp-webcrypto-modern-algos`,
+présente dans un seul moteur). Il n'a pas été déverrouillé : le navigateur n'utilise que AES-GCM et SHA-256 de
+WebCrypto standard, et toute la cryptographie post-quantique est faite par le serveur (Node.js / OpenSSL 3.5).
+
+### Dépendance ajoutée
+
+`@simplewebauthn/server` (MIT), seule dépendance nouvelle : vérification des attestations et assertions WebAuthn
+(CBOR, COSE, ASN.1). La réécrire serait risqué ; c'est la bibliothèque recommandée par le guide `passkeys`.
+Tout le reste est natif : `node:crypto` (ML-KEM, X25519, Argon2id, AES-GCM, SHA3), `node:zlib` (zstd, CRC32),
+`node:sqlite` (y compris `backup()`), WebCrypto.
+
+### Vérifications
+
+- `npm run check` vert à la fin de chaque phase (ESLint, TypeScript, `node:test`, build) ;
+- faux Discord en mémoire pour tous les tests réseau (refus 413, coupures, 429 globaux concurrents, CDN avec
+  `Range`, messages supprimés, renommage du webhook) ; ZIP lu par un lecteur minimal du répertoire central, vrai
+  ZIP64 au-delà de 4 Gio, extraction par le `tar` de Windows ;
+- navigateur intégré (Chromium), thèmes clair et sombre : paramètres, corbeille, intégrité, aperçu (dont un PDF
+  servi avec la CSP en bac à sable), restauration, clés d'accès (jusqu'au refus du mot de passe).
+
+### Non testé ici
+
+- construction et démarrage réels de l'image Docker (Docker absent de la machine de développement) ;
+- envois réels vers Discord (paliers 50/100 Mio, refus réel) : aucun webhook de test fourni ;
+- cérémonie WebAuthn réelle (création et connexion avec une vraie clé d'accès) ;
+- mode « Recréer les dossiers » dans un vrai Chrome (sélecteur de dossier natif).
+
+---
+
 ## Annexe — Preuves
 
 **`npm audit` :**

@@ -1,14 +1,16 @@
 /**
  * Importe l'arborescence enregistrée sur une instance de Disbox d'origine (par défaut
  * l'instance publique). Les fichiers restent sur Discord : seules les métadonnées sont copiées.
+ * Relancé, il n'importe que les fichiers qui ne sont pas déjà dans le disque.
  *
  * Usage : npm run import:upstream -w @disbox/server -- "<URL du webhook>" [--server=https://disbox-server.fly.dev]
  */
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { driveIdFor, legacyWebhookUrl, nextAvailableName, parseWebhookUrl } from '@disbox/shared';
-import { loadConfig, REPO_ROOT } from '../config.ts';
-import { normalizeLegacyRows, openDatabase, type LegacyRow } from '../db.ts';
+import { driveIdFor, legacyWebhookUrl, parseWebhookUrl } from '@disbox/shared';
+import type { LegacyRow } from '../db.ts';
+import { createLogger } from '../logger.ts';
+import { openStore } from '../store.ts';
+import { importUpstreamRows } from '../upstream-import.ts';
+import { loadCliConfig, runCli } from './common.ts';
 
 interface TreeNode extends LegacyRow {
   readonly children?: Record<string, TreeNode>;
@@ -37,11 +39,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
-  if (existsSync(envFile)) {
-    process.loadEnvFile(envFile);
-  }
-  const config = loadConfig();
+  const config = loadCliConfig();
   const driveId = await driveIdFor(webhook.url);
 
   // Disbox d'origine hachait l'URL telle que saisie : on essaie les deux domaines.
@@ -58,45 +56,22 @@ async function main(): Promise<void> {
     return;
   }
 
-  const now = new Date().toISOString();
-  const normalized = normalizeLegacyRows(rows, now);
-  const db = openDatabase(config.databasePath);
-  db.exec('BEGIN IMMEDIATE');
+  const { db, cipher } = openStore(config, { logger: createLogger('warn') });
   try {
-    if (db.prepare('SELECT 1 FROM drives WHERE id = ?').get(driveId) === undefined) {
-      db.prepare('INSERT INTO drives (id, name, webhook_url, chunk_size, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)').run(
-        driveId,
-        'Disbox importé',
-        webhook.url,
-        now,
-        now,
+    const result = await importUpstreamRows(db, cipher, webhook.url, driveId, rows, new Date().toISOString());
+    if (result.folderName === null) {
+      console.log(
+        result.skipped > 0
+          ? `Rien de nouveau : les ${result.skipped} fichier(s) de cette instance sont déjà dans Disbox (import précédent).`
+          : 'Aucun élément utilisable dans cette arborescence.',
       );
+      return;
     }
-    const rootNames = new Set(
-      (db.prepare('SELECT name FROM files WHERE user_id = ? AND parent_id IS NULL').all(driveId) as { name: string }[]).map(
-        (row) => row.name,
-      ),
-    );
-    const folderName = nextAvailableName(`Import Disbox ${now.slice(0, 10)}`, rootNames);
-    const insert = db.prepare(
-      `INSERT INTO files (user_id, parent_id, name, type, size, content, status, source, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'complete', NULL, ?, ?)`,
-    );
-    const folderId = Number(insert.run(driveId, null, folderName, 'directory', 0, null, now, now).lastInsertRowid);
-    const ids = new Map<number, number>();
-    for (const row of normalized) {
-      const parentId = row.parentId === null ? folderId : ids.get(row.parentId);
-      const result = insert.run(driveId, parentId ?? folderId, row.name, row.type, row.size, row.content, row.createdAt, row.updatedAt);
-      ids.set(row.id, Number(result.lastInsertRowid));
-    }
-    db.exec('COMMIT');
-    console.log(`${normalized.length} élément(s) importé(s) dans le dossier « ${folderName} ».`);
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+    const ignored = result.skipped > 0 ? ` ${result.skipped} fichier(s) déjà présent(s) ont été ignorés.` : '';
+    console.log(`${result.imported} élément(s) importé(s) dans le dossier « ${result.folderName} ».${ignored}`);
   } finally {
     db.close();
   }
 }
 
-await main();
+await runCli(main);

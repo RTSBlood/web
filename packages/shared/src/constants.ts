@@ -1,5 +1,5 @@
 /** Version commune au serveur, à l'interface et à l'extension. */
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '3.0.0';
 
 export const MIB = 1024 * 1024;
 
@@ -9,8 +9,6 @@ export const DISCORD_API_BASE = 'https://discord.com/api/v10';
 /** Seuls hôtes depuis lesquels des pièces jointes peuvent être téléchargées. */
 export const DISCORD_CDN_HOSTS: readonly string[] = ['cdn.discordapp.com', 'media.discordapp.net'];
 
-/** Taille par défaut d'un morceau : sous la limite d'un serveur Discord non boosté. */
-export const DEFAULT_CHUNK_SIZE = 8 * MIB;
 /** En dessous, réduire encore la taille n'a plus de sens : l'erreur vient d'ailleurs. */
 export const MIN_CHUNK_SIZE = 1 * MIB;
 /** Plafond d'un webhook sur un serveur boosté au niveau 3. */

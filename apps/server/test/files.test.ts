@@ -5,6 +5,7 @@ import type { FileDetail, FileEntry } from '@disbox/shared';
 import { WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, createDrive, startServer, type TestServer } from './helpers.ts';
 
 const M1 = '111111111111111111';
+const M2 = '222222222222222222';
 
 describe('API : disques et fichiers', () => {
   let server: TestServer;
@@ -99,7 +100,9 @@ describe('API : disques et fichiers', () => {
   });
 
   it('enregistre les morceaux et les relit', async () => {
+    await server.request(`/api/drives/${driveId}`, { method: 'PATCH', json: { encryptContent: false } });
     const file = await createOk({ parentId: null, name: 'gros.bin', type: 'file', status: 'uploading' });
+    await server.request(`/api/drives/${driveId}`, { method: 'PATCH', json: { encryptContent: true } });
     const chunks = [{ messageId: M1, size: 10, sha256: 'a'.repeat(64) }];
     const response = await server.request(`${files()}/${file.id}`, {
       method: 'PATCH',
@@ -107,9 +110,52 @@ describe('API : disques et fichiers', () => {
     });
     assert.equal(response.status, 200);
     const detail = ((await (await server.request(`${files()}/${file.id}`)).json()) as { file: FileDetail }).file;
-    assert.deepEqual(detail.chunks, chunks);
+    // Un client v2 envoie des morceaux sans position : le serveur les déduit de l'ordre.
+    assert.deepEqual(detail.chunks, [{ ...chunks[0], offset: 0, plainSize: 10, plainSha256: 'a'.repeat(64) }]);
+    assert.equal(detail.encryption, null);
     assert.equal(detail.status, 'complete');
     assert.equal(detail.size, 10);
+  });
+
+  it('chiffre le contenu des nouveaux fichiers et en sert la clé', async () => {
+    const file = await createOk({ parentId: null, name: 'secret.bin', type: 'file', status: 'uploading' });
+    const keyResponse = await server.request(`${files()}/${file.id}/key`);
+    assert.equal(keyResponse.status, 200);
+    assert.equal(keyResponse.headers.get('cache-control'), 'no-store');
+    const { key } = (await keyResponse.json()) as { key: string };
+    assert.equal(Buffer.from(key, 'base64url').length, 32);
+    const stored = server.db.prepare('SELECT file_key FROM files WHERE id = ?').get(file.id) as { file_key: string };
+    assert.match(stored.file_key, /^dbx3\.k1\./);
+    assert.ok(!stored.file_key.includes(key));
+    const patch = (json: unknown): Promise<Response> => server.request(`${files()}/${file.id}`, { method: 'PATCH', json });
+    assert.equal((await patch({ size: 5, chunks: [{ messageId: M1, size: 38 }] })).status, 400, 'positions exigées');
+    const chunk = { messageId: M1, size: 38, sha256: 'a'.repeat(64), offset: 0, plainSize: 5, plainSha256: 'b'.repeat(64) };
+    assert.equal((await patch({ size: 5, chunks: [chunk], status: 'complete' })).status, 200);
+    const detail = ((await (await server.request(`${files()}/${file.id}`)).json()) as { file: FileDetail }).file;
+    assert.equal(detail.encryption, 'DBX1-A256GCM');
+    assert.deepEqual(detail.chunks, [chunk]);
+    // Un dossier n'a pas de clé ; un disque qui ne chiffre plus crée des fichiers en clair.
+    const folder = await createOk({ parentId: null, name: 'dossier-clé', type: 'directory' });
+    assert.deepEqual(await (await server.request(`${files()}/${folder.id}/key`)).json(), { key: null });
+  });
+
+  it('refuse une liste de morceaux incohérente', async () => {
+    const file = await createOk({ parentId: null, name: 'trous.bin', type: 'file', status: 'uploading' });
+    const patch = (json: unknown): Promise<Response> => server.request(`${files()}/${file.id}`, { method: 'PATCH', json });
+    const at = (messageId: string, offset: number, plainSize: number): Record<string, unknown> => ({
+      messageId,
+      size: plainSize,
+      offset,
+      plainSize,
+    });
+    // Envoi parallèle : un trou est permis tant que le fichier n'est pas complet.
+    assert.equal((await patch({ size: 20, chunks: [at(M2, 10, 10)] })).status, 200);
+    const incomplete = await patch({ status: 'complete' });
+    assert.equal(incomplete.status, 400);
+    assert.match(((await incomplete.json()) as { error: { message: string } }).error.message, /manque/);
+    assert.equal((await patch({ chunks: [at(M1, 0, 11), at(M2, 10, 10)] })).status, 400, 'chevauchement');
+    assert.equal((await patch({ chunks: [at(M1, 15, 10)] })).status, 400, 'hors des bornes');
+    assert.equal((await patch({ chunks: [at(M1, 0, 10), at(M2, 10, 10)], status: 'complete' })).status, 200);
   });
 
   it('enregistre la liste de morceaux d’un fichier de plus de 32 Gio', async () => {
@@ -118,8 +164,11 @@ describe('API : disques et fichiers', () => {
     const chunkSize = 8 * 1024 * 1024;
     const chunks = Array.from({ length: 10_000 }, (_, index) => ({
       messageId: String(1_300_000_000_000_000_000n + BigInt(index)),
-      size: chunkSize,
+      size: chunkSize + 33,
       sha256: 'b'.repeat(64),
+      offset: index * chunkSize,
+      plainSize: chunkSize,
+      plainSha256: 'c'.repeat(64),
     }));
     const response = await server.request(`${files()}/${file.id}`, {
       method: 'PATCH',

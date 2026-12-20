@@ -1,17 +1,20 @@
-import { createHash } from 'node:crypto';
+import { createDecipheriv, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import type { Request, Response } from 'express';
 import {
+  DBX1_MAGIC,
+  DBX1_OVERHEAD,
+  DBX1_VERSION,
   DISCORD_CDN_HOSTS,
   abortableSleep,
-  knownTotalSize,
+  chunkAad,
   parseRangeHeader,
   planRange,
+  type ByteRange,
   type ChunkRef,
   type DiscordAttachment,
   type DiscordWebhookClient,
   type FileDetail,
-  type RangePart,
 } from '@disbox/shared';
 import { HttpError } from './errors.ts';
 import type { Logger } from './logger.ts';
@@ -20,23 +23,54 @@ export interface DownloadDeps {
   readonly client: DiscordWebhookClient;
   readonly fetch: typeof fetch;
   readonly logger: Logger;
+  /** Clé du contenu (32 octets) pour un fichier chiffré. */
+  readonly fileKey?: Buffer | null;
 }
 
-interface Part extends RangePart {
-  /** Taille connue du morceau, ou `undefined` pour un ancien fichier. */
-  readonly size: number | undefined;
-}
+/** Reçoit les octets en clair ; attend que le destinataire soit prêt (contre-pression). */
+export type ByteSink = (bytes: Uint8Array) => Promise<void>;
 
 const MAX_CDN_ATTEMPTS = 5;
 
 /** `Content-Disposition` avec repli ASCII et nom exact en UTF-8 (RFC 6266 / 8187). */
-export function contentDisposition(name: string): string {
+export function contentDisposition(name: string, type: 'attachment' | 'inline' = 'attachment'): string {
   const fallback = name.replace(/[^\x20-\x7e]|["\\]/g, '_');
   const encoded = encodeURIComponent(name).replace(
     /['()*]/g,
     (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
   );
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+  return `${type}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
+/**
+ * Disposition en clair d'un fichier : taille de chaque morceau en clair, ou `null` pour un ancien
+ * fichier dont les tailles sont inconnues (lecture séquentielle seulement, sans `Range`).
+ */
+export function plainSizes(file: FileDetail): number[] | null {
+  const sizes: number[] = [];
+  for (const chunk of file.chunks) {
+    const size = chunk.plainSize ?? (file.encryption === null ? chunk.size : undefined);
+    if (size === undefined) {
+      return null;
+    }
+    sizes.push(size);
+  }
+  return sizes;
+}
+
+/** Taille en clair connue d'avance, ou `null`. */
+export function knownPlainSize(file: FileDetail): number | null {
+  const sizes = plainSizes(file);
+  return sizes === null ? null : sizes.reduce((total, size) => total + size, 0);
+}
+
+export function requireDownloadable(file: FileDetail): void {
+  if (file.type !== 'file') {
+    throw new HttpError('VALIDATION', 'Un dossier ne se télécharge pas directement.');
+  }
+  if (file.status !== 'complete') {
+    throw new HttpError('CONFLICT', 'Ce fichier est incomplet : reprenez ou supprimez son envoi.');
+  }
 }
 
 async function resolveAttachment(
@@ -59,28 +93,36 @@ async function resolveAttachment(
   return attachment;
 }
 
-async function writeBytes(res: Response, bytes: Uint8Array, signal: AbortSignal): Promise<void> {
-  if (!res.write(bytes)) {
-    await once(res, 'drain', { signal });
-  }
+/** Écrit dans une réponse HTTP en respectant la contre-pression. */
+export function responseSink(res: Response, signal: AbortSignal): ByteSink {
+  return async (bytes) => {
+    if (!res.write(bytes)) {
+      await once(res, 'drain', { signal });
+    }
+  };
+}
+
+interface Part extends ByteRange {
+  readonly index: number;
 }
 
 /**
- * Copie un morceau (ou une partie) du CDN vers la réponse. En cas de coupure, reprend
- * à l'octet près avec un en-tête `Range` ; vérifie l'empreinte SHA-256 si elle est connue.
+ * Copie les octets `[start, end]` d'un morceau tel qu'il est sur Discord. En cas de coupure,
+ * reprend à l'octet près avec `Range` ; vérifie le SHA-256 quand le morceau est lu en entier.
+ * `end` vaut -1 pour un ancien morceau de taille inconnue (lu jusqu'au bout).
  */
-async function pipeChunk(
-  res: Response,
+async function copyStoredBytes(
   part: Part,
   chunk: ChunkRef,
   attachment: () => Promise<DiscordAttachment>,
   refresh: () => Promise<DiscordAttachment>,
   deps: DownloadDeps,
   signal: AbortSignal,
+  sink: ByteSink,
 ): Promise<void> {
   let current = await attachment();
-  const size = part.size ?? current.size;
-  const end = part.size === undefined ? size - 1 : part.end;
+  const size = chunk.size ?? current.size;
+  const end = part.end < 0 ? size - 1 : part.end;
   const hash = chunk.sha256 !== undefined && part.start === 0 && end === size - 1 ? createHash('sha256') : null;
   let offset = part.start;
   let failures = 0;
@@ -101,7 +143,7 @@ async function pipeChunk(
         await response.body?.cancel();
         throw new Error(`Réponse inattendue du CDN (${response.status}).`);
       }
-      // Si le CDN ignore `Range`, il renvoie tout depuis le début : on saute le déjà-envoyé.
+      // Si le CDN ignore `Range`, il renvoie tout depuis le début : on saute le déjà-lu.
       let skip = response.status === 200 ? offset : 0;
       for await (const piece of response.body as unknown as AsyncIterable<Uint8Array>) {
         let bytes = piece;
@@ -116,7 +158,7 @@ async function pipeChunk(
         bytes = bytes.subarray(0, end - offset + 1);
         hash?.update(bytes);
         offset += bytes.length;
-        await writeBytes(res, bytes, signal);
+        await sink(bytes);
         if (offset > end) {
           break;
         }
@@ -142,51 +184,45 @@ async function pipeChunk(
   }
 }
 
-/** Envoie le fichier reconstitué en flux, avec prise en charge de `Range` quand les tailles sont connues. */
-export async function sendFileDownload(req: Request, res: Response, file: FileDetail, deps: DownloadDeps): Promise<void> {
-  if (file.type !== 'file') {
-    throw new HttpError('VALIDATION', 'Un dossier ne se télécharge pas directement.');
+/** Déchiffre un morceau DBX1 entier ; le tag est vérifié avant de rendre le moindre octet. */
+export function decryptStoredChunk(key: Buffer, fileId: number, chunk: ChunkRef, index: number, data: Buffer): Buffer {
+  const plainSize = chunk.plainSize ?? -1;
+  if (data.length !== plainSize + DBX1_OVERHEAD || !DBX1_MAGIC.every((byte, position) => data[position] === byte)) {
+    throw new Error(`Morceau chiffré ${index + 1} mal formé.`);
   }
-  if (file.status !== 'complete') {
-    throw new HttpError('CONFLICT', 'Ce fichier est incomplet : reprenez ou supprimez son envoi.');
+  if (data[DBX1_MAGIC.length] !== DBX1_VERSION) {
+    throw new Error(`Morceau ${index + 1} : version de chiffrement inconnue.`);
   }
+  const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(5, 17), { authTagLength: 16 });
+  decipher.setAAD(chunkAad(fileId, chunk.offset ?? -1, plainSize));
+  decipher.setAuthTag(data.subarray(data.length - 16));
+  try {
+    return Buffer.concat([decipher.update(data.subarray(17, data.length - 16)), decipher.final()]);
+  } catch (error) {
+    throw new Error(`Morceau chiffré ${index + 1} altéré ou déplacé : déchiffrement refusé.`, { cause: error });
+  }
+}
 
+/**
+ * Lecteur d'un fichier : écrit dans `sink` les octets en clair de `range` (tout le fichier si
+ * `null`). Morceaux résolus un temps d'avance ; morceaux chiffrés lus en entier, vérifiés puis
+ * déchiffrés. `prepare()` résout le premier morceau : une erreur à ce stade (webhook supprimé…)
+ * peut encore devenir une réponse JSON.
+ */
+export function fileReader(file: FileDetail, range: ByteRange | null, deps: DownloadDeps, signal: AbortSignal) {
   const { chunks } = file;
-  const knownTotal = knownTotalSize(chunks);
-  const total = knownTotal ?? file.size;
-  let range = { start: 0, end: total - 1 };
-  let partial = false;
-  if (knownTotal !== null && total > 0) {
-    const requested = parseRangeHeader(req.get('range'), total);
-    if (requested === 'invalid') {
-      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
-      return;
-    }
-    if (requested) {
-      range = requested;
-      partial = true;
-    }
+  const sizes = plainSizes(file);
+  if (file.encryption !== null && (sizes === null || !deps.fileKey)) {
+    throw new HttpError('CONFLICT', 'La clé ou la disposition de ce fichier chiffré est introuvable.');
   }
-
+  const total = sizes?.reduce((sum, size) => sum + size, 0) ?? null;
   const parts: Part[] =
-    knownTotal === null
-      ? chunks.map((_, index) => ({ index, start: 0, end: -1, size: undefined }))
+    sizes === null
+      ? chunks.map((_, index) => ({ index, start: 0, end: -1 }))
       : total === 0
         ? []
-        : planRange(
-            chunks.map((chunk) => chunk.size ?? 0),
-            range,
-          ).map((part) => ({ ...part, size: chunks[part.index]?.size }));
+        : planRange(sizes, range ?? { start: 0, end: (total ?? 0) - 1 });
 
-  const controller = new AbortController();
-  res.on('close', () => {
-    if (!res.writableFinished) {
-      controller.abort();
-    }
-  });
-  const { signal } = controller;
-
-  // Relire un message renvoie une URL signée fraîche ; le morceau suivant est résolu en avance.
   const resolved = new Map<number, Promise<DiscordAttachment>>();
   const attachmentOf = (index: number): Promise<DiscordAttachment> => {
     let promise = resolved.get(index);
@@ -205,18 +241,89 @@ export async function sendFileDownload(req: Request, res: Response, file: FileDe
     return attachmentOf(index);
   };
 
-  // Une erreur avant le premier octet (webhook supprimé…) devient une réponse JSON normale.
-  if (parts[0]) {
-    await attachmentOf(parts[0].index);
+  return {
+    /** Taille en clair du fichier, ou `null` si elle n'est pas connue d'avance. */
+    total,
+    async prepare(): Promise<void> {
+      if (parts[0]) {
+        await attachmentOf(parts[0].index);
+      }
+    },
+    async pipe(sink: ByteSink): Promise<void> {
+      for (const [position, part] of parts.entries()) {
+        const next = parts[position + 1];
+        if (next) {
+          void attachmentOf(next.index);
+        }
+        const chunk = chunks[part.index];
+        if (!chunk) {
+          throw new Error(`Morceau ${part.index + 1} manquant.`);
+        }
+        const fetchPart = (stored: Part, output: ByteSink): Promise<void> =>
+          copyStoredBytes(stored, chunk, () => attachmentOf(part.index), () => refresh(part.index), deps, signal, output);
+        if (file.encryption === null || !deps.fileKey) {
+          await fetchPart(part, sink);
+          continue;
+        }
+        // Morceau chiffré : lu en entier (taille sur Discord), vérifié, puis découpé en clair.
+        const stored = Buffer.allocUnsafe(chunk.size ?? 0);
+        let filled = 0;
+        await fetchPart({ index: part.index, start: 0, end: stored.length - 1 }, (bytes) => {
+          stored.set(bytes, filled);
+          filled += bytes.length;
+          return Promise.resolve();
+        });
+        const plain = decryptStoredChunk(deps.fileKey, file.id, chunk, part.index, stored);
+        await sink(plain.subarray(part.start, part.end + 1));
+      }
+    },
+  };
+}
+
+/** Envoie le fichier reconstitué en flux, avec prise en charge de `Range` quand les tailles sont connues. */
+export async function sendFileDownload(
+  req: Request,
+  res: Response,
+  file: FileDetail,
+  deps: DownloadDeps,
+  disposition: 'attachment' | 'inline' = 'attachment',
+  extraHeaders: Record<string, string> = {},
+): Promise<void> {
+  requireDownloadable(file);
+  const knownTotal = knownPlainSize(file);
+  const total = knownTotal ?? file.size;
+  let range: ByteRange | null = null;
+  if (knownTotal !== null && total > 0) {
+    const requested = parseRangeHeader(req.get('range'), total);
+    if (requested === 'invalid') {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    range = requested;
   }
 
-  res.status(partial ? 206 : 200);
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      controller.abort();
+    }
+  });
+  const { signal } = controller;
+  const reader = fileReader(file, range, deps, signal);
+  // Une erreur avant le premier octet (webhook supprimé…) devient une réponse JSON normale.
+  await reader.prepare();
+
+  const length = total === 0 ? 0 : range ? range.end - range.start + 1 : total;
+  res.status(range ? 206 : 200);
   res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Content-Disposition', contentDisposition(file.name));
-  res.setHeader('Content-Length', String(total === 0 ? 0 : range.end - range.start + 1));
+  res.setHeader('Content-Disposition', contentDisposition(file.name, disposition));
+  res.setHeader('Content-Length', String(length));
   res.setHeader('Accept-Ranges', knownTotal === null ? 'none' : 'bytes');
   res.setHeader('Cache-Control', 'no-store');
-  if (partial) {
+  for (const [name, value] of Object.entries(extraHeaders)) {
+    res.setHeader(name, value);
+  }
+  if (range) {
     res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${total}`);
   }
   if (req.method === 'HEAD') {
@@ -226,17 +333,7 @@ export async function sendFileDownload(req: Request, res: Response, file: FileDe
   res.flushHeaders();
 
   try {
-    for (const [position, part] of parts.entries()) {
-      const next = parts[position + 1];
-      if (next) {
-        void attachmentOf(next.index);
-      }
-      const chunk = chunks[part.index];
-      if (!chunk) {
-        throw new Error(`Morceau ${part.index + 1} manquant.`);
-      }
-      await pipeChunk(res, part, chunk, () => attachmentOf(part.index), () => refresh(part.index), deps, signal);
-    }
+    await reader.pipe(responseSink(res, signal));
     res.end();
   } catch (error) {
     if (signal.aborted) {

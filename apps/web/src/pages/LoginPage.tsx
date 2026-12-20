@@ -1,13 +1,76 @@
-import { useRef, useState } from 'react';
-import { api, errorMessage } from '../api.ts';
+import { useEffect, useRef, useState } from 'react';
+import { ApiError, api, errorMessage } from '../api.ts';
+import {
+  conditionalGetAvailable,
+  credentialToJSON,
+  parseRequestOptions,
+  signalUnknownCredential,
+  webAuthnAvailable,
+} from '../lib/webauthn.ts';
 import { Icon, Logo } from '../components/Icon.tsx';
 import { useField } from '../components/TextField.tsx';
 
-export function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
+/**
+ * Connexion par passkey : demande d'options au serveur, invite du navigateur (ou suggestion dans le champ
+ * avec `mediation: 'conditional'`), puis vérification. Renvoie `false` si l'utilisateur a annulé.
+ */
+async function signInWithPasskey(signal: AbortSignal, conditional: boolean): Promise<boolean> {
+  const options = await api.passkeyLoginOptions();
+  const publicKey = parseRequestOptions(options);
+  let credential: Credential | null;
+  try {
+    credential = await navigator.credentials.get({ publicKey, signal, ...(conditional ? { mediation: 'conditional' as const } : {}) });
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'AbortError')) {
+      return false;
+    }
+    throw error;
+  }
+  if (!(credential instanceof PublicKeyCredential)) {
+    return false;
+  }
+  const encoded = credentialToJSON(credential);
+  try {
+    await api.passkeyLogin(encoded);
+    return true;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404 && typeof options.rpId === 'string') {
+      // Clé supprimée de Disbox : le gestionnaire de mots de passe peut l'oublier.
+      await signalUnknownCredential(options.rpId, String(encoded.id));
+    }
+    throw error;
+  }
+}
+
+export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; passkeys: boolean }) {
   const [shown, setShown] = useState(false);
   const [pending, setPending] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const conditional = useRef<AbortController | null>(null);
   const password = useField('', (value) => (value === '' ? 'Saisissez le mot de passe.' : null), passwordRef);
+  const canUsePasskey = passkeys && webAuthnAvailable();
+
+  // Suggestion des clés d'accès dans le champ du mot de passe (saisie automatique), si le navigateur le permet.
+  useEffect(() => {
+    if (!canUsePasskey) {
+      return;
+    }
+    const controller = new AbortController();
+    conditional.current = controller;
+    void conditionalGetAvailable().then((available) => {
+      if (available && !controller.signal.aborted) {
+        signInWithPasskey(controller.signal, true)
+          .then((ok) => {
+            if (ok) {
+              onLoggedIn();
+            }
+          })
+          .catch((error: unknown) => setPasskeyError(errorMessage(error)));
+      }
+    });
+    return () => controller.abort();
+  }, [canUsePasskey, onLoggedIn]);
 
   return (
     <main id="contenu" className="auth-page" tabIndex={-1}>
@@ -41,7 +104,7 @@ export function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
                 id="password"
                 name="password"
                 type={shown ? 'text' : 'password'}
-                autoComplete="current-password"
+                autoComplete={canUsePasskey ? 'current-password webauthn' : 'current-password'}
                 required
                 autoFocus
                 enterKeyHint="go"
@@ -68,6 +131,40 @@ export function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
             {pending ? 'Connexion…' : 'Se connecter'}
           </button>
         </form>
+        {canUsePasskey && (
+          <>
+            <button
+              type="button"
+              className="button wide"
+              disabled={pending}
+              onClick={() => {
+                // L'invite explicite remplace la suggestion en cours dans le champ.
+                conditional.current?.abort();
+                setPasskeyError(null);
+                setPending(true);
+                signInWithPasskey(new AbortController().signal, false)
+                  .then((ok) => {
+                    if (ok) {
+                      onLoggedIn();
+                    } else {
+                      setPending(false);
+                    }
+                  })
+                  .catch((error: unknown) => {
+                    setPasskeyError(errorMessage(error));
+                    setPending(false);
+                  });
+              }}
+            >
+              <Icon name="key" />
+              <span>Se connecter avec une clé d’accès</span>
+            </button>
+            <p className="field-error" role="alert" hidden={passkeyError === null}>
+              <Icon name="alert" />
+              <span>{passkeyError}</span>
+            </p>
+          </>
+        )}
         <p className="auth-hint">
           Le mot de passe est défini dans le fichier <code>.env</code> du serveur (<code>DISBOX_PASSWORD</code>).
         </p>

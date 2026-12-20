@@ -69,3 +69,23 @@ const countFormat = new Intl.PluralRules('fr-FR');
 export function countLabel(count: number, singular: string, plural: string): string {
   return `${count.toLocaleString('fr-FR')} ${countFormat.select(count) === 'one' ? singular : plural}`;
 }
+
+const relative = new Intl.RelativeTimeFormat('fr', { numeric: 'auto' });
+const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+  ['year', 365 * 86_400_000],
+  ['month', 30 * 86_400_000],
+  ['day', 86_400_000],
+  ['hour', 3_600_000],
+  ['minute', 60_000],
+];
+
+/** « il y a 3 heures », « hier », « à l’instant » : date passée par rapport à maintenant. */
+export function formatRelative(iso: string, now: number = Date.now()): string {
+  const elapsed = Date.parse(iso) - now;
+  for (const [unit, size] of RELATIVE_UNITS) {
+    if (Math.abs(elapsed) >= size) {
+      return relative.format(Math.round(elapsed / size), unit);
+    }
+  }
+  return 'à l’instant';
+}

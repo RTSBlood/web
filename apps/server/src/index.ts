@@ -2,10 +2,12 @@ import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { APP_VERSION } from '@disbox/shared';
-import { createApp } from './app.ts';
+import { createApp, jobsOf } from './app.ts';
 import { ConfigError, loadConfig, REPO_ROOT, type Config } from './config.ts';
-import { openDatabase } from './db.ts';
+import { MasterKeyError } from './crypto/master-key.ts';
+import { MigrationError } from './db.ts';
 import { createLogger } from './logger.ts';
+import { openStore, type OpenedStore } from './store.ts';
 
 const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
 if (existsSync(envFile)) {
@@ -31,8 +33,20 @@ for (const warning of config.warnings) {
   logger.warn(warning);
 }
 
-const db = openDatabase(config.databasePath);
-const server = createServer(createApp({ config, db, logger }));
+let store: OpenedStore;
+try {
+  store = openStore(config, { logger });
+} catch (error) {
+  if (error instanceof MigrationError || error instanceof MasterKeyError) {
+    logger.error(error.message);
+    process.exit(1);
+  }
+  throw error;
+}
+const { db } = store;
+const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, masterKey: store.masterKey, logger });
+const server = createServer(app);
+const { purger, backups, integrity } = jobsOf(app);
 
 server.on('error', (error) => {
   logger.error('Impossible de démarrer le serveur HTTP', { error });
@@ -42,10 +56,17 @@ server.on('error', (error) => {
 server.listen(config.port, config.host, () => {
   const host = config.host.includes(':') ? `[${config.host}]` : config.host;
   logger.info(`Disbox ${APP_VERSION} prêt sur http://${host}:${config.port}`, { data: config.dataDir });
+  // Corbeille : purges interrompues reprises au démarrage, rétention vérifiée toutes les heures.
+  purger.start();
+  // Sauvegarde chiffrée de la base sur Discord : première vérification une minute après le démarrage.
+  backups.start();
 });
 
 function shutdown(signal: string): void {
   logger.info(`Signal ${signal} reçu : arrêt en cours…`);
+  purger.stop();
+  backups.stop();
+  integrity.stop();
   server.close(() => {
     db.close();
     process.exit(0);

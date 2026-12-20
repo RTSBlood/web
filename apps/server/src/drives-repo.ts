@@ -1,23 +1,31 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { driveIdFor, legacyWebhookUrl, parseWebhookUrl, type DriveSummary, type Webhook } from '@disbox/shared';
+import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError, validationError } from './errors.ts';
 import type { FilesRepo } from './files-repo.ts';
-import { asBody, readChunkSize, readDriveName } from './validate.ts';
+import { asBody, readChunkSize, readDriveName, readOptionalBoolean } from './validate.ts';
 
 interface DriveRow {
   readonly id: string;
   readonly name: string;
   readonly webhook_url: string;
   readonly chunk_size: number | null;
+  readonly chunk_probe_at: string | null;
+  readonly encrypt_content: number;
+  readonly backup_enabled: number;
   readonly created_at: string;
   readonly updated_at: string;
 }
 
+/** `name` et `webhook_url` sont chiffrés en base ; cette fonction reçoit une ligne déchiffrée. */
 function toSummary(row: DriveRow): DriveSummary {
   return {
     id: row.id,
     name: row.name,
     chunkSize: row.chunk_size,
+    chunkProbedAt: row.chunk_probe_at,
+    encryptContent: row.encrypt_content === 1,
+    backupEnabled: row.backup_enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -27,17 +35,19 @@ function toSummary(row: DriveRow): DriveSummary {
 export class DrivesRepo {
   readonly #db: DatabaseSync;
   readonly #files: FilesRepo;
+  readonly #cipher: FieldCipher;
   readonly #now: () => string;
 
-  constructor(db: DatabaseSync, files: FilesRepo, now: () => string = () => new Date().toISOString()) {
+  constructor(db: DatabaseSync, files: FilesRepo, cipher: FieldCipher, now: () => string = () => new Date().toISOString()) {
     this.#db = db;
     this.#files = files;
+    this.#cipher = cipher;
     this.#now = now;
   }
 
   list(): DriveSummary[] {
     const rows = this.#db.prepare('SELECT * FROM drives ORDER BY created_at').all() as unknown as DriveRow[];
-    return rows.map(toSummary);
+    return rows.map((row) => toSummary(this.#decode(row)));
   }
 
   get(id: string): DriveSummary {
@@ -65,7 +75,7 @@ export class DrivesRepo {
     const id = await driveIdFor(webhook.url);
     const existing = this.#db.prepare('SELECT * FROM drives WHERE id = ?').get(id) as DriveRow | undefined;
     if (existing) {
-      return { drive: toSummary(existing), created: false };
+      return { drive: toSummary(this.#decode(existing)), created: false };
     }
 
     // Disbox d'origine indexait parfois les données sous l'URL discordapp.com : on les rapatrie.
@@ -77,7 +87,13 @@ export class DrivesRepo {
     const now = this.#now();
     this.#db
       .prepare('INSERT INTO drives (id, name, webhook_url, chunk_size, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)')
-      .run(id, name, webhook.url, now, now);
+      .run(
+        id,
+        this.#cipher.encrypt('drives', 'name', id, name),
+        this.#cipher.encrypt('drives', 'webhook_url', id, webhook.url),
+        now,
+        now,
+      );
     return { drive: this.get(id), created: true };
   }
 
@@ -86,12 +102,28 @@ export class DrivesRepo {
     this.#row(id);
     const now = this.#now();
     if ('name' in body) {
-      this.#db.prepare('UPDATE drives SET name = ?, updated_at = ? WHERE id = ?').run(readDriveName(body.name), now, id);
+      const name = this.#cipher.encrypt('drives', 'name', id, readDriveName(body.name));
+      this.#db.prepare('UPDATE drives SET name = ?, updated_at = ? WHERE id = ?').run(name, now, id);
     }
     if ('chunkSize' in body) {
+      // La date de détection est posée par le serveur : l'horloge du navigateur peut être fausse.
+      const probed = readOptionalBoolean(body.chunkProbed, 'chunkProbed') === true;
       this.#db
-        .prepare('UPDATE drives SET chunk_size = ?, updated_at = ? WHERE id = ?')
-        .run(readChunkSize(body.chunkSize), now, id);
+        .prepare('UPDATE drives SET chunk_size = ?, chunk_probe_at = ?, updated_at = ? WHERE id = ?')
+        .run(readChunkSize(body.chunkSize), probed ? now : null, now, id);
+    }
+    for (const [key, column] of [
+      ['encryptContent', 'encrypt_content'],
+      ['backupEnabled', 'backup_enabled'],
+    ] as const) {
+      if (key in body) {
+        const value = readOptionalBoolean(body[key], key);
+        if (value === undefined) {
+          throw validationError(`${key} doit valoir true ou false.`);
+        }
+        // Les noms de colonnes viennent de la liste ci-dessus, jamais du client.
+        this.#db.prepare(`UPDATE drives SET ${column} = ?, updated_at = ? WHERE id = ?`).run(value ? 1 : 0, now, id);
+      }
     }
     return this.get(id);
   }
@@ -102,11 +134,28 @@ export class DrivesRepo {
     this.#db.prepare('DELETE FROM drives WHERE id = ?').run(id);
   }
 
+  #decode(row: DriveRow): DriveRow {
+    try {
+      return {
+        ...row,
+        name: this.#cipher.decrypt('drives', 'name', row.id, row.name),
+        webhook_url: this.#cipher.decrypt('drives', 'webhook_url', row.id, row.webhook_url),
+      };
+    } catch (error) {
+      if (error instanceof FieldDecryptionError) {
+        throw new HttpError('CONFLICT', 'Les informations de ce disque sont illisibles (donnée chiffrée altérée).', {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+  }
+
   #row(id: string): DriveRow {
     const row = this.#db.prepare('SELECT * FROM drives WHERE id = ?').get(id) as DriveRow | undefined;
     if (!row) {
       throw new HttpError('NOT_FOUND', 'Disque introuvable.');
     }
-    return row;
+    return this.#decode(row);
   }
 }

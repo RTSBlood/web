@@ -8,6 +8,8 @@ interface ModalProps {
   /** Fermeture par clic à l'extérieur, en plus d'Échap (amélioration progressive). */
   readonly lightDismiss?: boolean;
   readonly wide?: boolean;
+  /** Classe supplémentaire (visionneuse plein écran, par exemple). */
+  readonly className?: string;
   readonly describedBy?: string;
 }
 
@@ -15,7 +17,7 @@ interface ModalProps {
  * Boîte de dialogue native ouverte avec `showModal()` : page inerte, focus contenu,
  * Échap et retour du focus sur le déclencheur sont gérés par le navigateur.
  */
-export function Modal({ title, onClose, children, lightDismiss = false, wide = false, describedBy }: ModalProps) {
+export function Modal({ title, onClose, children, lightDismiss = false, wide = false, className, describedBy }: ModalProps) {
   const [dialog, setDialog] = useState<HTMLDialogElement | null>(null);
   const titleId = useId();
 
@@ -30,7 +32,7 @@ export function Modal({ title, onClose, children, lightDismiss = false, wide = f
   return (
     <dialog
       ref={setDialog}
-      className={wide ? 'modal modal-wide' : 'modal'}
+      className={['modal', wide ? 'modal-wide' : '', className ?? ''].filter(Boolean).join(' ')}
       aria-labelledby={titleId}
       aria-describedby={describedBy}
       {...(lightDismiss ? { closedby: 'any' } : {})}

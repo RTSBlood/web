@@ -144,4 +144,79 @@ describe('DiscordWebhookClient', () => {
     await assert.rejects(client.getMessage(message.id, controller.signal), { name: 'AbortError' });
     assert.equal(calls.length, 0);
   });
+
+  it('limite le nombre de tentatives d’un envoi quand on le demande', async () => {
+    const cut = (): Response => {
+      throw new TypeError('fetch failed');
+    };
+    const { client, calls } = setup([cut, cut, cut]);
+    await assert.rejects(client.sendFile('x', new Blob(['x']), undefined, { maxAttempts: 2 }), { kind: 'network' });
+    assert.equal(calls.length, 2);
+  });
+});
+
+describe('DiscordWebhookClient sous concurrence', () => {
+  /** Horloge virtuelle partagée ; les attentes s'exécutent dans l'ordre de leur échéance. */
+  function concurrentSetup(respond: (index: number, at: number) => Response) {
+    let clock = 0;
+    const timeline: number[] = [];
+    let index = 0;
+    const sleepers: { until: number; resolve: () => void }[] = [];
+    const client = new DiscordWebhookClient(WEBHOOK, {
+      now: () => clock,
+      random: () => 1,
+      sleep: (ms) =>
+        new Promise<void>((resolve) => {
+          sleepers.push({ until: clock + ms, resolve });
+        }),
+      fetch: () => {
+        timeline.push(clock);
+        return Promise.resolve(respond(index++, clock));
+      },
+    });
+    /** Avance l'horloge jusqu'à la prochaine échéance tant qu'il reste des attentes. */
+    const drain = async (): Promise<void> => {
+      for (let round = 0; round < 100; round += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (sleepers.length === 0) {
+          return;
+        }
+        sleepers.sort((x, y) => x.until - y.until);
+        const next = sleepers.shift();
+        if (next) {
+          clock = Math.max(clock, next.until);
+          next.resolve();
+        }
+      }
+    };
+    return { client, timeline, drain };
+  }
+
+  it('réserve les requêtes du seau : un seul envoi part quand il en reste une', async () => {
+    const bucket = (remaining: number) => ({
+      'x-ratelimit-bucket': 'envois',
+      'x-ratelimit-remaining': String(remaining),
+      'x-ratelimit-reset-after': '2',
+    });
+    const { client, timeline, drain } = concurrentSetup((index) => json(message, 200, index === 0 ? bucket(1) : bucket(5)));
+    await client.sendFile('a', new Blob(['a']));
+    const sends = Promise.all([1, 2, 3].map((n) => client.sendFile(String(n), new Blob(['x']))));
+    await drain();
+    await sends;
+    assert.equal(timeline.length, 4);
+    assert.deepEqual(timeline.slice(1), [0, 2000, 2000], 'le 2e et le 3e attendent la réinitialisation du seau');
+  });
+
+  it('une 429 globale reçue par un envoi fait attendre tous les autres', async () => {
+    const { client, timeline, drain } = concurrentSetup((index) =>
+      index === 0 ? json({ retry_after: 3, global: true }, 429, { 'x-ratelimit-global': 'true' }) : json(message),
+    );
+    const first = client.sendFile('a', new Blob(['a']));
+    await drain();
+    const others = Promise.all([client.getMessage(message.id), client.sendFile('b', new Blob(['b']))]);
+    await drain();
+    await Promise.all([first, others]);
+    assert.equal(timeline[0], 0);
+    assert.ok(timeline.slice(1).every((at) => at >= 3050), `${timeline.join(', ')}`);
+  });
 });

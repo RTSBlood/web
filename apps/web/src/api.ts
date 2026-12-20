@@ -1,10 +1,14 @@
 import type {
   ApiErrorBody,
+  BackupOverview,
   CreateFileBody,
   DriveSummary,
   FileDetail,
   FileEntry,
+  IntegrityReport,
+  RestoreResult,
   ServerConfig,
+  TrashItem,
   UpdateDriveBody,
   UpdateFileBody,
 } from '@disbox/shared';
@@ -64,7 +68,20 @@ const drivePath = (driveId: string): string => `/drives/${driveId}`;
 const filePath = (driveId: string, id: number): string => `${drivePath(driveId)}/files/${id}`;
 
 export const api = {
-  session: () => request<{ authenticated: boolean }>('GET', '/session'),
+  session: () => request<{ authenticated: boolean; passkeys: boolean }>('GET', '/session'),
+  passkeyLoginOptions: () => request<Record<string, unknown>>('POST', '/session/passkey/options'),
+  passkeyLogin: (response: Record<string, unknown>) => request<void>('POST', '/session/passkey', { response }),
+  passkeys: () =>
+    request<{
+      passkeys: { id: string; name: string; createdAt: string; lastUsedAt: string | null; backedUp: boolean }[];
+      rpID: string;
+      userId: string;
+    }>('GET', '/passkeys'),
+  passkeyRegistrationOptions: (password: string) => request<Record<string, unknown>>('POST', '/passkeys/options', { password }),
+  registerPasskey: (name: string, response: Record<string, unknown>) =>
+    request<{ passkey: { id: string; name: string } }>('POST', '/passkeys', { name, response }),
+  renamePasskey: (id: string, name: string) => request<void>('PATCH', `/passkeys/${encodeURIComponent(id)}`, { name }),
+  deletePasskey: (id: string) => request<void>('DELETE', `/passkeys/${encodeURIComponent(id)}`),
   login: (password: string) => request<void>('POST', '/session', { password }),
   logout: () => request<void>('DELETE', '/session'),
   config: () => request<ServerConfig>('GET', '/config'),
@@ -78,16 +95,44 @@ export const api = {
   webhookUrl: async (driveId: string) =>
     (await request<{ webhookUrl: string }>('GET', `${drivePath(driveId)}/credentials`)).webhookUrl,
 
-  files: async (driveId: string, signal?: AbortSignal) =>
-    (await request<{ files: FileEntry[] }>('GET', `${drivePath(driveId)}/files`, undefined, signal)).files,
+  /** Arborescence (hors corbeille) et nombre d'éléments dans la corbeille. */
+  files: (driveId: string, signal?: AbortSignal) =>
+    request<{ files: FileEntry[]; trashCount: number; damaged: number[] }>('GET', `${drivePath(driveId)}/files`, undefined, signal),
   file: async (driveId: string, id: number) => (await request<{ file: FileDetail }>('GET', filePath(driveId, id))).file,
   createFile: async (driveId: string, body: CreateFileBody) =>
     (await request<{ file: FileEntry }>('POST', `${drivePath(driveId)}/files`, body)).file,
   updateFile: async (driveId: string, id: number, body: UpdateFileBody) =>
     (await request<{ file: FileEntry }>('PATCH', filePath(driveId, id), body)).file,
   deleteFile: (driveId: string, id: number) => request<void>('DELETE', filePath(driveId, id)),
+  /** Clé du contenu (base64url) d'un fichier chiffré, `null` pour un fichier en clair. */
+  fileKey: async (driveId: string, id: number) =>
+    (await request<{ key: string | null }>('GET', `${filePath(driveId, id)}/key`)).key,
 
   downloadUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/download`,
+  previewUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/preview`,
+  trashFile: (driveId: string, id: number) =>
+    request<{ item: TrashItem; purging: boolean }>('POST', `${filePath(driveId, id)}/trash`),
+  trash: (driveId: string, signal?: AbortSignal) =>
+    request<{ items: TrashItem[]; retentionDays: number }>('GET', `${drivePath(driveId)}/trash`, undefined, signal),
+  restoreTrash: (driveId: string, rootId: number) =>
+    request<RestoreResult>('POST', `${drivePath(driveId)}/trash/${rootId}/restore`),
+  purgeTrash: (driveId: string, rootId: number) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash/${rootId}`),
+  emptyTrash: (driveId: string) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash`),
+  integrity: (driveId: string) => request<{ report: IntegrityReport | null }>('GET', `${drivePath(driveId)}/integrity`),
+  startIntegrity: (driveId: string, deep: boolean) =>
+    request<{ report: IntegrityReport }>('POST', `${drivePath(driveId)}/integrity`, { deep }),
+  cancelIntegrity: (driveId: string) => request<{ cancelled: boolean }>('DELETE', `${drivePath(driveId)}/integrity`),
+  migrationBackups: () => request<{ files: { name: string; size: number; createdAt: string }[] }>('GET', '/migration-backups'),
+  deleteMigrationBackup: (name: string) => request<void>('DELETE', `/migration-backups/${encodeURIComponent(name)}`),
+  backups: () => request<BackupOverview>('GET', '/backups'),
+  backupNow: () => request<{ running: boolean }>('POST', '/backups'),
+  setRenameWebhook: (renameWebhook: boolean) => request<{ renameWebhook: boolean }>('PATCH', '/backups', { renameWebhook }),
+  /** Restaure une installation vide depuis la sauvegarde rangée sur ce webhook. */
+  restore: async (webhookUrl: string, manifestId: string | null) =>
+    (await request<{ drives: DriveSummary[] }>('POST', '/restore', { webhookUrl, ...(manifestId ? { manifestId } : {}) })).drives,
+  /** Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes). */
+  createArchive: (driveId: string, ids: readonly number[]) =>
+    request<{ name: string; url: string }>('POST', `${drivePath(driveId)}/archives`, { ids }),
 };
 
 export type Api = typeof api;

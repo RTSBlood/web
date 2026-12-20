@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from 'react';
-import type { FileEntry } from '@disbox/shared';
+import { previewTypeOf, type FileEntry } from '@disbox/shared';
 import { categoryOf, splitName } from '../lib/files.ts';
 import { formatBytes, formatDate, formatPercent } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
@@ -14,6 +14,8 @@ export interface RowActions {
   readonly move: (entry: FileEntry) => void;
   readonly remove: (entry: FileEntry) => void;
   readonly resume: (entry: FileEntry) => void;
+  /** Aperçu dans le navigateur (types pris en charge seulement). */
+  readonly preview: (entry: FileEntry) => void;
 }
 
 interface FileTableProps {
@@ -27,6 +29,8 @@ interface FileTableProps {
   readonly onSelect: (id: number, selected: boolean) => void;
   readonly onSelectAll: (selected: boolean) => void;
   readonly transfers: ReadonlyMap<number, Transfer>;
+  /** Fichiers signalés abîmés par la dernière vérification d'intégrité. */
+  readonly damaged?: ReadonlySet<number>;
   readonly actions: RowActions;
 }
 
@@ -52,8 +56,9 @@ function SortHeader({ label, column, sort, onSort }: { label: string; column: So
   );
 }
 
-function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
+function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions }: {
   entry: FileEntry;
+  damaged: boolean;
   locationOf: FileTableProps['locationOf'];
   selected: boolean;
   onSelect: FileTableProps['onSelect'];
@@ -63,8 +68,13 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
   const busy = transfer !== undefined && (transfer.status === 'running' || transfer.status === 'queued');
   const isFolder = entry.type === 'directory';
   const quoted = `« ${entry.name} »`;
+  const previewable = !isFolder && entry.status === 'complete' && previewTypeOf(entry.name) !== null;
   return (
-    <tr data-status={entry.status} aria-busy={busy || undefined}>
+    <tr
+      data-status={entry.status}
+      aria-busy={busy || undefined}
+      onDoubleClick={previewable ? () => actions.preview(entry) : undefined}
+    >
       <td className="col-select">
         <input
           type="checkbox"
@@ -89,6 +99,12 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
             <Icon name="folder" className="entry-icon folder" />
             <FileName name={entry.name} />
           </a>
+        ) : previewable ? (
+          // Entrée, clic ou double-clic sur le nom : aperçu.
+          <button type="button" className="entry-link entry-button" onClick={() => actions.preview(entry)}>
+            <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
+            <FileName name={entry.name} />
+          </button>
         ) : (
           <span className="entry-link">
             <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
@@ -103,6 +119,11 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
           <span className="badge badge-warning">Envoi interrompu</span>
         ) : entry.status === 'deleting' ? (
           <span className="badge badge-warning">Suppression interrompue</span>
+        ) : damaged ? (
+          <span className="badge badge-danger" title="Signalé par la dernière vérification d’intégrité (Paramètres)">
+            <Icon name="alert" />
+            Abîmé
+          </span>
         ) : null}
         </div>
       </th>
@@ -119,8 +140,19 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
       </td>
       <td className="col-actions">
         <div className="row-actions">
-          {entry.status === 'complete' && !isFolder && (
-            <button type="button" className="icon-button" aria-label={`Télécharger ${quoted}`} title="Télécharger" onClick={() => actions.download(entry)}>
+          {previewable && (
+            <button type="button" className="icon-button" aria-label={`Aperçu de ${quoted}`} title="Aperçu" onClick={() => actions.preview(entry)}>
+              <Icon name="eye" />
+            </button>
+          )}
+          {entry.status === 'complete' && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={isFolder ? `Télécharger le dossier ${quoted}` : `Télécharger ${quoted}`}
+              title={isFolder ? 'Télécharger le dossier' : 'Télécharger'}
+              onClick={() => actions.download(entry)}
+            >
               <Icon name="download" />
             </button>
           )}
@@ -148,7 +180,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, actions }: {
   );
 }
 
-export function FileTable({ caption, entries, locationOf, sort, onSort, selection, onSelect, onSelectAll, transfers, actions }: FileTableProps) {
+export function FileTable({ caption, entries, locationOf, sort, onSort, selection, onSelect, onSelectAll, transfers, damaged, actions }: FileTableProps) {
   const captionId = useId();
   const allRef = useRef<HTMLInputElement>(null);
   const selectedCount = entries.filter((entry) => selection.has(entry.id)).length;
@@ -194,6 +226,7 @@ export function FileTable({ caption, entries, locationOf, sort, onSort, selectio
               selected={selection.has(entry.id)}
               onSelect={onSelect}
               transfer={transfers.get(entry.id)}
+              damaged={damaged?.has(entry.id) ?? false}
               actions={actions}
             />
           ))}

@@ -10,9 +10,104 @@ interface SetupPageProps {
   readonly canCancel: boolean;
   readonly onCreated: (drive: DriveSummary) => void;
   readonly onCancel: () => void;
+  /** Installation vide : restauration possible depuis une sauvegarde Discord. */
+  readonly onRestored?: (drives: readonly DriveSummary[]) => void;
 }
 
-export function SetupPage({ canCancel, onCreated, onCancel }: SetupPageProps) {
+/** Restaurer une installation vide depuis la sauvegarde chiffrée rangée sur un webhook. */
+function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummary[]) => void }) {
+  const [pending, setPending] = useState(false);
+  const [status, setStatus] = useState('');
+  const urlRef = useRef<HTMLInputElement>(null);
+  const manifestRef = useRef<HTMLInputElement>(null);
+  const url = useField(
+    '',
+    (value) => (parseWebhookUrl(value) ? null : 'Collez l’URL du webhook qui reçoit les sauvegardes (https://discord.com/api/webhooks/…).'),
+    urlRef,
+  );
+  const manifest = useField(
+    '',
+    (value) => (value.trim() === '' || /^\d{17,20}$/.test(value.trim()) ? null : 'L’identifiant du manifeste comporte 17 à 20 chiffres.'),
+    manifestRef,
+  );
+  return (
+    <details className="restore">
+      <summary>Restaurer une sauvegarde depuis Discord</summary>
+      <p>
+        Reprend la base sauvegardée sur un webhook (disques, dossiers, noms, clés des fichiers). Il faut la même clé maîtresse
+        (<code>DISBOX_MASTER_KEY</code>) que l’installation d’origine.
+      </p>
+      <form
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (pending) {
+            return;
+          }
+          const manifestValid = manifest.check();
+          if (!url.check()) {
+            urlRef.current?.focus();
+            return;
+          }
+          if (!manifestValid) {
+            manifestRef.current?.focus();
+            return;
+          }
+          setPending(true);
+          setStatus('Téléchargement et déchiffrement de la sauvegarde…');
+          api
+            .restore(url.value.trim(), manifest.value.trim() || null)
+            .then((drives) => {
+              setStatus(`Base restaurée : ${drives.length} disque(s).`);
+              onRestored(drives);
+            })
+            .catch((error: unknown) => {
+              setStatus('');
+              url.setError(errorMessage(error));
+              urlRef.current?.focus();
+              setPending(false);
+            });
+        }}
+      >
+        <TextField
+          label="URL du webhook des sauvegardes"
+          name="restore-webhook-url"
+          type="url"
+          inputMode="url"
+          required
+          autoComplete="off"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          placeholder="https://discord.com/api/webhooks/…"
+          error={url.error}
+          inputRef={urlRef}
+          {...url.props}
+        />
+        <TextField
+          label="Identifiant du manifeste (facultatif)"
+          name="restore-manifest"
+          hint="Laissez vide pour prendre la dernière sauvegarde (notée dans le nom du webhook)."
+          inputMode="numeric"
+          autoComplete="off"
+          error={manifest.error}
+          inputRef={manifestRef}
+          {...manifest.props}
+        />
+        <p role="status" className="setup-status">
+          {status}
+        </p>
+        <div className="form-actions">
+          <button type="submit" className="button" disabled={pending}>
+            {pending ? 'Restauration…' : 'Restaurer'}
+          </button>
+        </div>
+      </form>
+    </details>
+  );
+}
+
+export function SetupPage({ canCancel, onCreated, onCancel, onRestored }: SetupPageProps) {
   const [pending, setPending] = useState(false);
   const [status, setStatus] = useState('');
   const urlRef = useRef<HTMLInputElement>(null);
@@ -133,6 +228,7 @@ export function SetupPage({ canCancel, onCreated, onCancel }: SetupPageProps) {
             </button>
           </div>
         </form>
+        {!canCancel && onRestored && <RestoreForm onRestored={onRestored} />}
       </div>
     </main>
   );
