@@ -1,7 +1,11 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
-  parseChunks,
+  checkChunkLayout,
+  parseChunkList,
   serializeChunks,
+  withPlainLayout,
+  type ChunkList,
+  type ContentEncryption,
   type FileDetail,
   type FileEntry,
   type FileStatus,
@@ -76,14 +80,9 @@ export class FilesRepo {
 
   detail(driveId: string, id: number): FileDetail {
     const row = this.#row(driveId, id);
-    let chunks: FileDetail['chunks'];
-    try {
-      chunks = parseChunks(row.content);
-    } catch (error) {
-      throw new HttpError('CONFLICT', 'Les métadonnées de ce fichier sont corrompues.', { cause: error });
-    }
+    const { encryption, chunks } = this.#chunksOf(row);
     const source = row.source === null ? null : (JSON.parse(row.source) as UploadSource);
-    return { ...toEntry(row), chunks, source };
+    return { ...toEntry(row), chunks, encryption, source };
   }
 
   create(driveId: string, input: unknown): FileEntry {
@@ -141,8 +140,18 @@ export class FilesRepo {
     if ('status' in body) {
       changes.status = readStatus(body.status);
     }
-    if ('chunks' in body) {
-      changes.content = serializeChunks(readChunks(body.chunks));
+    if ('chunks' in body || (changes.status === 'complete' && current.status !== 'complete')) {
+      // Un ancien onglet (v2) envoie des morceaux sans position : l'ordre de la liste les donne.
+      const chunks = 'chunks' in body ? withPlainLayout(readChunks(body.chunks)) : this.#chunksOf(current).chunks;
+      const size = typeof changes.size === 'number' ? changes.size : current.size;
+      const status = typeof changes.status === 'string' ? changes.status : current.status;
+      const problem = checkChunkLayout(chunks, size, status === 'complete');
+      if (problem) {
+        throw validationError(problem);
+      }
+      if ('chunks' in body) {
+        changes.content = serializeChunks(chunks, this.#encryptionOf(current));
+      }
     }
     if ('source' in body) {
       const source = readSource(body.source);
@@ -186,6 +195,23 @@ export class FilesRepo {
   rekey(fromDriveId: string, toDriveId: string): number {
     const result = this.#db.prepare('UPDATE files SET user_id = ? WHERE user_id = ?').run(toDriveId, fromDriveId);
     return Number(result.changes);
+  }
+
+  #chunksOf(row: FileRow): ChunkList {
+    try {
+      return parseChunkList(row.content);
+    } catch (error) {
+      throw new HttpError('CONFLICT', 'Les métadonnées de ce fichier sont corrompues.', { cause: error });
+    }
+  }
+
+  /** Un contenu illisible ne doit pas empêcher de le remplacer (reprise d'un envoi). */
+  #encryptionOf(row: FileRow): ContentEncryption {
+    try {
+      return parseChunkList(row.content).encryption;
+    } catch {
+      return null;
+    }
   }
 
   #row(driveId: string, id: number): FileRow {

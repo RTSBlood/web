@@ -5,6 +5,7 @@ import type { FileDetail, FileEntry } from '@disbox/shared';
 import { WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, createDrive, startServer, type TestServer } from './helpers.ts';
 
 const M1 = '111111111111111111';
+const M2 = '222222222222222222';
 
 describe('API : disques et fichiers', () => {
   let server: TestServer;
@@ -107,9 +108,30 @@ describe('API : disques et fichiers', () => {
     });
     assert.equal(response.status, 200);
     const detail = ((await (await server.request(`${files()}/${file.id}`)).json()) as { file: FileDetail }).file;
-    assert.deepEqual(detail.chunks, chunks);
+    // Un client v2 envoie des morceaux sans position : le serveur les déduit de l'ordre.
+    assert.deepEqual(detail.chunks, [{ ...chunks[0], offset: 0, plainSize: 10, plainSha256: 'a'.repeat(64) }]);
+    assert.equal(detail.encryption, null);
     assert.equal(detail.status, 'complete');
     assert.equal(detail.size, 10);
+  });
+
+  it('refuse une liste de morceaux incohérente', async () => {
+    const file = await createOk({ parentId: null, name: 'trous.bin', type: 'file', status: 'uploading' });
+    const patch = (json: unknown): Promise<Response> => server.request(`${files()}/${file.id}`, { method: 'PATCH', json });
+    const at = (messageId: string, offset: number, plainSize: number): Record<string, unknown> => ({
+      messageId,
+      size: plainSize,
+      offset,
+      plainSize,
+    });
+    // Envoi parallèle : un trou est permis tant que le fichier n'est pas complet.
+    assert.equal((await patch({ size: 20, chunks: [at(M2, 10, 10)] })).status, 200);
+    const incomplete = await patch({ status: 'complete' });
+    assert.equal(incomplete.status, 400);
+    assert.match(((await incomplete.json()) as { error: { message: string } }).error.message, /manque/);
+    assert.equal((await patch({ chunks: [at(M1, 0, 11), at(M2, 10, 10)] })).status, 400, 'chevauchement');
+    assert.equal((await patch({ chunks: [at(M1, 15, 10)] })).status, 400, 'hors des bornes');
+    assert.equal((await patch({ chunks: [at(M1, 0, 10), at(M2, 10, 10)], status: 'complete' })).status, 200);
   });
 
   it('enregistre la liste de morceaux d’un fichier de plus de 32 Gio', async () => {

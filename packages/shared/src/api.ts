@@ -1,4 +1,4 @@
-import type { ChunkRef } from './chunks.ts';
+import type { ChunkRef, ContentEncryption } from './chunks.ts';
 
 /* Contrat de l'API HTTP entre l'interface et le serveur (préfixe `/api`). */
 
@@ -29,6 +29,8 @@ export interface UploadSource {
 
 export interface FileDetail extends FileEntry {
   readonly chunks: readonly ChunkRef[];
+  /** Chiffrement du contenu sur Discord (`null` : en clair). */
+  readonly encryption: ContentEncryption;
   readonly source: UploadSource | null;
 }
 
