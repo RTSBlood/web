@@ -66,6 +66,16 @@ export interface ResolveOptions {
   readonly keyringExists: boolean;
 }
 
+/** Comme `resolveMasterKey`, sans jamais générer de clé : `null` si aucune source n'existe. */
+export function findMasterKey(options: Omit<ResolveOptions, 'keyringExists'>): ResolvedMasterKey | null {
+  const { env, dataDir } = options;
+  const hasSource =
+    (env.DISBOX_MASTER_KEY ?? '').trim() !== '' ||
+    (env.DISBOX_MASTER_KEY_FILE ?? '').trim() !== '' ||
+    existsSync(join(dataDir, DATA_DIR_KEY_FILE));
+  return hasSource ? resolveMasterKey({ ...options, keyringExists: true }) : null;
+}
+
 /**
  * Trouve la clé maîtresse : `DISBOX_MASTER_KEY`, puis `DISBOX_MASTER_KEY_FILE`, puis
  * `<dataDir>/master-key`. Sans aucune source, une clé est générée dans le dossier de données

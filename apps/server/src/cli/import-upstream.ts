@@ -4,16 +4,13 @@
  *
  * Usage : npm run import:upstream -w @disbox/server -- "<URL du webhook>" [--server=https://disbox-server.fly.dev]
  */
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { driveIdFor, legacyWebhookUrl, nextAvailableName, parseWebhookUrl } from '@disbox/shared';
-import { loadConfig, REPO_ROOT } from '../config.ts';
-import { MasterKeyError } from '../crypto/master-key.ts';
-import { MigrationError, normalizeLegacyRows, type LegacyRow } from '../db.ts';
+import { normalizeLegacyRows, type LegacyRow } from '../db.ts';
 import { DrivesRepo } from '../drives-repo.ts';
 import { FilesRepo } from '../files-repo.ts';
 import { createLogger } from '../logger.ts';
 import { openStore } from '../store.ts';
+import { loadCliConfig, runCli } from './common.ts';
 
 interface TreeNode extends LegacyRow {
   readonly children?: Record<string, TreeNode>;
@@ -42,11 +39,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
-  if (existsSync(envFile)) {
-    process.loadEnvFile(envFile);
-  }
-  const config = loadConfig();
+  const config = loadCliConfig();
   const driveId = await driveIdFor(webhook.url);
 
   // Disbox d'origine hachait l'URL telle que saisie : on essaie les deux domaines.
@@ -99,13 +92,4 @@ async function main(): Promise<void> {
   }
 }
 
-try {
-  await main();
-} catch (error) {
-  if (error instanceof MasterKeyError || error instanceof MigrationError) {
-    console.error(error.message);
-    process.exitCode = 1;
-  } else {
-    throw error;
-  }
-}
+await runCli(main);

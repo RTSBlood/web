@@ -13,7 +13,9 @@
     "start": "node --disable-warning=ExperimentalWarning src/index.ts",
     "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
-    "import:upstream": "node --disable-warning=ExperimentalWarning src/cli/import-upstream.ts"
+    "import:upstream": "node --disable-warning=ExperimentalWarning src/cli/import-upstream.ts",
+    "key:status": "node --disable-warning=ExperimentalWarning src/cli/key-status.ts",
+    "key:rotate": "node --disable-warning=ExperimentalWarning src/cli/key-rotate.ts"
   },
   "dependencies": {
     "@disbox/shared": "*",
