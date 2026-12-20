@@ -1,15 +1,15 @@
 /**
  * Importe l'arborescence enregistrée sur une instance de Disbox d'origine (par défaut
  * l'instance publique). Les fichiers restent sur Discord : seules les métadonnées sont copiées.
+ * Relancé, il n'importe que les fichiers qui ne sont pas déjà dans le disque.
  *
  * Usage : npm run import:upstream -w @disbox/server -- "<URL du webhook>" [--server=https://disbox-server.fly.dev]
  */
-import { driveIdFor, legacyWebhookUrl, nextAvailableName, parseWebhookUrl } from '@disbox/shared';
-import { normalizeLegacyRows, type LegacyRow } from '../db.ts';
-import { DrivesRepo } from '../drives-repo.ts';
-import { FilesRepo } from '../files-repo.ts';
+import { driveIdFor, legacyWebhookUrl, parseWebhookUrl } from '@disbox/shared';
+import type { LegacyRow } from '../db.ts';
 import { createLogger } from '../logger.ts';
 import { openStore } from '../store.ts';
+import { importUpstreamRows } from '../upstream-import.ts';
 import { loadCliConfig, runCli } from './common.ts';
 
 interface TreeNode extends LegacyRow {
@@ -56,37 +56,19 @@ async function main(): Promise<void> {
     return;
   }
 
-  const now = new Date().toISOString();
-  const normalized = normalizeLegacyRows(rows, now);
   const { db, cipher } = openStore(config, { logger: createLogger('warn') });
-  const files = new FilesRepo(db, cipher);
-  const drives = new DrivesRepo(db, files, cipher);
-  db.exec('BEGIN IMMEDIATE');
   try {
-    if (db.prepare('SELECT 1 FROM drives WHERE id = ?').get(driveId) === undefined) {
-      await drives.create({ webhookUrl: webhook.url, name: 'Disbox importé' });
+    const result = await importUpstreamRows(db, cipher, webhook.url, driveId, rows, new Date().toISOString());
+    if (result.folderName === null) {
+      console.log(
+        result.skipped > 0
+          ? `Rien de nouveau : les ${result.skipped} fichier(s) de cette instance sont déjà dans Disbox (import précédent).`
+          : 'Aucun élément utilisable dans cette arborescence.',
+      );
+      return;
     }
-    const folderName = nextAvailableName(`Import Disbox ${now.slice(0, 10)}`, files.namesIn(driveId, null));
-    const folderId = files.insert(driveId, { parentId: null, name: folderName, type: 'directory', createdAt: now });
-    const ids = new Map<number, number>();
-    for (const row of normalized) {
-      const parentId = row.parentId === null ? folderId : (ids.get(row.parentId) ?? folderId);
-      const id = files.insert(driveId, {
-        parentId,
-        name: row.name,
-        type: row.type,
-        size: row.size,
-        content: row.content,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      });
-      ids.set(row.id, id);
-    }
-    db.exec('COMMIT');
-    console.log(`${normalized.length} élément(s) importé(s) dans le dossier « ${folderName} ».`);
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+    const ignored = result.skipped > 0 ? ` ${result.skipped} fichier(s) déjà présent(s) ont été ignorés.` : '';
+    console.log(`${result.imported} élément(s) importé(s) dans le dossier « ${result.folderName} ».${ignored}`);
   } finally {
     db.close();
   }

@@ -10,7 +10,7 @@ import {
 } from '@disbox/shared';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { HttpError } from './errors.ts';
-import type { FilesRepo } from './files-repo.ts';
+import { citedMessageIds, type FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
 
 const DAY_MS = 86_400_000;
@@ -297,7 +297,11 @@ export class TrashPurger {
       .prepare("SELECT id, content FROM files WHERE user_id = ? AND trash_root = ? AND type = 'file' AND content IS NOT NULL")
       .all(driveId, rootId) as { id: number; content: string }[];
     const save = db.prepare('UPDATE files SET content = ? WHERE id = ?');
+    // Messages encore cités ailleurs (import en double d'une ancienne instance, par exemple) : ils
+    // restent sur Discord, sinon l'autre copie deviendrait illisible. Ils partiront avec la dernière.
+    const elsewhere = citedMessageIds(db, cipher, driveId, rootId);
     let deleted = 0;
+    let kept = 0;
     for (const file of files) {
       let chunks: ReturnType<typeof parseChunkList>;
       try {
@@ -309,7 +313,9 @@ export class TrashPurger {
       let remaining = [...chunks.chunks];
       while (remaining.length > 0) {
         const [chunk, ...rest] = remaining;
-        if (chunk) {
+        if (chunk && elsewhere.has(chunk.messageId)) {
+          kept += 1;
+        } else if (chunk) {
           await client.deleteMessage(chunk.messageId, this.#controller.signal);
           deleted += 1;
         }
@@ -327,6 +333,7 @@ export class TrashPurger {
       item: rootId,
       elements: Number(removed.changes),
       messages: deleted,
+      ...(kept > 0 ? { kept } : {}),
     });
   }
 }

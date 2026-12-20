@@ -144,6 +144,38 @@ describe('corbeille', () => {
     }
   });
 
+  it('garde sur Discord les messages encore cités par un autre fichier (import en double)', async () => {
+    const { server, base, discord, create, toTrash } = await setup();
+    try {
+      const original = await create(null, 'photo.jpg', 'file', 3);
+      const { file: detail } = (await (await server.request(`${base}/files/${original.id}`)).json()) as { file: { chunks: { messageId: string }[] } };
+      const shared = detail.chunks.map((chunk) => chunk.messageId);
+      // Deuxième import du même disque : une autre ligne qui cite les mêmes messages, plus un message à elle.
+      const copy = await create(null, 'photo (2).jpg', 'file');
+      const own = String((messages += 1n));
+      const chunks = [...shared, own].map((messageId, index) => ({ messageId, size: 10, offset: index * 10, plainSize: 10 }));
+      await server.request(`${base}/files/${copy.id}`, { method: 'PATCH', json: { chunks, size: 40, status: 'complete' } });
+
+      await toTrash(copy.id);
+      assert.equal((await server.request(`${base}/trash/${copy.id}`, { method: 'DELETE' })).status, 202);
+      await server.purger.idle();
+      assert.deepEqual(discord.state.deleted, [own], 'seul le message propre à la copie est supprimé');
+      const kept = (await (await server.request(`${base}/files/${original.id}`)).json()) as { file: { chunks: { messageId: string }[] } };
+      assert.deepEqual(
+        kept.file.chunks.map((chunk) => chunk.messageId),
+        shared,
+      );
+
+      // Plus personne ne les cite : la purge de l'original les supprime.
+      await toTrash(original.id);
+      await server.request(`${base}/trash/${original.id}`, { method: 'DELETE' });
+      await server.purger.idle();
+      assert.deepEqual(discord.state.deleted.toSorted(), [own, ...shared].toSorted());
+    } finally {
+      await server.close();
+    }
+  });
+
   it('vide la corbeille et purge ce qui a dépassé la durée de conservation', async () => {
     let clock = Date.parse('2026-12-01T00:00:00Z');
     const { server, base, discord, create, trashList, toTrash } = await setup({ now: () => clock });

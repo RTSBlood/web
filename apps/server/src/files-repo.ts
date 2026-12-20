@@ -102,6 +102,29 @@ function notFound(): HttpError {
 const collator = new Intl.Collator('fr', { numeric: true, sensitivity: 'base' });
 
 /** Accès à l'arborescence d'un disque ; toutes les écritures sont validées et chiffrées ici. */
+/**
+ * Messages Discord cités par les fichiers d'un disque, corbeille comprise, sauf ceux de l'entrée de
+ * corbeille `exceptTrashRoot`. Une liste illisible ne cite rien.
+ */
+export function citedMessageIds(db: DatabaseSync, cipher: FieldCipher, driveId: string, exceptTrashRoot: number | null = null): Set<string> {
+  const rows = db
+    .prepare(
+      "SELECT id, content FROM files WHERE user_id = ? AND type = 'file' AND content IS NOT NULL AND (trash_root IS NULL OR trash_root <> ?)",
+    )
+    .all(driveId, exceptTrashRoot ?? -1) as { id: number; content: string }[];
+  const cited = new Set<string>();
+  for (const row of rows) {
+    try {
+      for (const chunk of parseChunkList(cipher.decrypt('files', 'content', row.id, row.content)).chunks) {
+        cited.add(chunk.messageId);
+      }
+    } catch {
+      // Liste illisible : rien qu'on sache retrouver.
+    }
+  }
+  return cited;
+}
+
 export class FilesRepo {
   readonly #db: DatabaseSync;
   readonly #cipher: FieldCipher;

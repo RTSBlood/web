@@ -270,7 +270,8 @@ seule ne suffit pas, il faut aussi la clé maîtresse.
 
 **Depuis Disbox d'origine** : une base de l'ancien serveur (`disbox.db`) copiée dans le dossier de données est
 convertie automatiquement. Depuis l'instance publique (`disbox-server.fly.dev`) :
-`npm run import:upstream -w @disbox/server -- "https://discord.com/api/webhooks/…"`.
+`npm run import:upstream -w @disbox/server -- "https://discord.com/api/webhooks/…"`. Relancée, la commande
+n'importe que les fichiers qui ne sont pas déjà dans Disbox.
 
 ## Extension de navigateur (facultative)
 
