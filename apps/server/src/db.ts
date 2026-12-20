@@ -239,6 +239,8 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       interrompues de la v2 (statut `deleting`) passent à la corbeille, purge en cours.
  * - 6 : sauvegardes sur Discord. Table `backups` (une ligne par sauvegarde et par disque : manifeste,
  *       parties, taille, empreinte du contenu, état, erreur) et table `settings` (réglages de l'instance).
+ * - 7 : vérification d'intégrité. Table `integrity_reports` (disque, mode, état, avancement, problèmes
+ *       repérés par identifiant de fichier et numéro de morceau : aucun nom en clair).
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -335,6 +337,29 @@ export const MIGRATIONS: readonly MigrationStep[] = [
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );`);
+    },
+  },
+  {
+    version: 7,
+    description: 'rapports de vérification d’intégrité',
+    up(context) {
+      context.db.exec(`
+        CREATE TABLE integrity_reports (
+          id INTEGER PRIMARY KEY,
+          drive_id TEXT NOT NULL,
+          deep INTEGER NOT NULL CHECK (deep IN (0, 1)),
+          status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'cancelled', 'interrupted', 'failed')),
+          checked_files INTEGER NOT NULL DEFAULT 0,
+          total_files INTEGER NOT NULL DEFAULT 0,
+          checked_chunks INTEGER NOT NULL DEFAULT 0,
+          total_chunks INTEGER NOT NULL DEFAULT 0,
+          total_bytes INTEGER NOT NULL DEFAULT 0,
+          problems TEXT NOT NULL DEFAULT '[]',
+          error TEXT,
+          started_at TEXT NOT NULL,
+          finished_at TEXT
+        );
+        CREATE INDEX integrity_by_drive ON integrity_reports (drive_id, id);`);
     },
   },
 ];

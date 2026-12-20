@@ -63,6 +63,42 @@ export interface ServerConfig {
   readonly backupIntervalHours: number;
 }
 
+export type IntegrityReason =
+  | 'missing-message'
+  | 'missing-attachment'
+  | 'unexpected-host'
+  | 'size-mismatch'
+  | 'hash-mismatch'
+  | 'unreadable-list';
+
+export interface IntegrityProblem {
+  readonly fileId: number;
+  /** Nom et dossier actuels du fichier (`null` s'il a disparu depuis). */
+  readonly name: string | null;
+  readonly parentId: number | null;
+  /** Numéro du morceau (à partir de 1), ou `null` pour le fichier entier. */
+  readonly chunk: number | null;
+  readonly reason: IntegrityReason;
+  /** Raison en français. */
+  readonly message: string;
+}
+
+export interface IntegrityReport {
+  readonly id: number;
+  readonly deep: boolean;
+  readonly status: 'running' | 'complete' | 'cancelled' | 'interrupted' | 'failed';
+  readonly checkedFiles: number;
+  readonly totalFiles: number;
+  readonly checkedChunks: number;
+  readonly totalChunks: number;
+  /** Volume à télécharger en mode approfondi. */
+  readonly totalBytes: number;
+  readonly problems: readonly IntegrityProblem[];
+  readonly error: string | null;
+  readonly startedAt: string;
+  readonly finishedAt: string | null;
+}
+
 export interface BackupState {
   readonly driveId: string;
   readonly createdAt: string;

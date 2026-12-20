@@ -33,6 +33,7 @@ import {
   requireJsonBody,
   securityHeaders,
 } from './security.ts';
+import { IntegrityChecker } from './integrity.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
@@ -191,6 +192,8 @@ export function createApp({
     now,
   });
 
+  const integrity = new IntegrityChecker({ db, files, clientFor, fetch: fetchImpl, logger, now });
+
   const driveParam = (req: Request): string => {
     const id = req.params.driveId;
     if (typeof id !== 'string' || !DRIVE_ID.test(id)) {
@@ -308,7 +311,7 @@ export function createApp({
   api.get('/drives/:driveId/files', (req, res) => {
     const id = driveParam(req);
     drives.get(id);
-    res.json({ files: files.list(id), trashCount: trash.count(id) });
+    res.json({ files: files.list(id), trashCount: trash.count(id), damaged: integrity.damagedFiles(id) });
   });
 
   api.post('/drives/:driveId/files', (req, res) => {
@@ -477,6 +480,25 @@ export function createApp({
     res.json({ drives: drives.list() });
   });
 
+  /** Vérification d'intégrité : rapide (messages, pièces jointes, tailles) ou approfondie (empreintes). */
+  api.post('/drives/:driveId/integrity', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    const deep = (req.body as { deep?: unknown } | undefined)?.deep === true;
+    res.status(202).json({ report: integrity.start(driveId, deep) });
+  });
+
+  api.get('/drives/:driveId/integrity', (req, res) => {
+    const driveId = driveParam(req);
+    drives.get(driveId);
+    res.json({ report: integrity.report(driveId) });
+  });
+
+  api.delete('/drives/:driveId/integrity', (req, res) => {
+    integrity.cancel(driveParam(req));
+    res.status(202).json({ cancelled: true });
+  });
+
   const rootParam = (req: Request): number => {
     const id = readPositiveId(typeof req.params.rootId === 'string' ? req.params.rootId : undefined);
     if (id === null) {
@@ -529,12 +551,17 @@ export function createApp({
   app.use('/api', api);
   app.locals.purger = purger;
   app.locals.backups = backups;
+  app.locals.integrity = integrity;
   mountWebApp(app, config.webDir, logger);
   app.use(errorHandler(logger));
   return app;
 }
 
 /** Tâches de fond de l'application (démarrées par le serveur, pilotées par les tests). */
-export function jobsOf(app: express.Express): { purger: TrashPurger; backups: BackupService } {
-  return { purger: app.locals.purger as TrashPurger, backups: app.locals.backups as BackupService };
+export function jobsOf(app: express.Express): { purger: TrashPurger; backups: BackupService; integrity: IntegrityChecker } {
+  return {
+    purger: app.locals.purger as TrashPurger,
+    backups: app.locals.backups as BackupService,
+    integrity: app.locals.integrity as IntegrityChecker,
+  };
 }

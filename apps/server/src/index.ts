@@ -46,7 +46,7 @@ try {
 const { db } = store;
 const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, masterKey: store.masterKey, logger });
 const server = createServer(app);
-const { purger, backups } = jobsOf(app);
+const { purger, backups, integrity } = jobsOf(app);
 
 server.on('error', (error) => {
   logger.error('Impossible de démarrer le serveur HTTP', { error });
@@ -66,6 +66,7 @@ function shutdown(signal: string): void {
   logger.info(`Signal ${signal} reçu : arrêt en cours…`);
   purger.stop();
   backups.stop();
+  integrity.stop();
   server.close(() => {
     db.close();
     process.exit(0);

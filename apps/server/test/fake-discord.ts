@@ -21,6 +21,8 @@ export class FakeDiscord {
   readonly deleted: string[] = [];
   name = 'Webhook';
   down = false;
+  /** Latence de chaque réponse de l'API (ms). */
+  latencyMs = 0;
   #next = 1_900_000_000_000_000_000n;
   readonly #webhookId: string;
   readonly #token: string;
@@ -44,6 +46,9 @@ export class FakeDiscord {
   readonly fetch: typeof fetch = async (input, init) => {
     const request = new Request(input instanceof Request ? input.url : String(input), init);
     const url = new URL(request.url);
+    if (this.latencyMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
+    }
     if (this.down) {
       return new Response('indisponible', { status: 503 });
     }
