@@ -8,7 +8,12 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { driveIdFor, legacyWebhookUrl, nextAvailableName, parseWebhookUrl } from '@disbox/shared';
 import { loadConfig, REPO_ROOT } from '../config.ts';
-import { normalizeLegacyRows, openDatabase, type LegacyRow } from '../db.ts';
+import { MasterKeyError } from '../crypto/master-key.ts';
+import { MigrationError, normalizeLegacyRows, type LegacyRow } from '../db.ts';
+import { DrivesRepo } from '../drives-repo.ts';
+import { FilesRepo } from '../files-repo.ts';
+import { createLogger } from '../logger.ts';
+import { openStore } from '../store.ts';
 
 interface TreeNode extends LegacyRow {
   readonly children?: Record<string, TreeNode>;
@@ -60,34 +65,29 @@ async function main(): Promise<void> {
 
   const now = new Date().toISOString();
   const normalized = normalizeLegacyRows(rows, now);
-  const db = openDatabase(config.databasePath);
+  const { db, cipher } = openStore(config, { logger: createLogger('warn') });
+  const files = new FilesRepo(db, cipher);
+  const drives = new DrivesRepo(db, files, cipher);
   db.exec('BEGIN IMMEDIATE');
   try {
     if (db.prepare('SELECT 1 FROM drives WHERE id = ?').get(driveId) === undefined) {
-      db.prepare('INSERT INTO drives (id, name, webhook_url, chunk_size, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)').run(
-        driveId,
-        'Disbox importé',
-        webhook.url,
-        now,
-        now,
-      );
+      await drives.create({ webhookUrl: webhook.url, name: 'Disbox importé' });
     }
-    const rootNames = new Set(
-      (db.prepare('SELECT name FROM files WHERE user_id = ? AND parent_id IS NULL').all(driveId) as { name: string }[]).map(
-        (row) => row.name,
-      ),
-    );
-    const folderName = nextAvailableName(`Import Disbox ${now.slice(0, 10)}`, rootNames);
-    const insert = db.prepare(
-      `INSERT INTO files (user_id, parent_id, name, type, size, content, status, source, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'complete', NULL, ?, ?)`,
-    );
-    const folderId = Number(insert.run(driveId, null, folderName, 'directory', 0, null, now, now).lastInsertRowid);
+    const folderName = nextAvailableName(`Import Disbox ${now.slice(0, 10)}`, files.namesIn(driveId, null));
+    const folderId = files.insert(driveId, { parentId: null, name: folderName, type: 'directory', createdAt: now });
     const ids = new Map<number, number>();
     for (const row of normalized) {
-      const parentId = row.parentId === null ? folderId : ids.get(row.parentId);
-      const result = insert.run(driveId, parentId ?? folderId, row.name, row.type, row.size, row.content, row.createdAt, row.updatedAt);
-      ids.set(row.id, Number(result.lastInsertRowid));
+      const parentId = row.parentId === null ? folderId : (ids.get(row.parentId) ?? folderId);
+      const id = files.insert(driveId, {
+        parentId,
+        name: row.name,
+        type: row.type,
+        size: row.size,
+        content: row.content,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      });
+      ids.set(row.id, id);
     }
     db.exec('COMMIT');
     console.log(`${normalized.length} élément(s) importé(s) dans le dossier « ${folderName} ».`);
@@ -99,4 +99,13 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+try {
+  await main();
+} catch (error) {
+  if (error instanceof MasterKeyError || error instanceof MigrationError) {
+    console.error(error.message);
+    process.exitCode = 1;
+  } else {
+    throw error;
+  }
+}

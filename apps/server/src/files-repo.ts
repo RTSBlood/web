@@ -12,6 +12,7 @@ import {
   type FileType,
   type UploadSource,
 } from '@disbox/shared';
+import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError, validationError } from './errors.ts';
 import {
   asBody,
@@ -24,7 +25,8 @@ import {
   readType,
 } from './validate.ts';
 
-interface FileRow {
+/** Ligne telle qu'elle est stockée : `name`, `content` et `source` sont chiffrés. */
+interface StoredRow {
   readonly id: number;
   readonly user_id: string;
   readonly parent_id: number | null;
@@ -38,7 +40,25 @@ interface FileRow {
   readonly updated_at: string;
 }
 
+/** Ligne déchiffrée. */
+type FileRow = StoredRow;
+
+/** Élément à insérer, en clair. */
+export interface NewFile {
+  readonly parentId: number | null;
+  readonly name: string;
+  readonly type: FileType;
+  readonly size?: number;
+  /** Liste de morceaux déjà sérialisée (format d'origine, v2 ou v3). */
+  readonly content?: string | null;
+  readonly status?: FileStatus;
+  readonly source?: UploadSource | null;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+}
+
 const NAME_TAKEN = 'Un élément portant ce nom existe déjà dans ce dossier.';
+const LIST_COLUMNS = 'id, user_id, parent_id, name, type, size, NULL AS content, status, NULL AS source, created_at, updated_at';
 
 function toEntry(row: FileRow): FileEntry {
   return {
@@ -57,31 +77,45 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && error.message.includes('UNIQUE constraint failed');
 }
 
+function isIdCollision(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('UNIQUE constraint failed: files.id');
+}
+
 function notFound(): HttpError {
   return new HttpError('NOT_FOUND', 'Fichier ou dossier introuvable.');
 }
 
-/** Accès à l'arborescence d'un disque ; toutes les écritures sont validées ici. */
+const collator = new Intl.Collator('fr', { numeric: true, sensitivity: 'base' });
+
+/** Accès à l'arborescence d'un disque ; toutes les écritures sont validées et chiffrées ici. */
 export class FilesRepo {
   readonly #db: DatabaseSync;
+  readonly #cipher: FieldCipher;
   readonly #now: () => string;
 
-  constructor(db: DatabaseSync, now: () => string = () => new Date().toISOString()) {
+  constructor(db: DatabaseSync, cipher: FieldCipher, now: () => string = () => new Date().toISOString()) {
     this.#db = db;
+    this.#cipher = cipher;
     this.#now = now;
   }
 
+  /** Arborescence d'un disque, triée par dossier parent puis par nom (le SQL ne peut plus trier des noms chiffrés). */
   list(driveId: string): FileEntry[] {
-    const rows = this.#db
-      .prepare('SELECT * FROM files WHERE user_id = ? ORDER BY parent_id, name')
-      .all(driveId) as unknown as FileRow[];
-    return rows.map(toEntry);
+    const rows = this.#db.prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ?`).all(driveId) as unknown as StoredRow[];
+    return rows
+      .map((row) => toEntry(this.#decode(row)))
+      .sort((a, b) => (a.parentId ?? 0) - (b.parentId ?? 0) || collator.compare(a.name, b.name) || a.id - b.id);
   }
 
   detail(driveId: string, id: number): FileDetail {
     const row = this.#row(driveId, id);
     const { encryption, chunks } = this.#chunksOf(row);
-    const source = row.source === null ? null : (JSON.parse(row.source) as UploadSource);
+    let source: UploadSource | null;
+    try {
+      source = row.source === null ? null : (JSON.parse(row.source) as UploadSource);
+    } catch {
+      source = null;
+    }
     return { ...toEntry(row), chunks, encryption, source };
   }
 
@@ -98,17 +132,49 @@ export class FilesRepo {
     if (parentId !== null) {
       this.#requireDirectory(driveId, parentId);
     }
-    const now = this.#now();
     try {
-      const result = this.#db
-        .prepare(
-          `INSERT INTO files (user_id, parent_id, name, type, size, content, status, source, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)`,
-        )
-        .run(driveId, parentId, name, type, status, source === null ? null : JSON.stringify(source), now, now);
-      return toEntry(this.#row(driveId, Number(result.lastInsertRowid)));
+      const id = this.insert(driveId, { parentId, name, type, status, source });
+      return toEntry(this.#row(driveId, id));
     } catch (error) {
       throw isUniqueViolation(error) ? new HttpError('NAME_TAKEN', NAME_TAKEN, { cause: error }) : error;
+    }
+  }
+
+  /**
+   * Insère un élément sans validation métier (import, restauration) et renvoie son identifiant.
+   * L'identifiant est attribué avant l'insertion : il fait partie des données associées du chiffrement.
+   */
+  insert(driveId: string, file: NewFile): number {
+    const now = this.#now();
+    for (let attempt = 1; ; attempt += 1) {
+      const { next } = this.#db.prepare('SELECT ifnull(max(id), 0) + 1 AS next FROM files').get() as { next: number };
+      try {
+        this.#db
+          .prepare(
+            `INSERT INTO files (id, user_id, parent_id, name, name_hmac, type, size, content, status, source, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            next,
+            driveId,
+            file.parentId,
+            this.#cipher.encrypt('files', 'name', next, file.name),
+            this.#cipher.nameHmac(file.name),
+            file.type,
+            file.size ?? 0,
+            this.#cipher.encryptNullable('files', 'content', next, file.content ?? null),
+            file.status ?? 'complete',
+            this.#cipher.encryptNullable('files', 'source', next, file.source ? JSON.stringify(file.source) : null),
+            file.createdAt ?? now,
+            file.updatedAt ?? file.createdAt ?? now,
+          );
+        return next;
+      } catch (error) {
+        // Autre processus (outil en ligne de commande) qui insère au même instant : nouvel identifiant.
+        if (!isIdCollision(error) || attempt >= 5) {
+          throw error;
+        }
+      }
     }
   }
 
@@ -118,7 +184,9 @@ export class FilesRepo {
     const changes: Record<string, SQLInputValue> = {};
 
     if ('name' in body) {
-      changes.name = readName(body.name);
+      const name = readName(body.name);
+      changes.name = this.#cipher.encrypt('files', 'name', id, name);
+      changes.name_hmac = this.#cipher.nameHmac(name);
     }
     if ('parentId' in body) {
       const parentId = readParentId(body.parentId);
@@ -150,12 +218,12 @@ export class FilesRepo {
         throw validationError(problem);
       }
       if ('chunks' in body) {
-        changes.content = serializeChunks(chunks, this.#encryptionOf(current));
+        changes.content = this.#cipher.encrypt('files', 'content', id, serializeChunks(chunks, this.#encryptionOf(current)));
       }
     }
     if ('source' in body) {
       const source = readSource(body.source);
-      changes.source = source === null ? null : JSON.stringify(source);
+      changes.source = source === null ? null : this.#cipher.encrypt('files', 'source', id, JSON.stringify(source));
     }
 
     const columns = Object.keys(changes);
@@ -191,10 +259,39 @@ export class FilesRepo {
     return row.total;
   }
 
-  /** Rattache les fichiers d'un ancien identifiant de disque au nouvel identifiant. */
+  /** Noms (en clair) des éléments d'un dossier. */
+  namesIn(driveId: string, parentId: number | null): Set<string> {
+    const rows = this.#db
+      .prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ?`)
+      .all(driveId, parentId ?? 0) as unknown as StoredRow[];
+    return new Set(rows.map((row) => this.#decode(row).name));
+  }
+
+  /**
+   * Rattache les fichiers d'un ancien identifiant de disque au nouvel identifiant. Les données
+   * associées du chiffrement portent sur l'identifiant de ligne, pas sur le disque : rien à rechiffrer.
+   */
   rekey(fromDriveId: string, toDriveId: string): number {
     const result = this.#db.prepare('UPDATE files SET user_id = ? WHERE user_id = ?').run(toDriveId, fromDriveId);
     return Number(result.changes);
+  }
+
+  #decode(row: StoredRow): FileRow {
+    try {
+      return {
+        ...row,
+        name: this.#cipher.decrypt('files', 'name', row.id, row.name),
+        content: this.#cipher.decryptNullable('files', 'content', row.id, row.content),
+        source: this.#cipher.decryptNullable('files', 'source', row.id, row.source),
+      };
+    } catch (error) {
+      if (error instanceof FieldDecryptionError) {
+        throw new HttpError('CONFLICT', 'Les métadonnées de cet élément sont illisibles (donnée chiffrée altérée).', {
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
 
   #chunksOf(row: FileRow): ChunkList {
@@ -215,11 +312,11 @@ export class FilesRepo {
   }
 
   #row(driveId: string, id: number): FileRow {
-    const row = this.#db.prepare('SELECT * FROM files WHERE user_id = ? AND id = ?').get(driveId, id) as FileRow | undefined;
+    const row = this.#db.prepare('SELECT * FROM files WHERE user_id = ? AND id = ?').get(driveId, id) as StoredRow | undefined;
     if (!row) {
       throw notFound();
     }
-    return row;
+    return this.#decode(row);
   }
 
   #requireDirectory(driveId: string, id: number): void {

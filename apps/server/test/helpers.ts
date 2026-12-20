@@ -6,13 +6,29 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../src/app.ts';
 import type { Config } from '../src/config.ts';
-import { openDatabase } from '../src/db.ts';
+import { MasterKeyring } from '../src/crypto/at-rest.ts';
+import type { FieldCipher } from '../src/crypto/envelope.ts';
+import { DEFAULT_KDF } from '../src/crypto/master-key.ts';
+import { openDatabase, type Store } from '../src/db.ts';
 import { silentLogger } from '../src/logger.ts';
 
 export const PASSWORD = 'mot-de-passe-de-test';
 export const WEBHOOK_ID = '123456789012345678';
 export const WEBHOOK_TOKEN = 'T'.repeat(68);
 export const WEBHOOK_URL = `https://discord.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}`;
+
+export const MASTER_KEY = 'cle-maitresse-de-test-assez-longue-0123456789';
+/** Argon2id allégé : les tests ouvrent beaucoup de bases. */
+export const TEST_KDF = { ...DEFAULT_KDF, memory: 1024, passes: 1 };
+
+export function testKeys(secret = MASTER_KEY): MasterKeyring {
+  return new MasterKeyring(Buffer.from(secret), { kdf: TEST_KDF });
+}
+
+/** Base neuve en mémoire, au schéma courant, avec son trousseau. */
+export function memoryStore(): Store {
+  return openDatabase(':memory:', { keys: testKeys() });
+}
 
 export function testConfig(overrides: Partial<Config> = {}): Config {
   return {
@@ -37,16 +53,20 @@ type TestInit = RequestInit & { json?: unknown };
 export interface TestServer {
   readonly url: string;
   readonly db: DatabaseSync;
+  readonly cipher: FieldCipher;
   request(path: string, init?: TestInit): Promise<Response>;
   login(): Promise<void>;
   close(): Promise<void>;
 }
 
-export async function startServer(options: { fetch?: typeof fetch; config?: Partial<Config> } = {}): Promise<TestServer> {
-  const db = openDatabase(':memory:');
+export async function startServer(
+  options: { fetch?: typeof fetch; config?: Partial<Config>; store?: Store } = {},
+): Promise<TestServer> {
+  const { db, cipher } = options.store ?? memoryStore();
   const app = createApp({
     config: testConfig(options.config),
     db,
+    cipher,
     logger: silentLogger,
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
@@ -72,6 +92,7 @@ export async function startServer(options: { fetch?: typeof fetch; config?: Part
   return {
     url,
     db,
+    cipher,
     request,
     async login() {
       const response = await request('/api/session', { method: 'POST', json: { password: PASSWORD } });

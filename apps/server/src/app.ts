@@ -14,6 +14,9 @@ import {
   verifySessionToken,
 } from './auth.ts';
 import type { Config } from './config.ts';
+import type { FieldCipher } from './crypto/envelope.ts';
+import type { MasterKeySource } from './crypto/master-key.ts';
+import { schemaVersion } from './db.ts';
 import { sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
 import { HttpError } from './errors.ts';
@@ -31,6 +34,10 @@ import { readPositiveId } from './validate.ts';
 export interface AppDeps {
   readonly config: Config;
   readonly db: DatabaseSync;
+  /** Chiffreur des colonnes sensibles (trousseau déverrouillé). */
+  readonly cipher: FieldCipher;
+  /** Origine de la clé maîtresse, affichée par `/api/health` (jamais la clé). */
+  readonly keySource?: MasterKeySource;
   readonly logger: Logger;
   /** Injecté par les tests ; `fetch` global sinon. */
   readonly fetch?: typeof fetch;
@@ -114,9 +121,17 @@ function mountWebApp(app: express.Express, webDir: string, logger: Logger): void
   });
 }
 
-export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fetch, now = Date.now }: AppDeps): express.Express {
-  const files = new FilesRepo(db);
-  const drives = new DrivesRepo(db, files);
+export function createApp({
+  config,
+  db,
+  cipher,
+  keySource,
+  logger,
+  fetch: fetchImpl = globalThis.fetch,
+  now = Date.now,
+}: AppDeps): express.Express {
+  const files = new FilesRepo(db, cipher);
+  const drives = new DrivesRepo(db, files, cipher);
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
 
@@ -164,7 +179,12 @@ export function createApp({ config, db, logger, fetch: fetchImpl = globalThis.fe
   api.use(requireJsonBody);
 
   api.get('/health', (_req, res) => {
-    res.json({ status: 'ok', version: APP_VERSION });
+    res.json({
+      status: 'ok',
+      version: APP_VERSION,
+      schema: schemaVersion(db),
+      encryption: { atRest: true, keySource: keySource ?? null, keyId: cipher.activeKeyId },
+    });
   });
 
   api.get('/session', (req, res) => {

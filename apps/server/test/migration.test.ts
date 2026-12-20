@@ -13,6 +13,7 @@ import {
   schemaVersion,
   type MigrationStep,
 } from '../src/db.ts';
+import { testKeys } from './helpers.ts';
 import { loadFixture, snapshot, snapshotFile } from './migration-helpers.ts';
 
 const LEGACY_SCHEMA = `
@@ -66,13 +67,17 @@ describe('migrate', () => {
     insert.run(11, 'u', 10, 'f.bin', 'file', 42, '["111111111111111111"]', '2024-01-02', null);
     insert.run(12, 'u', 10, 'f.bin', 'file', 1, null, null, null);
 
-    migrate(db);
+    const keys = testKeys();
+    migrate(db, { keys });
     db.exec('PRAGMA foreign_keys = ON');
+    const cipher = keys.cipherFor(db);
 
     assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
-    const rows = db.prepare('SELECT id, parent_id, name, status, updated_at FROM files ORDER BY id').all();
+    const rows = (db.prepare('SELECT id, parent_id, name, status, updated_at FROM files ORDER BY id').all() as { id: number; name: string; updated_at: string }[]).map(
+      (row) => ({ ...row, name: cipher.decrypt('files', 'name', row.id, row.name) }),
+    );
     assert.deepEqual(
-      rows.map((row) => ({ ...row })),
+      rows,
       [
         { id: 10, parent_id: null, name: 'Dossier', status: 'complete', updated_at: '2024-01-01' },
         { id: 11, parent_id: 10, name: 'f.bin', status: 'complete', updated_at: '2024-01-02' },
@@ -80,8 +85,12 @@ describe('migrate', () => {
       ],
     );
     assert.throws(
-      () => db.prepare("INSERT INTO files (user_id, parent_id, name, type, created_at, updated_at) VALUES ('u', 10, 'f.bin', 'file', 'x', 'x')").run(),
+      () =>
+        db
+          .prepare("INSERT INTO files (user_id, parent_id, name, name_hmac, type, created_at, updated_at) VALUES ('u', 10, 'x', ?, 'file', 'x', 'x')")
+          .run(cipher.nameHmac('f.bin')),
       /UNIQUE/,
+      'unicité des noms par leur empreinte',
     );
     db.prepare('DELETE FROM files WHERE id = 10').run();
     assert.equal((db.prepare('SELECT count(*) AS n FROM files').get() as { n: number }).n, 0, 'suppression en cascade');
@@ -90,8 +99,9 @@ describe('migrate', () => {
 
   it('est idempotente', () => {
     const db = new DatabaseSync(':memory:');
-    migrate(db);
-    migrate(db);
+    const keys = testKeys();
+    assert.ok(migrate(db, { keys }));
+    assert.equal(migrate(db, { keys }), null);
     assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'drives'").get());
     db.close();
   });
@@ -101,10 +111,11 @@ describe('fixtures de migration', () => {
   it("la base d'origine passe au schéma courant", () => {
     const db = loadFixture('legacy-disbox.sql');
     assert.equal(schemaVersion(db), 0);
-    const report = migrate(db);
+    const report = migrate(db, { keys: testKeys() });
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
     assert.equal(report?.from, 0);
     assert.equal(report?.stats.converted, 24);
+    assert.ok((report?.stats.encrypted ?? 0) > 24);
     assert.equal((db.prepare('SELECT count(*) AS n FROM files').get() as { n: number }).n, 24);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     db.close();
@@ -147,7 +158,11 @@ describe('cadre de migrations', () => {
     const { dir, path } = fileDatabase('legacy-disbox.sql');
     const before = snapshotFile(path);
     const reports: unknown[] = [];
-    const db = openDatabase(path, { now: () => new Date(2026, 11, 20, 9, 5, 7), onMigrated: (report) => reports.push(report) });
+    const { db } = openDatabase(path, {
+      keys: testKeys(),
+      now: () => new Date(2026, 11, 20, 9, 5, 7),
+      onMigrated: (report) => reports.push(report),
+    });
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
     db.close();
     const backup = join(dir, 'backups', `disbox-avant-v${SCHEMA_VERSION}-20261220-090507.db`);
@@ -155,15 +170,14 @@ describe('cadre de migrations', () => {
     assert.equal(snapshotFile(backup), before, 'copie identique à la base d’avant');
     assert.equal(reports.length, 1);
     // Redémarrage : plus rien à migrer, aucune nouvelle copie.
-    openDatabase(path, { onMigrated: (report) => reports.push(report) }).close();
+    openDatabase(path, { keys: testKeys(), onMigrated: (report) => reports.push(report) }).db.close();
     assert.equal(reports.length, 1);
     assert.equal(readdirSync(join(dir, 'backups')).length, 1);
   });
 
   it('ne fait pas de copie pour une base neuve', () => {
     const dir = tempDir();
-    const db = openDatabase(join(dir, 'disbox.db'));
-    db.close();
+    openDatabase(join(dir, 'disbox.db'), { keys: testKeys() }).db.close();
     assert.equal(existsSync(join(dir, 'backups')), false);
   });
 
@@ -232,7 +246,7 @@ describe('cadre de migrations', () => {
     const full = (): void => {
       throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
     };
-    assert.throws(() => openDatabase(path, { steps, backup: full }), (error: unknown) => {
+    assert.throws(() => openDatabase(path, { keys: testKeys(), steps, backup: full }), (error: unknown) => {
       assert.ok(error instanceof MigrationError);
       assert.match(error.message, /copie de sécurité.*La base n'a pas été modifiée/);
       return true;
@@ -240,7 +254,7 @@ describe('cadre de migrations', () => {
     // Dossier de copies impossible à créer : un fichier porte déjà ce nom.
     rmSync(join(dir, 'backups'), { recursive: true, force: true });
     writeFileSync(join(dir, 'backups'), '');
-    assert.throws(() => openDatabase(path, { steps }), MigrationError);
+    assert.throws(() => openDatabase(path, { keys: testKeys(), steps }), MigrationError);
     assert.equal(snapshotFile(path), before);
   });
 

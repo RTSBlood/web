@@ -1,7 +1,11 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
+import type { KeyProvider } from './crypto/at-rest.ts';
+import type { FieldCipher } from './crypto/envelope.ts';
+import { hasKeyring } from './crypto/keyring.ts';
+import { repairPlainValues, sealPlainValues, type SealResult } from './encrypt-database.ts';
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -21,6 +25,9 @@ CREATE TABLE files (
 const CREATE_INDEXES = `
 CREATE INDEX IF NOT EXISTS files_by_parent ON files (user_id, parent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS files_unique_name ON files (user_id, ifnull(parent_id, 0), name);`;
+
+const CREATE_NAME_HMAC_INDEX =
+  'CREATE UNIQUE INDEX IF NOT EXISTS files_unique_name_hmac ON files (user_id, ifnull(parent_id, 0), name_hmac)';
 
 const CREATE_DRIVES = `
 CREATE TABLE IF NOT EXISTS drives (
@@ -176,6 +183,8 @@ export interface MigrationContext {
   row(): void;
   /** Vérification exécutée après toutes les étapes, avant `COMMIT` ; lever une erreur annule tout. */
   check(label: string, verify: () => void): void;
+  /** Chiffreur de la base (crée le trousseau au besoin, dans la transaction). */
+  cipher(): FieldCipher;
 }
 
 export interface MigrationStep {
@@ -215,6 +224,10 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *
  * - 2 : création du schéma v2, ou conversion d'une base de Disbox d'origine (identifiants conservés,
  *       parents disparus, cycles et homonymes réparés).
+ * - 3 : chiffrement au repos (A1). Table `keyring` ; colonne `files.name_hmac` (HMAC du nom normalisé)
+ *       qui remplace le nom dans l'index d'unicité ; chiffrement de `drives.name`, `drives.webhook_url`,
+ *       `files.name`, `files.content`, `files.source`. Restent en clair (nécessaires au SQL) : `id`,
+ *       `user_id` (SHA-256 du webhook), `parent_id`, `type`, `size`, `status`, dates, `chunk_size`.
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -232,6 +245,32 @@ export const MIGRATIONS: readonly MigrationStep[] = [
       context.db.exec(CREATE_DRIVES);
     },
   },
+  {
+    version: 3,
+    description: 'chiffrement au repos des webhooks, des noms et des listes de morceaux',
+    up(context) {
+      const { db } = context;
+      const cipher = context.cipher();
+      const counts = (): string => JSON.stringify(db.prepare('SELECT (SELECT count(*) FROM files) AS files, (SELECT count(*) FROM drives) AS drives').get());
+      const before = counts();
+      db.exec('ALTER TABLE files ADD COLUMN name_hmac TEXT');
+      db.exec('DROP INDEX IF EXISTS files_unique_name');
+      const result = sealPlainValues(db, cipher, {
+        allPlain: true,
+        row: () => context.row(),
+        check: (label, verify) => context.check(label, verify),
+      });
+      context.stats.encrypted += result.encrypted;
+      context.stats.converted += result.renamed;
+      db.exec(CREATE_NAME_HMAC_INDEX);
+      context.check('nombre de disques et de fichiers', () => {
+        const after = counts();
+        if (after !== before) {
+          throw new Error(`${after} au lieu de ${before}`);
+        }
+      });
+    },
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -246,6 +285,8 @@ export interface MigrateOptions {
   readonly now?: () => Date;
   /** Étapes à appliquer (tests) ; `MIGRATIONS` par défaut. */
   readonly steps?: readonly MigrationStep[];
+  /** Fournisseur de clés, obligatoire pour l'étape 3 et les suivantes. */
+  readonly keys?: KeyProvider;
 }
 
 export interface MigrationReport {
@@ -309,7 +350,12 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   const date = options.now?.() ?? new Date();
   let backupPath: string | null = null;
   if (options.backupDir && !isEmptyDatabase(db)) {
-    backupPath = join(options.backupDir, `disbox-avant-v${target}-${timestamp(date)}.db`);
+    const base = join(options.backupDir, `disbox-avant-v${target}-${timestamp(date)}`);
+    backupPath = `${base}.db`;
+    // Deux démarrages dans la même seconde (redémarrage automatique après un échec) : nom suivant.
+    for (let index = 2; existsSync(backupPath); index += 1) {
+      backupPath = `${base}-${index}.db`;
+    }
     try {
       mkdirSync(dirname(backupPath), { recursive: true });
       (options.backup ?? vacuumInto)(db, backupPath);
@@ -322,6 +368,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   }
 
   const stats: MigrationStats = { converted: 0, encrypted: 0 };
+  let cipher: FieldCipher | undefined;
   const checks: { label: string; verify: () => void }[] = [];
   let rows = 0;
   const context: MigrationContext = {
@@ -336,6 +383,13 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
     },
     check(label, verify) {
       checks.push({ label, verify });
+    },
+    cipher() {
+      if (!options.keys) {
+        throw new Error('clé maîtresse indisponible');
+      }
+      cipher ??= options.keys.cipherFor(db);
+      return cipher;
     },
   };
 
@@ -372,25 +426,52 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   return { from, to: target, backupPath, stats };
 }
 
-export interface OpenOptions extends Omit<MigrateOptions, 'backupDir'> {
+export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> {
+  /** Fournisseur de clés, ou fonction qui le choisit selon qu'un trousseau existe déjà. */
+  readonly keys: KeyProvider | ((keyringExists: boolean) => KeyProvider);
   /** Appelé après une migration réussie (journal). */
   readonly onMigrated?: (report: MigrationReport) => void;
+  /** Appelé quand des valeurs en clair ont été trouvées et chiffrées au démarrage. */
+  readonly onRepaired?: (result: SealResult) => void;
 }
 
-/** Ouvre la base et la migre ; la copie de sécurité va dans `backups/` à côté de la base. */
-export function openDatabase(path: string, options: OpenOptions = {}): DatabaseSync {
+export interface Store {
+  readonly db: DatabaseSync;
+  readonly cipher: FieldCipher;
+}
+
+/**
+ * Ouvre la base, la migre et renvoie son chiffreur. Si la base a déjà un trousseau, la clé
+ * maîtresse est vérifiée avant toute écriture (y compris la copie de sécurité). Les valeurs en
+ * clair restées dans une base chiffrée sont chiffrées au passage. La copie de sécurité va dans
+ * `backups/` à côté de la base.
+ */
+export function openDatabase(path: string, options: OpenOptions): Store {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = 5000');
     if (path !== ':memory:') {
       db.exec('PRAGMA journal_mode = WAL');
     }
-    const report = migrate(db, { ...options, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
+    const keyringExists = hasKeyring(db);
+    const provider = typeof options.keys === 'function' ? options.keys(keyringExists) : options.keys;
+    let cipher = keyringExists ? provider.cipherFor(db) : null;
+    // Le chiffreur créé pendant la migration est réutilisé : une seule dérivation Argon2id.
+    let created: FieldCipher | null = cipher;
+    const keys: KeyProvider = { cipherFor: (target) => (created ??= provider.cipherFor(target)) };
+    const report = migrate(db, { ...options, keys, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
     db.exec('PRAGMA foreign_keys = ON');
     if (report) {
       options.onMigrated?.(report);
     }
-    return db;
+    cipher = created ?? provider.cipherFor(db);
+    if (schemaVersion(db) >= 3) {
+      const repaired = repairPlainValues(db, cipher);
+      if (repaired.encrypted > 0) {
+        options.onRepaired?.(repaired);
+      }
+    }
+    return { db, cipher };
   } catch (error) {
     db.close();
     throw error;
