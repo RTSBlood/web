@@ -108,7 +108,7 @@ describe('passkeys', () => {
       await server.login();
       const id = await register(server);
       assert.equal((await signIn(server, id, 'falsifiée')).status, 401);
-      assert.equal((await signIn(server, 'inconnue')).status, 401);
+      assert.equal((await signIn(server, 'inconnue')).status, 404, 'clé inconnue : 404 pour l’API Signal');
       // Un défi ne sert qu'une fois.
       const options = await json<{ challenge: string }>(await fetch(`${server.url}/api/session/passkey/options`, { method: 'POST' }));
       const replay = (): Promise<Response> =>
@@ -140,7 +140,7 @@ describe('passkeys', () => {
       assert.deepEqual(list.passkeys.map((passkey) => passkey.name), ['Portable']);
       assert.equal((await server.request(`/api/passkeys/${id}`, { method: 'DELETE' })).status, 204);
       assert.equal((await server.request(`/api/passkeys/${id}`, { method: 'DELETE' })).status, 404);
-      assert.equal((await signIn(server, id)).status, 401, 'clé supprimée');
+      assert.equal((await signIn(server, id)).status, 404, 'clé supprimée');
     } finally {
       await server.close();
     }

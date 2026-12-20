@@ -15,16 +15,16 @@ import { TransferStore } from './transfers/store.ts';
 
 type Phase =
   | { readonly kind: 'loading' }
-  | { readonly kind: 'login' }
+  | { readonly kind: 'login'; readonly passkeys: boolean }
   | { readonly kind: 'error'; readonly message: string }
   | { readonly kind: 'ready'; readonly config: ServerConfig; readonly drives: readonly DriveSummary[] };
 
 /** État initial de l'application, lu auprès du serveur. */
 async function fetchPhase(): Promise<Phase> {
   try {
-    const { authenticated } = await api.session();
+    const { authenticated, passkeys } = await api.session();
     if (!authenticated) {
-      return { kind: 'login' };
+      return { kind: 'login', passkeys };
     }
     const [config, drives] = await Promise.all([api.config(), api.drives()]);
     return { kind: 'ready', config, drives };
@@ -58,9 +58,10 @@ export function App() {
   }, [attempt]);
 
   useEffect(() => {
-    setSessionLostHandler(() => setPhase({ kind: 'login' }));
+    // Session perdue : on relit l'état du serveur (affiche la connexion, avec ou sans clé d'accès).
+    setSessionLostHandler(load);
     return () => setSessionLostHandler(undefined);
-  }, []);
+  }, [load]);
 
   useEffect(() => watchThemeFromOtherTabs(), []);
 
@@ -98,7 +99,7 @@ export function App() {
       </main>
     );
   } else if (phase.kind === 'login') {
-    content = <LoginPage onLoggedIn={load} />;
+    content = <LoginPage onLoggedIn={load} passkeys={phase.passkeys} />;
   } else if (phase.drives.length === 0 || adding) {
     content = (
       <SetupPage
@@ -140,7 +141,7 @@ export function App() {
             api
               .logout()
               .catch(() => undefined)
-              .finally(() => setPhase({ kind: 'login' }));
+              .finally(load);
           }}
         />
       );

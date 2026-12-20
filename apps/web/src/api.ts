@@ -68,7 +68,20 @@ const drivePath = (driveId: string): string => `/drives/${driveId}`;
 const filePath = (driveId: string, id: number): string => `${drivePath(driveId)}/files/${id}`;
 
 export const api = {
-  session: () => request<{ authenticated: boolean }>('GET', '/session'),
+  session: () => request<{ authenticated: boolean; passkeys: boolean }>('GET', '/session'),
+  passkeyLoginOptions: () => request<Record<string, unknown>>('POST', '/session/passkey/options'),
+  passkeyLogin: (response: Record<string, unknown>) => request<void>('POST', '/session/passkey', { response }),
+  passkeys: () =>
+    request<{
+      passkeys: { id: string; name: string; createdAt: string; lastUsedAt: string | null; backedUp: boolean }[];
+      rpID: string;
+      userId: string;
+    }>('GET', '/passkeys'),
+  passkeyRegistrationOptions: (password: string) => request<Record<string, unknown>>('POST', '/passkeys/options', { password }),
+  registerPasskey: (name: string, response: Record<string, unknown>) =>
+    request<{ passkey: { id: string; name: string } }>('POST', '/passkeys', { name, response }),
+  renamePasskey: (id: string, name: string) => request<void>('PATCH', `/passkeys/${encodeURIComponent(id)}`, { name }),
+  deletePasskey: (id: string) => request<void>('DELETE', `/passkeys/${encodeURIComponent(id)}`),
   login: (password: string) => request<void>('POST', '/session', { password }),
   logout: () => request<void>('DELETE', '/session'),
   config: () => request<ServerConfig>('GET', '/config'),

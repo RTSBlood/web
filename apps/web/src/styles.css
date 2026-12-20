@@ -937,6 +937,30 @@
     }
   }
 
+  .passkey-list {
+    display: grid;
+    gap: 0.75rem;
+    justify-self: stretch;
+    padding: 0;
+    list-style: none;
+
+    & > li {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      justify-content: space-between;
+      align-items: center;
+      padding-block-end: 0.75rem;
+      border-block-end: 1px solid var(--border);
+    }
+  }
+
+  .passkey-add {
+    display: grid;
+    gap: 0.5rem;
+    justify-self: stretch;
+  }
+
   .backup-list {
     display: grid;
     gap: 0.35rem;

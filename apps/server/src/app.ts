@@ -260,10 +260,14 @@ export function createApp({
       res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
       throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
     }
-    if (!(await passkeys.authenticate(req, req.body))) {
+    const result = await passkeys.authenticate(req, req.body);
+    if (result !== 'ok') {
       loginAttempts.fail(key);
       logger.warn('Échec de connexion par passkey', { ip: key });
-      throw new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
+      // 404 : le navigateur peut signaler au gestionnaire de mots de passe une clé qui n'existe plus ici.
+      throw result === 'unknown'
+        ? new HttpError('NOT_FOUND', 'Cette clé d’accès n’est plus enregistrée sur ce Disbox.')
+        : new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
     }
     loginAttempts.reset(key);
     setSessionCookie(req, res, createSessionToken(config.sessionSecret, now() + config.sessionTtlMs), config.sessionTtlMs);
@@ -312,7 +316,7 @@ export function createApp({
   });
 
   api.get('/passkeys', (req, res) => {
-    res.json({ passkeys: passkeys.list(), rpID: passkeys.relyingParty(req).rpID });
+    res.json({ passkeys: passkeys.list(), rpID: passkeys.relyingParty(req).rpID, userId: passkeys.userId() });
   });
 
   /** Ajouter une passkey est une opération sensible : le mot de passe est redemandé. */

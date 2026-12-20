@@ -226,15 +226,23 @@ export class PasskeyService {
     return options;
   }
 
-  /** Vrai si la réponse correspond à une clé d'accès enregistrée ; met à jour son compteur. */
-  async authenticate(req: Request, body: unknown): Promise<boolean> {
+  /** Identifiant WebAuthn de l'utilisateur (base64url), pour synchroniser les gestionnaires de mots de passe. */
+  userId(): string {
+    return this.#userId();
+  }
+
+  /**
+   * `ok` si la réponse correspond à une clé d'accès enregistrée (son compteur est mis à jour),
+   * `unknown` si la clé n'est pas (ou plus) enregistrée, `invalid` sinon.
+   */
+  async authenticate(req: Request, body: unknown): Promise<'ok' | 'unknown' | 'invalid'> {
     const response = (body as { response?: unknown } | null)?.response as AuthenticationResponseJSON | undefined;
     if (typeof response !== 'object' || response === null || typeof response.id !== 'string') {
-      return false;
+      return 'invalid';
     }
     const row = this.#db.prepare('SELECT * FROM passkeys WHERE id = ?').get(response.id) as PasskeyRow | undefined;
     if (!row) {
-      return false;
+      return 'unknown';
     }
     const { rpID, origin } = this.relyingParty(req);
     try {
@@ -252,7 +260,7 @@ export class PasskeyService {
         requireUserVerification: false,
       });
       if (!verification.verified) {
-        return false;
+        return 'invalid';
       }
       this.#db
         .prepare('UPDATE passkeys SET counter = ?, last_used_at = ?, backed_up = ? WHERE id = ?')
@@ -262,9 +270,9 @@ export class PasskeyService {
           verification.authenticationInfo.credentialBackedUp ? 1 : 0,
           row.id,
         );
-      return true;
+      return 'ok';
     } catch {
-      return false;
+      return 'invalid';
     }
   }
 }

@@ -110,6 +110,12 @@ const ICONS = {
     </>
   ),
   back: <path d="M19 12H5m6-6-6 6 6 6" />,
+  key: (
+    <>
+      <circle cx="8" cy="15" r="4" />
+      <path d="m10.8 12.2 8.2-8.2M16 7l2 2M14 9l2 2" />
+    </>
+  ),
   drive: (
     <>
       <path d="M4 15h16v4H4Z" />
