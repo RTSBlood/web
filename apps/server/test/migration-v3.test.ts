@@ -292,3 +292,34 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     });
   }
 });
+
+describe('copies d’avant migration (Paramètres)', () => {
+  it('liste et supprime les copies, et rien d’autre', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disbox-copies-'));
+    try {
+      const path = join(dir, 'disbox.db');
+      const db = new DatabaseSync(path);
+      db.exec(readFileSync(new URL('v2-plain.sql', FIXTURES), 'utf8'));
+      db.close();
+      const server = await startServer({
+        store: openDatabase(path, { keys: testKeys() }),
+        config: testConfig({ dataDir: dir, databasePath: path }),
+      });
+      try {
+        await server.login();
+        const { files } = (await (await server.request('/api/migration-backups')).json()) as { files: { name: string; size: number }[] };
+        assert.equal(files.length, 1);
+        assert.match(files[0]?.name ?? '', /^disbox-avant-v\d+-\d{8}-\d{6}\.db$/);
+        assert.ok((files[0]?.size ?? 0) > 0);
+        assert.equal((await server.request('/api/migration-backups/..%2Fdisbox.db', { method: 'DELETE' })).status, 404, 'hors du dossier : refusé');
+        assert.equal((await server.request(`/api/migration-backups/${files[0]?.name}`, { method: 'DELETE' })).status, 204);
+        assert.deepEqual(readdirSync(join(dir, 'backups')), []);
+        assert.ok(existsSync(path), 'la base, elle, reste');
+      } finally {
+        await server.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

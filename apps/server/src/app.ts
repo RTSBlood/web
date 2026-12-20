@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import express, { type ErrorRequestHandler, type Request } from 'express';
@@ -313,6 +313,34 @@ export function createApp({
       backupIntervalHours: config.backupIntervalHours,
     };
     res.json(body);
+  });
+
+  /**
+   * Copies d'avant migration (non chiffrées : elles contiennent les webhooks en clair) : à supprimer
+   * une fois la migration vérifiée.
+   */
+  const migrationBackupsDir = join(config.dataDir, 'backups');
+  const MIGRATION_BACKUP = /^disbox-avant-[\w.-]+\.db$/;
+  api.get('/migration-backups', (_req, res) => {
+    const names = existsSync(migrationBackupsDir) ? readdirSync(migrationBackupsDir).filter((name) => MIGRATION_BACKUP.test(name)) : [];
+    const files = names
+      .map((name) => {
+        const stats = statSync(join(migrationBackupsDir, name));
+        return { name, size: stats.size, createdAt: stats.mtime.toISOString() };
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    res.json({ files });
+  });
+
+  api.delete('/migration-backups/:name', (req, res) => {
+    const name = String(req.params.name);
+    const path = join(migrationBackupsDir, name);
+    if (!MIGRATION_BACKUP.test(name) || !existsSync(path)) {
+      throw new HttpError('NOT_FOUND', 'Copie introuvable.');
+    }
+    rmSync(path);
+    logger.info('Copie d’avant migration supprimée', { file: name });
+    res.status(204).end();
   });
 
   api.get('/passkeys', (req, res) => {

@@ -18,6 +18,7 @@ import { applyThemePreference, readThemePreference, useSystemScheme, type ThemeP
 import { canSaveWithPicker } from '../transfers/download.ts';
 import { BackupSettings } from './BackupSettings.tsx';
 import { IntegritySettings } from './IntegritySettings.tsx';
+import { MigrationBackups } from './MigrationBackups.tsx';
 import { PasskeySettings } from './PasskeySettings.tsx';
 import { Modal } from './Modal.tsx';
 import { TextField, useField } from './TextField.tsx';
@@ -281,6 +282,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
           />
 
           <PasskeySettings onMessage={setMessage} />
+
+          <MigrationBackups onMessage={setMessage} />
 
           <p role="status" className="settings-status">
             {message}
