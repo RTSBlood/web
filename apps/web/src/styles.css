@@ -982,11 +982,28 @@
     font-size: 0.9rem;
   }
 
-  .files.trash .col-name {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    align-items: center;
+  /* Largeurs propres à la corbeille, en disposition tableau seulement : la cellule du nom
+     garde sa disposition de cellule (le bloc .name-cell à l'intérieur fait la mise en ligne). */
+  @container files (inline-size >= 40rem) {
+    .files.trash {
+      & .col-location {
+        inline-size: 22%;
+      }
+
+      & .col-actions {
+        inline-size: 6rem;
+      }
+    }
+  }
+
+  /* En disposition empilée, nom et emplacement complets sur plusieurs lignes, comme dans la
+     liste des fichiers : un texte sur une seule ligne élargirait la carte au-delà de l'écran. */
+  @container files (inline-size < 40rem) {
+    .files.trash .truncate {
+      display: inline;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
   }
 
   /* Disposition empilée quand la zone est étroite */

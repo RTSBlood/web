@@ -153,10 +153,18 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
             <thead>
               <tr>
                 <th scope="col">Nom</th>
-                <th scope="col">Emplacement d’origine</th>
-                <th scope="col">Taille</th>
-                <th scope="col">Supprimé le</th>
-                <th scope="col">Suppression définitive</th>
+                <th scope="col" className="col-location">
+                  Emplacement d’origine
+                </th>
+                <th scope="col" className="col-size">
+                  Taille
+                </th>
+                <th scope="col" className="col-date">
+                  Supprimé le
+                </th>
+                <th scope="col" className="col-date">
+                  Suppression définitive
+                </th>
                 <th scope="col" className="col-actions">
                   <span className="visually-hidden">Actions</span>
                 </th>
@@ -169,25 +177,32 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                 return (
                   <tr key={item.id} aria-busy={busy.has(item.id) || undefined}>
                     <th scope="row" className="col-name">
-                      <span className="entry-link">
-                        <Icon
-                          name={item.type === 'directory' ? 'folder' : 'file'}
-                          className={item.type === 'directory' ? 'entry-icon folder' : `entry-icon file-${categoryOf(item.name)}`}
-                        />
-                        <span className="truncate" title={item.name}>
-                          {item.name}
+                      {/* La cellule reste une cellule de tableau : la mise en ligne se fait dans ce bloc. */}
+                      <div className="name-cell">
+                        <span className="entry-link">
+                          <Icon
+                            name={item.type === 'directory' ? 'folder' : 'file'}
+                            className={item.type === 'directory' ? 'entry-icon folder' : `entry-icon file-${categoryOf(item.name)}`}
+                          />
+                          <span className="truncate" title={item.name}>
+                            {item.name}
+                          </span>
                         </span>
-                      </span>
-                      {item.count > 1 && <span className="badge">{countLabel(item.count - 1, 'élément', 'éléments')} dedans</span>}
+                        {item.count > 1 && <span className="badge">{countLabel(item.count - 1, 'élément', 'éléments')} dedans</span>}
+                      </div>
                     </th>
-                    <td data-label="Emplacement d’origine">
-                      <span className="truncate">{item.originalPath ?? 'Dossier supprimé (restauration à la racine)'}</span>
+                    <td className="col-location" data-label="Emplacement d’origine">
+                      <span className="truncate" title={item.originalPath ?? undefined}>
+                        {item.originalPath ?? 'Dossier supprimé (restauration à la racine)'}
+                      </span>
                     </td>
-                    <td data-label="Taille">{formatBytes(item.size)}</td>
-                    <td data-label="Supprimé le">
+                    <td className="col-size" data-label="Taille">
+                      {formatBytes(item.size)}
+                    </td>
+                    <td className="col-date" data-label="Supprimé le">
                       <time dateTime={item.deletedAt}>{formatDate(item.deletedAt)}</time>
                     </td>
-                    <td data-label="Suppression définitive">
+                    <td className="col-date" data-label="Suppression définitive">
                       {item.purging ? (
                         <span className="badge badge-progress">En cours</span>
                       ) : item.purgeAt ? (
