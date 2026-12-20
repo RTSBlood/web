@@ -12,6 +12,7 @@ import { DEFAULT_KDF } from '../src/crypto/master-key.ts';
 import { openDatabase, type Store } from '../src/db.ts';
 import type { BackupService } from '../src/backup.ts';
 import type { IntegrityChecker } from '../src/integrity.ts';
+import type { WebAuthnVerifier } from '../src/passkeys.ts';
 import type { TrashPurger } from '../src/trash.ts';
 import { silentLogger } from '../src/logger.ts';
 
@@ -50,6 +51,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     trashDays: 30,
     backupIntervalHours: 24,
     backupKeep: 7,
+    publicOrigin: null,
     logLevel: 'error',
     warnings: [],
     ...overrides,
@@ -71,7 +73,14 @@ export interface TestServer {
 }
 
 export async function startServer(
-  options: { fetch?: typeof fetch; config?: Partial<Config>; store?: Store; now?: () => number; masterKey?: Buffer } = {},
+  options: {
+    fetch?: typeof fetch;
+    config?: Partial<Config>;
+    store?: Store;
+    now?: () => number;
+    masterKey?: Buffer;
+    webauthn?: WebAuthnVerifier;
+  } = {},
 ): Promise<TestServer> {
   const { db, cipher } = options.store ?? memoryStore();
   const app = createApp({
@@ -82,6 +91,7 @@ export async function startServer(
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.masterKey ? { masterKey: options.masterKey } : {}),
+    ...(options.webauthn ? { webauthn: options.webauthn } : {}),
   });
   const { purger, backups, integrity } = jobsOf(app);
   const server = createServer(app);

@@ -241,6 +241,8 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       parties, taille, empreinte du contenu, état, erreur) et table `settings` (réglages de l'instance).
  * - 7 : vérification d'intégrité. Table `integrity_reports` (disque, mode, état, avancement, problèmes
  *       repérés par identifiant de fichier et numéro de morceau : aucun nom en clair).
+ * - 8 : connexion par passkey. Table `passkeys` (identifiant d'identifiant en base64url, clé publique,
+ *       compteur, transports, nom, AAGUID, sauvegardée ou non, dates de création et de dernier usage).
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -360,6 +362,24 @@ export const MIGRATIONS: readonly MigrationStep[] = [
           finished_at TEXT
         );
         CREATE INDEX integrity_by_drive ON integrity_reports (drive_id, id);`);
+    },
+  },
+  {
+    version: 8,
+    description: 'connexion par passkey',
+    up(context) {
+      context.db.exec(`
+        CREATE TABLE passkeys (
+          id TEXT PRIMARY KEY,
+          public_key TEXT NOT NULL,
+          counter INTEGER NOT NULL DEFAULT 0,
+          transports TEXT NOT NULL DEFAULT '[]',
+          name TEXT NOT NULL,
+          aaguid TEXT,
+          backed_up INTEGER NOT NULL DEFAULT 0 CHECK (backed_up IN (0, 1)),
+          created_at TEXT NOT NULL,
+          last_used_at TEXT
+        );`);
     },
   },
 ];

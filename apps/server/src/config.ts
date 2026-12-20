@@ -32,6 +32,8 @@ export interface Config {
   readonly backupIntervalHours: number;
   /** Sauvegardes conservées par disque. */
   readonly backupKeep: number;
+  /** Adresse publique (https://disbox.exemple.fr) : identité des passkeys derrière un proxy. */
+  readonly publicOrigin: string | null;
   readonly logLevel: LogLevel;
   readonly warnings: readonly string[];
 }
@@ -145,6 +147,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const trashDays = readInteger(env.DISBOX_TRASH_DAYS, 30, [0, 3650], 'DISBOX_TRASH_DAYS', problems);
   const backupIntervalHours = readInteger(env.DISBOX_BACKUP_INTERVAL_HOURS, 24, [0, 8760], 'DISBOX_BACKUP_INTERVAL_HOURS', problems);
   const backupKeep = readInteger(env.DISBOX_BACKUP_KEEP, 7, [1, 100], 'DISBOX_BACKUP_KEEP', problems);
+  let publicOrigin: string | null = null;
+  const rawOrigin = (env.DISBOX_PUBLIC_ORIGIN ?? '').trim();
+  if (rawOrigin !== '') {
+    try {
+      const url = new URL(rawOrigin);
+      if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.pathname !== '/' || url.search !== '') {
+        throw new TypeError('origine');
+      }
+      publicOrigin = url.origin;
+    } catch {
+      problems.push('DISBOX_PUBLIC_ORIGIN doit être une origine, par exemple https://disbox.exemple.fr (sans chemin).');
+    }
+  }
   const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
   const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
 
@@ -180,6 +195,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     trashDays,
     backupIntervalHours,
     backupKeep,
+    publicOrigin,
     logLevel,
     warnings,
   };

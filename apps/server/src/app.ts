@@ -35,6 +35,7 @@ import {
   securityHeaders,
 } from './security.ts';
 import { IntegrityChecker } from './integrity.ts';
+import { PasskeyService, type WebAuthnVerifier } from './passkeys.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
@@ -52,6 +53,8 @@ export interface AppDeps {
   /** Injecté par les tests ; `fetch` global sinon. */
   readonly fetch?: typeof fetch;
   readonly now?: () => number;
+  /** Tests : vérification WebAuthn simulée. */
+  readonly webauthn?: WebAuthnVerifier;
 }
 
 const DRIVE_ID = /^[0-9a-f]{64}$/;
@@ -140,12 +143,14 @@ export function createApp({
   logger,
   fetch: fetchImpl = globalThis.fetch,
   now = Date.now,
+  webauthn,
 }: AppDeps): express.Express {
   const files = new FilesRepo(db, cipher);
   const drives = new DrivesRepo(db, files, cipher);
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
   const archives = new ArchiveTokens(now);
+  const passkeys = new PasskeyService({ db, publicOrigin: config.publicOrigin, now, ...(webauthn ? { verifier: webauthn } : {}) });
   const trash = new TrashRepo(db, cipher, files, config.trashDays);
 
   const clientFor = (driveId: string): DiscordWebhookClient => {
@@ -237,7 +242,32 @@ export function createApp({
 
   api.get('/session', (req, res) => {
     const token = sessionTokenOf(req);
-    res.json({ authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()) });
+    res.json({
+      authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()),
+      passkeys: passkeys.count() > 0,
+    });
+  });
+
+  /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
+  api.post('/session/passkey/options', async (req, res) => {
+    res.json(await passkeys.authenticationOptions(req));
+  });
+
+  api.post('/session/passkey', express.json({ limit: '64kb' }), async (req, res) => {
+    const key = req.ip ?? 'inconnu';
+    const waitMs = loginAttempts.blockedFor(key);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
+    }
+    if (!(await passkeys.authenticate(req, req.body))) {
+      loginAttempts.fail(key);
+      logger.warn('Échec de connexion par passkey', { ip: key });
+      throw new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
+    }
+    loginAttempts.reset(key);
+    setSessionCookie(req, res, createSessionToken(config.sessionSecret, now() + config.sessionTtlMs), config.sessionTtlMs);
+    res.status(204).end();
   });
 
   // Sans session, seul le petit corps de la connexion est lu.
@@ -279,6 +309,40 @@ export function createApp({
       backupIntervalHours: config.backupIntervalHours,
     };
     res.json(body);
+  });
+
+  api.get('/passkeys', (req, res) => {
+    res.json({ passkeys: passkeys.list(), rpID: passkeys.relyingParty(req).rpID });
+  });
+
+  /** Ajouter une passkey est une opération sensible : le mot de passe est redemandé. */
+  api.post('/passkeys/options', async (req, res) => {
+    const key = req.ip ?? 'inconnu';
+    const waitMs = loginAttempts.blockedFor(key);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
+    }
+    if (!passwordMatches((req.body as { password?: unknown } | undefined)?.password, config.password)) {
+      loginAttempts.fail(key);
+      throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
+    }
+    loginAttempts.reset(key);
+    res.json(await passkeys.registrationOptions(req));
+  });
+
+  api.post('/passkeys', async (req, res) => {
+    res.status(201).json({ passkey: await passkeys.register(req, req.body) });
+  });
+
+  api.patch('/passkeys/:passkeyId', (req, res) => {
+    passkeys.rename(String(req.params.passkeyId), (req.body as { name?: unknown } | undefined)?.name);
+    res.status(204).end();
+  });
+
+  api.delete('/passkeys/:passkeyId', (req, res) => {
+    passkeys.remove(String(req.params.passkeyId));
+    res.status(204).end();
   });
 
   api.get('/drives', (_req, res) => {
