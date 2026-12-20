@@ -86,6 +86,15 @@ interface RequestOptions {
   readonly signal?: AbortSignal | undefined;
   readonly body?: () => RequestInit['body'];
   readonly timeoutMs?: number;
+  readonly maxAttempts?: number | undefined;
+}
+
+export interface SendFileOptions {
+  /**
+   * Tentatives sur erreur réseau ou délai dépassé. Au-dessus du palier garanti, un envoi coupé
+   * deux fois de suite peut signifier que Discord refuse la taille sans répondre.
+   */
+  readonly maxAttempts?: number;
 }
 
 /** Attente interruptible par un `AbortSignal`. */
@@ -194,10 +203,11 @@ export class DiscordWebhookClient {
   }
 
   /** Envoie un morceau ; `?wait=true` renvoie le message créé avec sa pièce jointe. */
-  async sendFile(filename: string, data: Blob, signal?: AbortSignal): Promise<DiscordMessage> {
+  async sendFile(filename: string, data: Blob, signal?: AbortSignal, options: SendFileOptions = {}): Promise<DiscordMessage> {
     const response = await this.#request('send', 'POST', '?wait=true', {
       signal,
       timeoutMs: this.#uploadTimeoutMs,
+      maxAttempts: options.maxAttempts,
       body: () => {
         const form = new FormData();
         form.set('payload_json', JSON.stringify({ attachments: [{ id: 0, filename }] }));
@@ -233,8 +243,12 @@ export class DiscordWebhookClient {
     let rateLimits = 0;
     for (;;) {
       signal?.throwIfAborted();
-      await this.#sleep(this.#delayFor(route), signal);
-      signal?.throwIfAborted();
+      // Vérification et réservation dans le même tour de boucle : des envois parallèles ne
+      // peuvent pas consommer tous ensemble la dernière requête d'un seau.
+      for (let wait = this.#delayFor(route); wait > 0; wait = this.#delayFor(route)) {
+        await this.#sleep(wait, signal);
+        signal?.throwIfAborted();
+      }
       this.#consume(route);
       const timeout = AbortSignal.timeout(options.timeoutMs ?? this.#timeoutMs);
       let response: Response;
@@ -249,7 +263,7 @@ export class DiscordWebhookClient {
           throw signal.reason as Error;
         }
         failures += 1;
-        if (failures >= this.#maxAttempts) {
+        if (failures >= (options.maxAttempts ?? this.#maxAttempts)) {
           throw new DiscordError(isTimeout(error) ? 'timeout' : 'network', { cause: error });
         }
         await this.#backoff('network', failures, signal);

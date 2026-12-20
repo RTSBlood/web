@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   checkChunkLayout,
@@ -5,6 +6,7 @@ import {
   serializeChunks,
   withPlainLayout,
   type ChunkList,
+  type ChunkRef,
   type ContentEncryption,
   type FileDetail,
   type FileEntry,
@@ -36,11 +38,13 @@ interface StoredRow {
   readonly content: string | null;
   readonly status: FileStatus;
   readonly source: string | null;
+  /** Clé du fichier enveloppée (sous-clé `file-key`), ou `null` : contenu en clair sur Discord. */
+  readonly file_key: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
 
-/** Ligne déchiffrée. */
+/** Ligne déchiffrée (`file_key` reste enveloppée). */
 type FileRow = StoredRow;
 
 /** Élément à insérer, en clair. */
@@ -55,10 +59,20 @@ export interface NewFile {
   readonly source?: UploadSource | null;
   readonly createdAt?: string;
   readonly updatedAt?: string;
+  /** Clé de chiffrement du contenu (32 octets), le cas échéant. */
+  readonly fileKey?: Buffer | null;
 }
 
+export interface CreateOptions {
+  /** Le disque chiffre ses nouveaux fichiers : une clé est générée pour chaque fichier. */
+  readonly encryptContent?: boolean;
+}
+
+const ENCRYPTED: ContentEncryption = 'DBX1-A256GCM';
+
 const NAME_TAKEN = 'Un élément portant ce nom existe déjà dans ce dossier.';
-const LIST_COLUMNS = 'id, user_id, parent_id, name, type, size, NULL AS content, status, NULL AS source, created_at, updated_at';
+const LIST_COLUMNS =
+  'id, user_id, parent_id, name, type, size, NULL AS content, status, NULL AS source, NULL AS file_key, created_at, updated_at';
 
 function toEntry(row: FileRow): FileEntry {
   return {
@@ -109,7 +123,8 @@ export class FilesRepo {
 
   detail(driveId: string, id: number): FileDetail {
     const row = this.#row(driveId, id);
-    const { encryption, chunks } = this.#chunksOf(row);
+    const { chunks } = this.#chunksOf(row);
+    const encryption = row.file_key === null ? null : ENCRYPTED;
     let source: UploadSource | null;
     try {
       source = row.source === null ? null : (JSON.parse(row.source) as UploadSource);
@@ -119,7 +134,7 @@ export class FilesRepo {
     return { ...toEntry(row), chunks, encryption, source };
   }
 
-  create(driveId: string, input: unknown): FileEntry {
+  create(driveId: string, input: unknown, options: CreateOptions = {}): FileEntry {
     const body = asBody(input);
     const name = readName(body.name);
     const type = readType(body.type);
@@ -133,7 +148,8 @@ export class FilesRepo {
       this.#requireDirectory(driveId, parentId);
     }
     try {
-      const id = this.insert(driveId, { parentId, name, type, status, source });
+      const fileKey = type === 'file' && options.encryptContent === true ? randomBytes(32) : null;
+      const id = this.insert(driveId, { parentId, name, type, status, source, fileKey });
       return toEntry(this.#row(driveId, id));
     } catch (error) {
       throw isUniqueViolation(error) ? new HttpError('NAME_TAKEN', NAME_TAKEN, { cause: error }) : error;
@@ -151,8 +167,8 @@ export class FilesRepo {
       try {
         this.#db
           .prepare(
-            `INSERT INTO files (id, user_id, parent_id, name, name_hmac, type, size, content, status, source, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO files (id, user_id, parent_id, name, name_hmac, type, size, content, status, source, file_key, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             next,
@@ -165,6 +181,7 @@ export class FilesRepo {
             this.#cipher.encryptNullable('files', 'content', next, file.content ?? null),
             file.status ?? 'complete',
             this.#cipher.encryptNullable('files', 'source', next, file.source ? JSON.stringify(file.source) : null),
+            file.fileKey ? this.#cipher.sealFileKey(next, file.fileKey) : null,
             file.createdAt ?? now,
             file.updatedAt ?? file.createdAt ?? now,
           );
@@ -210,7 +227,7 @@ export class FilesRepo {
     }
     if ('chunks' in body || (changes.status === 'complete' && current.status !== 'complete')) {
       // Un ancien onglet (v2) envoie des morceaux sans position : l'ordre de la liste les donne.
-      const chunks = 'chunks' in body ? withPlainLayout(readChunks(body.chunks)) : this.#chunksOf(current).chunks;
+      const chunks = 'chunks' in body ? this.#layoutOf(current, readChunks(body.chunks)) : this.#chunksOf(current).chunks;
       const size = typeof changes.size === 'number' ? changes.size : current.size;
       const status = typeof changes.status === 'string' ? changes.status : current.status;
       const problem = checkChunkLayout(chunks, size, status === 'complete');
@@ -218,7 +235,7 @@ export class FilesRepo {
         throw validationError(problem);
       }
       if ('chunks' in body) {
-        changes.content = this.#cipher.encrypt('files', 'content', id, serializeChunks(chunks, this.#encryptionOf(current)));
+        changes.content = this.#cipher.encrypt('files', 'content', id, serializeChunks(chunks, current.file_key === null ? null : ENCRYPTED));
       }
     }
     if ('source' in body) {
@@ -252,6 +269,21 @@ export class FilesRepo {
       }
     }
     this.#db.prepare('DELETE FROM files WHERE user_id = ? AND id = ?').run(driveId, id);
+  }
+
+  /** Clé de chiffrement du contenu d'un fichier, ou `null` s'il est en clair sur Discord. */
+  fileKey(driveId: string, id: number): Buffer | null {
+    const row = this.#db.prepare('SELECT file_key FROM files WHERE user_id = ? AND id = ?').get(driveId, id) as
+      | { file_key: string | null }
+      | undefined;
+    if (!row) {
+      throw notFound();
+    }
+    try {
+      return row.file_key === null ? null : this.#cipher.openFileKey(id, row.file_key);
+    } catch (error) {
+      throw new HttpError('CONFLICT', 'La clé de ce fichier est illisible (donnée chiffrée altérée).', { cause: error });
+    }
   }
 
   count(driveId: string): number {
@@ -294,20 +326,22 @@ export class FilesRepo {
     }
   }
 
+  /** Morceaux reçus : un fichier chiffré exige les positions et tailles en clair. */
+  #layoutOf(row: FileRow, chunks: ChunkRef[]): ChunkRef[] {
+    if (row.file_key === null) {
+      return withPlainLayout(chunks);
+    }
+    if (chunks.some((chunk) => chunk.offset === undefined || chunk.plainSize === undefined || chunk.size === undefined)) {
+      throw validationError('Morceaux sans position pour un fichier chiffré : rechargez la page, cette version de l’interface est périmée.');
+    }
+    return chunks;
+  }
+
   #chunksOf(row: FileRow): ChunkList {
     try {
       return parseChunkList(row.content);
     } catch (error) {
       throw new HttpError('CONFLICT', 'Les métadonnées de ce fichier sont corrompues.', { cause: error });
-    }
-  }
-
-  /** Un contenu illisible ne doit pas empêcher de le remplacer (reprise d'un envoi). */
-  #encryptionOf(row: FileRow): ContentEncryption {
-    try {
-      return parseChunkList(row.content).encryption;
-    } catch {
-      return null;
     }
   }
 

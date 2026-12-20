@@ -228,6 +228,10 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       qui remplace le nom dans l'index d'unicité ; chiffrement de `drives.name`, `drives.webhook_url`,
  *       `files.name`, `files.content`, `files.source`. Restent en clair (nécessaires au SQL) : `id`,
  *       `user_id` (SHA-256 du webhook), `parent_id`, `type`, `size`, `status`, dates, `chunk_size`.
+ * - 4 : colonnes v3 des disques et des fichiers. `drives.chunk_probe_at` (date de détection du palier ;
+ *       NULL : les tailles apprises avant la v3 sont à re-tester), `drives.encrypt_content` (chiffrer les
+ *       nouveaux fichiers, activé par défaut), `drives.backup_enabled` (sauvegarde de la base sur ce disque,
+ *       activée par défaut), `files.file_key` (clé du fichier chiffrée, NULL : contenu en clair sur Discord).
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -269,6 +273,17 @@ export const MIGRATIONS: readonly MigrationStep[] = [
           throw new Error(`${after} au lieu de ${before}`);
         }
       });
+    },
+  },
+  {
+    version: 4,
+    description: 'paliers de morceaux, chiffrement du contenu et sauvegardes (colonnes des disques et des fichiers)',
+    up(context) {
+      context.db.exec(`
+        ALTER TABLE drives ADD COLUMN chunk_probe_at TEXT;
+        ALTER TABLE drives ADD COLUMN encrypt_content INTEGER NOT NULL DEFAULT 1 CHECK (encrypt_content IN (0, 1));
+        ALTER TABLE drives ADD COLUMN backup_enabled INTEGER NOT NULL DEFAULT 1 CHECK (backup_enabled IN (0, 1));
+        ALTER TABLE files ADD COLUMN file_key TEXT;`);
     },
   },
 ];

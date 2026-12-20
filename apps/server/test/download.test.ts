@@ -88,6 +88,8 @@ describe('API : téléchargement en flux', () => {
     server = await startServer({ fetch: fakeDiscord(state) });
     await server.login();
     base = `/api/drives/${await createDrive(server)}`;
+    // Fichiers en clair sur Discord : le chiffrement du contenu est testé à part.
+    await server.request(base, { method: 'PATCH', json: { encryptContent: false } });
   });
   after(() => server.close());
 

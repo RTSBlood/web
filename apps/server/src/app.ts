@@ -222,7 +222,12 @@ export function createApp({
   api.use(express.json({ limit: '16mb' }));
 
   api.get('/config', (_req, res) => {
-    const body: ServerConfig = { version: APP_VERSION, defaultChunkSize: config.defaultChunkSize };
+    const body: ServerConfig = {
+      version: APP_VERSION,
+      chunkCeilingMib: config.chunkCeilingMib,
+      chunkMode: config.chunkMode,
+      chunkReprobeDays: config.chunkReprobeDays,
+    };
     res.json(body);
   });
 
@@ -263,7 +268,8 @@ export function createApp({
   api.post('/drives/:driveId/files', (req, res) => {
     const id = driveParam(req);
     drives.get(id);
-    res.status(201).json({ file: files.create(id, req.body) });
+    const { encryptContent } = drives.get(id);
+    res.status(201).json({ file: files.create(id, req.body, { encryptContent }) });
   });
 
   api.get('/drives/:driveId/files/:fileId', (req, res) => {
@@ -277,6 +283,12 @@ export function createApp({
   api.delete('/drives/:driveId/files/:fileId', (req, res) => {
     files.remove(driveParam(req), fileParam(req));
     res.status(204).end();
+  });
+
+  /** Clé du contenu d'un fichier chiffré, pour l'envoi, la reprise et la lecture directe depuis Discord. */
+  api.get('/drives/:driveId/files/:fileId/key', (req, res) => {
+    const key = files.fileKey(driveParam(req), fileParam(req));
+    res.json({ key: key === null ? null : key.toString('base64url') });
   });
 
   api.get('/drives/:driveId/files/:fileId/download', async (req, res) => {

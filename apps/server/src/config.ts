@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
+import { MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
 
 /** Racine du dépôt : les chemins relatifs de la configuration sont résolus depuis ici. */
 export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -20,7 +20,12 @@ export interface Config {
   readonly sessionSecret: Buffer;
   readonly sessionTtlMs: number;
   readonly trustProxy: boolean | number;
-  readonly defaultChunkSize: number;
+  /** Plafond des morceaux en Mio (100 en mode `auto`). */
+  readonly chunkCeilingMib: number;
+  /** `auto` : le maximum accepté par Discord ; `fixed` : plafond choisi par l'administrateur. */
+  readonly chunkMode: 'auto' | 'fixed';
+  /** Ancienneté (jours) d'une détection au-delà de laquelle un palier plus haut est retenté ; 0 = jamais. */
+  readonly chunkReprobeDays: number;
   readonly logLevel: LogLevel;
   readonly warnings: readonly string[];
 }
@@ -119,13 +124,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     warnings.push('DISBOX_PASSWORD est court : 12 caractères ou plus sont recommandés.');
   }
 
-  const chunkSizeMib = readInteger(
-    env.DISBOX_CHUNK_SIZE_MIB,
-    DEFAULT_CHUNK_SIZE / MIB,
-    [MIN_CHUNK_SIZE / MIB, MAX_CHUNK_SIZE / MIB],
-    'DISBOX_CHUNK_SIZE_MIB',
-    problems,
-  );
+  const rawChunk = (env.DISBOX_CHUNK_SIZE_MIB ?? '').trim().toLowerCase();
+  const chunkMode = rawChunk === '' || rawChunk === 'auto' ? 'auto' : 'fixed';
+  const chunkCeilingMib =
+    chunkMode === 'auto'
+      ? MAX_CHUNK_SIZE / MIB
+      : readInteger(rawChunk, MAX_CHUNK_SIZE / MIB, [MIN_CHUNK_SIZE / MIB, MAX_CHUNK_SIZE / MIB], 'DISBOX_CHUNK_SIZE_MIB', problems);
+  if (chunkMode === 'fixed' && chunkCeilingMib === 8) {
+    warnings.push(
+      'DISBOX_CHUNK_SIZE_MIB=8 limite les morceaux à 8 Mio (ancienne valeur par défaut) : mettez « auto » pour utiliser le maximum accepté par Discord.',
+    );
+  }
+  const chunkReprobeDays = readInteger(env.DISBOX_CHUNK_REPROBE_DAYS, 30, [0, 3650], 'DISBOX_CHUNK_REPROBE_DAYS', problems);
   const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
   const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
 
@@ -155,7 +165,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionSecret,
     sessionTtlMs: sessionDays * 86_400_000,
     trustProxy,
-    defaultChunkSize: chunkSizeMib * MIB,
+    chunkCeilingMib,
+    chunkMode,
+    chunkReprobeDays,
     logLevel,
     warnings,
   };

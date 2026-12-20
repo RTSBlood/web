@@ -3,13 +3,16 @@ import { driveIdFor, legacyWebhookUrl, parseWebhookUrl, type DriveSummary, type 
 import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError, validationError } from './errors.ts';
 import type { FilesRepo } from './files-repo.ts';
-import { asBody, readChunkSize, readDriveName } from './validate.ts';
+import { asBody, readChunkSize, readDriveName, readOptionalBoolean } from './validate.ts';
 
 interface DriveRow {
   readonly id: string;
   readonly name: string;
   readonly webhook_url: string;
   readonly chunk_size: number | null;
+  readonly chunk_probe_at: string | null;
+  readonly encrypt_content: number;
+  readonly backup_enabled: number;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -20,6 +23,9 @@ function toSummary(row: DriveRow): DriveSummary {
     id: row.id,
     name: row.name,
     chunkSize: row.chunk_size,
+    chunkProbedAt: row.chunk_probe_at,
+    encryptContent: row.encrypt_content === 1,
+    backupEnabled: row.backup_enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -100,9 +106,24 @@ export class DrivesRepo {
       this.#db.prepare('UPDATE drives SET name = ?, updated_at = ? WHERE id = ?').run(name, now, id);
     }
     if ('chunkSize' in body) {
+      // La date de détection est posée par le serveur : l'horloge du navigateur peut être fausse.
+      const probed = readOptionalBoolean(body.chunkProbed, 'chunkProbed') === true;
       this.#db
-        .prepare('UPDATE drives SET chunk_size = ?, updated_at = ? WHERE id = ?')
-        .run(readChunkSize(body.chunkSize), now, id);
+        .prepare('UPDATE drives SET chunk_size = ?, chunk_probe_at = ?, updated_at = ? WHERE id = ?')
+        .run(readChunkSize(body.chunkSize), probed ? now : null, now, id);
+    }
+    for (const [key, column] of [
+      ['encryptContent', 'encrypt_content'],
+      ['backupEnabled', 'backup_enabled'],
+    ] as const) {
+      if (key in body) {
+        const value = readOptionalBoolean(body[key], key);
+        if (value === undefined) {
+          throw validationError(`${key} doit valoir true ou false.`);
+        }
+        // Les noms de colonnes viennent de la liste ci-dessus, jamais du client.
+        this.#db.prepare(`UPDATE drives SET ${column} = ?, updated_at = ? WHERE id = ?`).run(value ? 1 : 0, now, id);
+      }
     }
     return this.get(id);
   }

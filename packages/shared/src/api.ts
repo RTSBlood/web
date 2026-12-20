@@ -38,15 +38,25 @@ export interface DriveSummary {
   /** SHA-256 de l'URL canonique du webhook. */
   readonly id: string;
   readonly name: string;
-  /** Taille de morceau propre à ce disque (apprise après un refus de Discord), sinon `null`. */
+  /** Taille de morceau apprise pour ce disque (palier accepté par Discord), sinon `null`. */
   readonly chunkSize: number | null;
+  /** Date de la dernière détection complète de la limite, ou `null` si elle est à refaire. */
+  readonly chunkProbedAt: string | null;
+  /** Les nouveaux fichiers de ce disque sont chiffrés avant l'envoi à Discord. */
+  readonly encryptContent: boolean;
+  /** La base est sauvegardée (chiffrée) sur ce disque. */
+  readonly backupEnabled: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
 
 export interface ServerConfig {
   readonly version: string;
-  readonly defaultChunkSize: number;
+  /** Plafond des morceaux en Mio (`DISBOX_CHUNK_SIZE_MIB`, 100 en mode `auto`). */
+  readonly chunkCeilingMib: number;
+  readonly chunkMode: 'auto' | 'fixed';
+  /** Jours avant de retenter un palier plus haut ; 0 = jamais. */
+  readonly chunkReprobeDays: number;
 }
 
 export interface CreateDriveBody {
@@ -56,7 +66,12 @@ export interface CreateDriveBody {
 
 export interface UpdateDriveBody {
   readonly name?: string;
+  /** Taille apprise ; `null` pour tout redétecter. */
   readonly chunkSize?: number | null;
+  /** Avec `chunkSize` : la détection est allée au bout (date posée par le serveur). */
+  readonly chunkProbed?: boolean;
+  readonly encryptContent?: boolean;
+  readonly backupEnabled?: boolean;
 }
 
 export interface CreateFileBody {
