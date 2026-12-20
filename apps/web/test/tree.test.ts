@@ -107,3 +107,19 @@ describe('tri', () => {
     assert.deepEqual(mixed, [beach, ete]);
   });
 });
+
+describe('mise à la corbeille', () => {
+  it('ne met pas deux fois un élément déjà compris dans un dossier choisi', async () => {
+    const { trashRoots } = await import('../src/transfers/remove.ts');
+    const files = [
+      { id: 1, parentId: null, name: 'A', type: 'directory' },
+      { id: 2, parentId: 1, name: 'b.txt', type: 'file' },
+      { id: 3, parentId: null, name: 'c.txt', type: 'file' },
+    ] as FileEntry[];
+    const tree = buildTree(files);
+    assert.deepEqual(
+      trashRoots(tree, files).map((entry) => entry.id),
+      [1, 3],
+    );
+  });
+});

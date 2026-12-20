@@ -15,18 +15,27 @@ import { Icon, type IconName } from './Icon.tsx';
 
 export type Tone = 'success' | 'error' | 'info';
 
+/** Raccourci vers une action déjà disponible ailleurs dans l'interface (par exemple « Annuler »). */
+export interface ToastAction {
+  readonly label: string;
+  readonly run: () => void;
+}
+
 interface Toast {
   readonly id: number;
   readonly tone: Tone;
   readonly message: string;
+  readonly action?: ToastAction | undefined;
 }
+
+export type Notify = (message: string, tone?: Tone, action?: ToastAction) => void;
 
 const AUTO_DISMISS_MS = 7_000;
 
-const NotifyContext = createContext<(message: string, tone?: Tone) => void>(() => undefined);
+const NotifyContext = createContext<Notify>(() => undefined);
 const TransfersContext = createContext<TransferStore | null>(null);
 
-export function useNotify(): (message: string, tone?: Tone) => void {
+export function useNotify(): Notify {
   return useContext(NotifyContext);
 }
 
@@ -179,6 +188,19 @@ function NotificationsPanel({ toasts, transfers, store, onDismissToast }: {
               <li key={toast.id} className={`toast toast-${toast.tone}`} data-toast={toast.id}>
                 <Icon name={toast.tone === 'error' ? 'alert' : toast.tone === 'success' ? 'check' : 'drive'} />
                 <p>{toast.message}</p>
+                {toast.action && (
+                  <button
+                    type="button"
+                    className="button small"
+                    onClick={(event) => {
+                      toast.action?.run();
+                      moveFocusAfterDismiss(event.currentTarget.closest('li'));
+                      onDismissToast(toast.id);
+                    }}
+                  >
+                    {toast.action.label}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="icon-button"
@@ -208,11 +230,12 @@ export function NotificationsProvider({ store, children }: { store: TransferStor
     setToasts((list) => list.filter((toast) => toast.id !== id));
   }, []);
 
-  const notify = useCallback(
-    (message: string, tone: Tone = 'info') => {
+  const notify = useCallback<Notify>(
+    (message, tone = 'info', action) => {
       const id = nextId.current++;
-      setToasts((list) => [...list, { id, tone, message }]);
-      announce(message);
+      setToasts((list) => [...list, { id, tone, message, action }]);
+      // Seul le texte visible est annoncé ; une action disponible est signalée à la fin.
+      announce(action ? `${message} Action disponible.` : message);
       if (tone !== 'error') {
         dismissLater(`[data-toast="${id}"]`, () => dismissToast(id));
       }

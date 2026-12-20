@@ -770,6 +770,37 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .badge.counter {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Corbeille */
+  .trash-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+    margin-block-end: 1rem;
+
+    & .button.danger-outline {
+      margin-inline-start: auto;
+    }
+  }
+
+  .trash-hint {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+
+  .files.trash .col-name {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+  }
+
   /* Disposition empilée quand la zone est étroite */
   @container files (inline-size < 40rem) {
     .files {
@@ -1212,6 +1243,10 @@
   .toast {
     grid-template-columns: auto 1fr auto;
     align-items: start;
+
+    &:has(> .button) {
+      grid-template-columns: auto 1fr auto auto;
+    }
 
     & > .icon {
       margin-block-start: 0.15rem;

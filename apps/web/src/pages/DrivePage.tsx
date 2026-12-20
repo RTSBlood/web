@@ -20,9 +20,10 @@ import { MoveDialog } from '../components/MoveDialog.tsx';
 import { NameDialog } from '../components/NameDialog.tsx';
 import { useNotify, useTransferList, useTransfers } from '../components/Notifications.tsx';
 import { SettingsDialog } from '../components/SettingsDialog.tsx';
+import { TrashView } from '../components/TrashView.tsx';
 import { Spinner } from '../components/Spinner.tsx';
 import { countLabel, formatDuration } from '../lib/format.ts';
-import { pushFolder, readFolderFromUrl, replaceFolder } from '../lib/navigation.ts';
+import { pushFolder, pushTrash, readFolderFromUrl, readTrashFromUrl, replaceFolder } from '../lib/navigation.ts';
 import { readDownloadMode, readFolderDownloadMode, readUploadConcurrency } from '../lib/storage.ts';
 import {
   ancestorsOf,
@@ -47,7 +48,7 @@ import {
   planFolderDownload,
 } from '../transfers/folder-download.ts';
 import { fromDataTransfer, fromFileList, planUploads, type PickedFile } from '../transfers/plan.ts';
-import { removeEntries } from '../transfers/remove.ts';
+import { trashEntries } from '../transfers/remove.ts';
 import { UploadSlots } from '../transfers/slots.ts';
 import { TierSession } from '../transfers/tiers.ts';
 import { uploadFile, type UploadDeps } from '../transfers/upload.ts';
@@ -109,6 +110,8 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const notify = useNotify();
 
   const [files, setFiles] = useState<readonly FileEntry[] | null>(null);
+  const [trashCount, setTrashCount] = useState(0);
+  const [inTrash, setInTrash] = useState(readTrashFromUrl);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [folderId, setFolderId] = useState<number | null>(readFolderFromUrl);
   const [query, setQuery] = useState('');
@@ -166,7 +169,9 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const reload = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        setFiles(await api.files(drive.id, signal));
+        const listing = await api.files(drive.id, signal);
+        setFiles(listing.files);
+        setTrashCount(listing.trashCount);
         setLoadError(null);
       } catch (error) {
         if (!signal?.aborted) {
@@ -181,8 +186,9 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   useEffect(() => {
     const controller = new AbortController();
     api.files(drive.id, controller.signal).then(
-      (list) => {
-        setFiles(list);
+      (listing) => {
+        setFiles(listing.files);
+        setTrashCount(listing.trashCount);
         setLoadError(null);
       },
       (error: unknown) => {
@@ -207,6 +213,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   useEffect(() => {
     const onPopState = (): void => {
       focusHeadingNext.current = true;
+      setInTrash(readTrashFromUrl());
       setFolderId(readFolderFromUrl());
       setSelection(new Set());
       setQuery('');
@@ -237,6 +244,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const navigate = useCallback((id: number | null) => {
     pushFolder(id);
     focusHeadingNext.current = true;
+    setInTrash(false);
     setFolderId(id);
     setQuery('');
     setSelection(new Set());
@@ -398,13 +406,14 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
       },
       rename: (entry) => setDialog({ kind: 'rename', entry }),
       move: (entry) => setDialog({ kind: 'move', entries: [entry] }),
-      remove: (entry) => setDialog({ kind: 'delete', entries: [entry] }),
+      remove: (entry) => (config.trashDays > 0 ? removeEntries([entry]) : setDialog({ kind: 'delete', entries: [entry] })),
       resume: (entry) => {
         resumeTarget.current = entry;
         resumeInput.current?.click();
       },
     }),
-    [navigate, store, drive.id, getClient, notify, downloadMany],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- removeEntries lit l'arbre courant à chaque appel
+    [navigate, store, drive.id, getClient, notify, downloadMany, config.trashDays, tree],
   );
 
   const onSort = (key: SortKey): void => {
@@ -415,22 +424,48 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
     );
   };
 
-  const confirmDelete = (entries: readonly FileEntry[]): void => {
+  const openTrash = (): void => {
+    pushTrash();
+    focusHeadingNext.current = true;
+    setInTrash(true);
+    setSelection(new Set());
+  };
+
+  /**
+   * Suppression : les éléments vont à la corbeille (réversible, « Annuler » dans la notification).
+   * Sans durée de conservation, la suppression est définitive : une confirmation est demandée avant.
+   */
+  const removeEntries = (entries: readonly FileEntry[]): void => {
     const first = entries[0];
     const label = entries.length === 1 && first ? `« ${first.name} »` : countLabel(entries.length, 'élément', 'éléments');
-    store.enqueue('delete', label, async (context) => {
-      const count = await removeEntries({ api, driveId: drive.id, client: getClient }, tree, entries, context);
-      return entries.length === 1 && first && count === 1
-        ? `« ${first.name} » a été supprimé.`
-        : `${countLabel(count, 'élément supprimé', 'éléments supprimés')}.`;
-    });
     setSelection(new Set());
+    trashEntries({ api, driveId: drive.id }, tree, entries)
+      .then(async ({ items, purging }) => {
+        await reload();
+        if (purging) {
+          notify(`${label} : suppression définitive en cours sur Discord.`);
+          return;
+        }
+        notify(`${label} déplacé${entries.length > 1 ? 's' : ''} dans la corbeille.`, 'success', {
+          label: 'Annuler',
+          run: () => {
+            Promise.all(items.map((item) => api.restoreTrash(drive.id, item.id)))
+              .then(() => notify(`${label} restauré${entries.length > 1 ? 's' : ''}.`, 'success'))
+              .catch((error: unknown) => notify(errorMessage(error), 'error'))
+              .finally(() => void reload());
+          },
+        });
+      })
+      .catch(async (error: unknown) => {
+        notify(errorMessage(error), 'error');
+        await reload();
+      });
   };
 
   const siblingNames = (parentId: number | null, except?: number): Set<string> =>
     new Set(childrenOf(tree, parentId).filter((entry) => entry.id !== except).map((entry) => entry.name));
 
-  const title = searching ? `Résultats pour « ${query.trim()} »` : (folder?.name ?? 'Mes fichiers');
+  const title = inTrash ? 'Corbeille' : searching ? `Résultats pour « ${query.trim()} »` : (folder?.name ?? 'Mes fichiers');
   const deleteTargets = dialog?.kind === 'delete' ? dialog.entries : [];
   const deleteContentCount = deleteTargets.reduce(
     (total, entry) => total + (entry.type === 'directory' ? descendantsOf(tree, entry.id).length : 0),
@@ -461,6 +496,21 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           </label>
         )}
         <div className="header-actions">
+          <button
+            type="button"
+            className="button ghost"
+            aria-current={inTrash ? 'page' : undefined}
+            aria-label={trashCount > 0 ? `Corbeille, ${countLabel(trashCount, 'élément', 'éléments')}` : 'Corbeille'}
+            onClick={openTrash}
+          >
+            <Icon name="trash" />
+            <span>Corbeille</span>
+            {trashCount > 0 && (
+              <span className="badge counter" aria-hidden="true">
+                {trashCount}
+              </span>
+            )}
+          </button>
           <button type="button" className="button ghost" onClick={() => setDialog({ kind: 'settings' })}>
             <Icon name="settings" />
             <span>Paramètres</span>
@@ -481,7 +531,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         className={dragging ? 'drive dragging' : 'drive'}
         tabIndex={-1}
         onDragOver={(event) => {
-          if (event.dataTransfer.types.includes('Files')) {
+          if (!inTrash && event.dataTransfer.types.includes('Files')) {
             event.preventDefault();
             event.dataTransfer.dropEffect = 'copy';
             setDragging(true);
@@ -500,130 +550,147 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             .catch((error: unknown) => notify(errorMessage(error), 'error'));
         }}
       >
-        <div className="drive-head">
-          {!searching && (
-            <Breadcrumbs
-              trail={currentFolderId === null ? [] : ancestorsOf(tree, currentFolderId)}
-              current={folder}
-              onNavigate={navigate}
-            />
-          )}
-          <h1 ref={headingRef} tabIndex={-1} className="folder-title">
-            {title}
-          </h1>
-          <div className="drive-tools">
-            <search className="search">
-              <label htmlFor="recherche" className="visually-hidden">
-                Rechercher dans le disque
-              </label>
-              <Icon name="search" className="search-icon" />
-              <input
-                id="recherche"
-                type="search"
-                name="q"
-                placeholder="Rechercher (ex. : facture ext:pdf)"
-                autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                enterKeyHint="search"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-            </search>
-            <div className="toolbar">
-              <button type="button" className="button primary" onClick={() => filesInput.current?.click()}>
-                <Icon name="upload" />
-                <span>Envoyer des fichiers</span>
-              </button>
-              <button type="button" className="button" onClick={() => folderInput.current?.click()}>
-                <Icon name="folder-upload" />
-                <span>Envoyer un dossier</span>
-              </button>
-              <button type="button" className="button" onClick={() => setDialog({ kind: 'new-folder' })}>
-                <Icon name="folder-plus" />
-                <span>Nouveau dossier</span>
-              </button>
-              {folder && (
-                <button type="button" className="button" onClick={() => downloadMany([folder])}>
-                  <Icon name="download" />
-                  <span>Télécharger ce dossier</span>
-                </button>
+        {inTrash ? (
+          <>
+            <div className="drive-head">
+              <h1 ref={headingRef} tabIndex={-1} className="folder-title">
+                Corbeille
+              </h1>
+            </div>
+            <TrashView driveId={drive.id} retentionDays={config.trashDays} onChanged={() => void reload()} onBack={() => navigate(currentFolderId)} />
+          </>
+        ) : (
+          <>
+            <div className="drive-head">
+              {!searching && (
+                <Breadcrumbs
+                  trail={currentFolderId === null ? [] : ancestorsOf(tree, currentFolderId)}
+                  current={folder}
+                  onNavigate={navigate}
+                />
+              )}
+              <h1 ref={headingRef} tabIndex={-1} className="folder-title">
+                {title}
+              </h1>
+              <div className="drive-tools">
+                <search className="search">
+                  <label htmlFor="recherche" className="visually-hidden">
+                    Rechercher dans le disque
+                  </label>
+                  <Icon name="search" className="search-icon" />
+                  <input
+                    id="recherche"
+                    type="search"
+                    name="q"
+                    placeholder="Rechercher (ex. : facture ext:pdf)"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    enterKeyHint="search"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                  />
+                </search>
+                <div className="toolbar">
+                  <button type="button" className="button primary" onClick={() => filesInput.current?.click()}>
+                    <Icon name="upload" />
+                    <span>Envoyer des fichiers</span>
+                  </button>
+                  <button type="button" className="button" onClick={() => folderInput.current?.click()}>
+                    <Icon name="folder-upload" />
+                    <span>Envoyer un dossier</span>
+                  </button>
+                  <button type="button" className="button" onClick={() => setDialog({ kind: 'new-folder' })}>
+                    <Icon name="folder-plus" />
+                    <span>Nouveau dossier</span>
+                  </button>
+                  {folder && (
+                    <button type="button" className="button" onClick={() => downloadMany([folder])}>
+                      <Icon name="download" />
+                      <span>Télécharger ce dossier</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              {selectedEntries.length > 0 && (
+                <div className="selection-bar">
+                  <span>{countLabel(selectedEntries.length, 'élément sélectionné', 'éléments sélectionnés')}</span>
+                  <button type="button" className="button small" onClick={() => downloadMany(selectedEntries)}>
+                    <Icon name="download" />
+                    <span>Télécharger</span>
+                  </button>
+                  <button type="button" className="button small" onClick={() => setDialog({ kind: 'move', entries: selectedEntries })}>
+                    <Icon name="move" />
+                    <span>Déplacer</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="button small danger-outline"
+                    onClick={() => (config.trashDays > 0 ? removeEntries(selectedEntries) : setDialog({ kind: 'delete', entries: selectedEntries }))}
+                  >
+                    <Icon name="trash" />
+                    <span>Supprimer</span>
+                  </button>
+                  <button type="button" className="button small ghost" onClick={() => setSelection(new Set())}>
+                    Tout désélectionner
+                  </button>
+                </div>
               )}
             </div>
-          </div>
-          {selectedEntries.length > 0 && (
-            <div className="selection-bar">
-              <span>{countLabel(selectedEntries.length, 'élément sélectionné', 'éléments sélectionnés')}</span>
-              <button type="button" className="button small" onClick={() => downloadMany(selectedEntries)}>
-                <Icon name="download" />
-                <span>Télécharger</span>
-              </button>
-              <button type="button" className="button small" onClick={() => setDialog({ kind: 'move', entries: selectedEntries })}>
-                <Icon name="move" />
-                <span>Déplacer</span>
-              </button>
-              <button type="button" className="button small danger-outline" onClick={() => setDialog({ kind: 'delete', entries: selectedEntries })}>
-                <Icon name="trash" />
-                <span>Supprimer</span>
-              </button>
-              <button type="button" className="button small ghost" onClick={() => setSelection(new Set())}>
-                Tout désélectionner
-              </button>
-            </div>
-          )}
-        </div>
 
-        {files === null && loadError === null ? (
-          <Spinner label="Chargement des fichiers…" />
-        ) : loadError !== null ? (
-          <div className="panel-error" role="alert">
-            <p>{loadError}</p>
-            <button type="button" className="button" onClick={() => void reload()}>
-              Réessayer
-            </button>
-          </div>
-        ) : visible.length === 0 ? (
-          <div className="empty-state">
-            <Icon name={searching ? 'search' : 'folder'} className="empty-icon" />
-            <p>
-              {searching
-                ? `Aucun résultat pour « ${query.trim()} ».`
-                : 'Ce dossier est vide. Déposez des fichiers ici ou utilisez « Envoyer des fichiers ».'}
-            </p>
-          </div>
-        ) : (
-          <FileTable
-            caption={searching ? `Résultats de recherche pour « ${query.trim()} »` : `Contenu de « ${title} »`}
-            entries={visible}
-            {...(searching ? { locationOf: (entry: FileEntry) => pathOf(tree, entry.id).split('/').slice(0, -1).join('/') || '/' } : {})}
-            sort={sort}
-            onSort={onSort}
-            selection={selection}
-            onSelect={(id, selected) =>
-              setSelection((current) => {
-                const next = new Set(current);
-                if (selected) {
-                  next.add(id);
-                } else {
-                  next.delete(id);
+            {files === null && loadError === null ? (
+              <Spinner label="Chargement des fichiers…" />
+            ) : loadError !== null ? (
+              <div className="panel-error" role="alert">
+                <p>{loadError}</p>
+                <button type="button" className="button" onClick={() => void reload()}>
+                  Réessayer
+                </button>
+              </div>
+            ) : visible.length === 0 ? (
+              <div className="empty-state">
+                <Icon name={searching ? 'search' : 'folder'} className="empty-icon" />
+                <p>
+                  {searching
+                    ? `Aucun résultat pour « ${query.trim()} ».`
+                    : 'Ce dossier est vide. Déposez des fichiers ici ou utilisez « Envoyer des fichiers ».'}
+                </p>
+              </div>
+            ) : (
+              <FileTable
+                caption={searching ? `Résultats de recherche pour « ${query.trim()} »` : `Contenu de « ${title} »`}
+                entries={visible}
+                {...(searching ? { locationOf: (entry: FileEntry) => pathOf(tree, entry.id).split('/').slice(0, -1).join('/') || '/' } : {})}
+                sort={sort}
+                onSort={onSort}
+                selection={selection}
+                onSelect={(id, selected) =>
+                  setSelection((current) => {
+                    const next = new Set(current);
+                    if (selected) {
+                      next.add(id);
+                    } else {
+                      next.delete(id);
+                    }
+                    return next;
+                  })
                 }
-                return next;
-              })
-            }
-            onSelectAll={(selected) => setSelection(selected ? new Set(visible.map((entry) => entry.id)) : new Set())}
-            transfers={transferByFile}
-            actions={actions}
-          />
-        )}
-        <p role="status" className="visually-hidden">
-          {sortStatus}
-        </p>
-        {dragging && (
-          <div className="drop-overlay" aria-hidden="true">
-            <Icon name="upload" />
-            <p>Déposez vos fichiers pour les envoyer dans « {folder?.name ?? 'Mes fichiers'} »</p>
-          </div>
+                onSelectAll={(selected) => setSelection(selected ? new Set(visible.map((entry) => entry.id)) : new Set())}
+                transfers={transferByFile}
+                actions={actions}
+              />
+            )}
+            <p role="status" className="visually-hidden">
+              {sortStatus}
+            </p>
+            {dragging && (
+              <div className="drop-overlay" aria-hidden="true">
+                <Icon name="upload" />
+                <p>Déposez vos fichiers pour les envoyer dans « {folder?.name ?? 'Mes fichiers'} »</p>
+              </div>
+            )}
+          </>
         )}
       </main>
 
@@ -734,7 +801,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           title={dialog.entries.length === 1 && dialog.entries[0] ? `Supprimer « ${dialog.entries[0].name} » ?` : 'Supprimer la sélection ?'}
           confirmLabel="Supprimer définitivement"
           danger
-          onConfirm={() => confirmDelete(dialog.entries)}
+          onConfirm={() => removeEntries(dialog.entries)}
           onClose={() => setDialog(null)}
         >
           <p>{deleteDescription(dialog.entries, deleteContentCount)}</p>

@@ -1,0 +1,257 @@
+import { useCallback, useEffect, useId, useState } from 'react';
+import type { TrashItem } from '@disbox/shared';
+import { api, errorMessage } from '../api.ts';
+import { categoryOf } from '../lib/files.ts';
+import { countLabel, formatBytes, formatDate } from '../lib/format.ts';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
+import { Icon } from './Icon.tsx';
+import { useNotify } from './Notifications.tsx';
+import { Spinner } from './Spinner.tsx';
+
+interface TrashViewProps {
+  readonly driveId: string;
+  readonly retentionDays: number;
+  /** Appelé après une restauration ou une suppression (compteur, liste des fichiers). */
+  readonly onChanged: () => void;
+  readonly onBack: () => void;
+}
+
+type Pending = { readonly kind: 'purge'; readonly item: TrashItem } | { readonly kind: 'empty' } | null;
+
+/** Vue Corbeille : restaurer, supprimer définitivement, vider. */
+export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashViewProps) {
+  const notify = useNotify();
+  const captionId = useId();
+  const [items, setItems] = useState<readonly TrashItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<Pending>(null);
+  const [busy, setBusy] = useState<ReadonlySet<number>>(new Set());
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        setItems((await api.trash(driveId, signal)).items);
+        setError(null);
+      } catch (cause) {
+        if (!signal?.aborted) {
+          setError(errorMessage(cause));
+        }
+      }
+    },
+    [driveId],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api.trash(driveId, controller.signal).then(
+      ({ items: list }) => {
+        setItems(list);
+        setError(null);
+      },
+      (cause: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(errorMessage(cause));
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [driveId]);
+
+  // Pendant une suppression définitive (faite par le serveur), la liste est relue régulièrement.
+  const purging = items?.some((item) => item.purging) ?? false;
+  useEffect(() => {
+    if (!purging) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void load().then(onChanged);
+    }, 3_000);
+    return () => clearInterval(timer);
+  }, [purging, load, onChanged]);
+
+  const withBusy = async (id: number, action: () => Promise<void>): Promise<void> => {
+    setBusy((current) => new Set(current).add(id));
+    try {
+      await action();
+    } catch (cause) {
+      notify(errorMessage(cause), 'error');
+    } finally {
+      setBusy((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+      await load();
+      onChanged();
+    }
+  };
+
+  const restore = (item: TrashItem): void => {
+    void withBusy(item.id, async () => {
+      const result = await api.restoreTrash(driveId, item.id);
+      const where = result.movedToRoot ? ' à la racine (son dossier d’origine n’existe plus)' : '';
+      const renamed = result.renamedTo ? ` sous le nom « ${result.renamedTo} »` : '';
+      notify(`« ${item.name} » a été restauré${where}${renamed}.`, 'success');
+    });
+  };
+
+  const purge = (item: TrashItem): void => {
+    void withBusy(item.id, async () => {
+      await api.purgeTrash(driveId, item.id);
+      notify(`Suppression définitive de « ${item.name} » en cours sur Discord.`);
+    });
+  };
+
+  const empty = (): void => {
+    void withBusy(0, async () => {
+      await api.emptyTrash(driveId);
+      notify('La corbeille est en cours de vidage : les messages Discord sont supprimés par le serveur.');
+    });
+  };
+
+  const retention =
+    retentionDays > 0
+      ? `Les éléments sont supprimés définitivement ${countLabel(retentionDays, 'jour', 'jours')} après leur mise à la corbeille.`
+      : 'Suppression définitive immédiate (DISBOX_TRASH_DAYS=0).';
+
+  return (
+    <>
+      <div className="trash-bar">
+        <button type="button" className="button ghost" onClick={onBack}>
+          <Icon name="back" />
+          <span>Retour aux fichiers</span>
+        </button>
+        <p className="trash-hint">{retention}</p>
+        {items !== null && items.length > 0 && (
+          <button type="button" className="button danger-outline" onClick={() => setPending({ kind: 'empty' })} disabled={busy.has(0)}>
+            <Icon name="trash" />
+            <span>Vider la corbeille</span>
+          </button>
+        )}
+      </div>
+
+      {items === null && error === null ? (
+        <Spinner label="Chargement de la corbeille…" />
+      ) : error !== null ? (
+        <div className="panel-error" role="alert">
+          <p>{error}</p>
+          <button type="button" className="button" onClick={() => void load()}>
+            Réessayer
+          </button>
+        </div>
+      ) : items?.length === 0 ? (
+        <div className="empty-state">
+          <Icon name="trash" className="empty-icon" />
+          <p>La corbeille est vide.</p>
+        </div>
+      ) : (
+        <div className="table-region" role="region" aria-labelledby={captionId} tabIndex={0}>
+          <table className="files trash">
+            <caption id={captionId} className="visually-hidden">
+              Éléments dans la corbeille
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Nom</th>
+                <th scope="col">Emplacement d’origine</th>
+                <th scope="col">Taille</th>
+                <th scope="col">Supprimé le</th>
+                <th scope="col">Suppression définitive</th>
+                <th scope="col" className="col-actions">
+                  <span className="visually-hidden">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {items?.map((item) => {
+                const quoted = `« ${item.name} »`;
+                const disabled = busy.has(item.id) || item.purging;
+                return (
+                  <tr key={item.id} aria-busy={busy.has(item.id) || undefined}>
+                    <th scope="row" className="col-name">
+                      <span className="entry-link">
+                        <Icon
+                          name={item.type === 'directory' ? 'folder' : 'file'}
+                          className={item.type === 'directory' ? 'entry-icon folder' : `entry-icon file-${categoryOf(item.name)}`}
+                        />
+                        <span className="truncate" title={item.name}>
+                          {item.name}
+                        </span>
+                      </span>
+                      {item.count > 1 && <span className="badge">{countLabel(item.count - 1, 'élément', 'éléments')} dedans</span>}
+                    </th>
+                    <td data-label="Emplacement d’origine">
+                      <span className="truncate">{item.originalPath ?? 'Dossier supprimé (restauration à la racine)'}</span>
+                    </td>
+                    <td data-label="Taille">{formatBytes(item.size)}</td>
+                    <td data-label="Supprimé le">
+                      <time dateTime={item.deletedAt}>{formatDate(item.deletedAt)}</time>
+                    </td>
+                    <td data-label="Suppression définitive">
+                      {item.purging ? (
+                        <span className="badge badge-progress">En cours</span>
+                      ) : item.purgeAt ? (
+                        <time dateTime={item.purgeAt}>{formatDate(item.purgeAt)}</time>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="col-actions">
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`Restaurer ${quoted}`}
+                          title="Restaurer"
+                          disabled={disabled}
+                          onClick={() => restore(item)}
+                        >
+                          <Icon name="restore" />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button danger"
+                          aria-label={`Supprimer définitivement ${quoted}`}
+                          title="Supprimer définitivement"
+                          disabled={disabled}
+                          onClick={() => setPending({ kind: 'purge', item })}
+                        >
+                          <Icon name="trash" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {pending?.kind === 'purge' && (
+        <ConfirmDialog
+          title={`Supprimer définitivement « ${pending.item.name} » ?`}
+          confirmLabel="Supprimer définitivement"
+          danger
+          onConfirm={() => purge(pending.item)}
+          onClose={() => setPending(null)}
+        >
+          <p>
+            {pending.item.count > 1
+              ? `« ${pending.item.name} » et ${countLabel(pending.item.count - 1, 'élément qu’il contient', 'éléments qu’il contient')} seront supprimés de Discord.`
+              : `« ${pending.item.name} » sera supprimé de Discord.`}{' '}
+            Cette action est irréversible.
+          </p>
+        </ConfirmDialog>
+      )}
+      {pending?.kind === 'empty' && (
+        <ConfirmDialog title="Vider la corbeille ?" confirmLabel="Vider la corbeille" danger onConfirm={empty} onClose={() => setPending(null)}>
+          <p>
+            {countLabel(items?.length ?? 0, 'élément sera supprimé', 'éléments seront supprimés')} définitivement de Discord. Cette
+            action est irréversible.
+          </p>
+        </ConfirmDialog>
+      )}
+    </>
+  );
+}

@@ -4,7 +4,9 @@ import type {
   DriveSummary,
   FileDetail,
   FileEntry,
+  RestoreResult,
   ServerConfig,
+  TrashItem,
   UpdateDriveBody,
   UpdateFileBody,
 } from '@disbox/shared';
@@ -78,8 +80,9 @@ export const api = {
   webhookUrl: async (driveId: string) =>
     (await request<{ webhookUrl: string }>('GET', `${drivePath(driveId)}/credentials`)).webhookUrl,
 
-  files: async (driveId: string, signal?: AbortSignal) =>
-    (await request<{ files: FileEntry[] }>('GET', `${drivePath(driveId)}/files`, undefined, signal)).files,
+  /** Arborescence (hors corbeille) et nombre d'éléments dans la corbeille. */
+  files: (driveId: string, signal?: AbortSignal) =>
+    request<{ files: FileEntry[]; trashCount: number }>('GET', `${drivePath(driveId)}/files`, undefined, signal),
   file: async (driveId: string, id: number) => (await request<{ file: FileDetail }>('GET', filePath(driveId, id))).file,
   createFile: async (driveId: string, body: CreateFileBody) =>
     (await request<{ file: FileEntry }>('POST', `${drivePath(driveId)}/files`, body)).file,
@@ -91,6 +94,14 @@ export const api = {
     (await request<{ key: string | null }>('GET', `${filePath(driveId, id)}/key`)).key,
 
   downloadUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/download`,
+  trashFile: (driveId: string, id: number) =>
+    request<{ item: TrashItem; purging: boolean }>('POST', `${filePath(driveId, id)}/trash`),
+  trash: (driveId: string, signal?: AbortSignal) =>
+    request<{ items: TrashItem[]; retentionDays: number }>('GET', `${drivePath(driveId)}/trash`, undefined, signal),
+  restoreTrash: (driveId: string, rootId: number) =>
+    request<RestoreResult>('POST', `${drivePath(driveId)}/trash/${rootId}/restore`),
+  purgeTrash: (driveId: string, rootId: number) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash/${rootId}`),
+  emptyTrash: (driveId: string) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash`),
   /** Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes). */
   createArchive: (driveId: string, ids: readonly number[]) =>
     request<{ name: string; url: string }>('POST', `${drivePath(driveId)}/archives`, { ids }),
