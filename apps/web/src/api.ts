@@ -1,5 +1,6 @@
 import type {
   ApiErrorBody,
+  BackupOverview,
   CreateFileBody,
   DriveSummary,
   FileDetail,
@@ -102,6 +103,12 @@ export const api = {
     request<RestoreResult>('POST', `${drivePath(driveId)}/trash/${rootId}/restore`),
   purgeTrash: (driveId: string, rootId: number) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash/${rootId}`),
   emptyTrash: (driveId: string) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash`),
+  backups: () => request<BackupOverview>('GET', '/backups'),
+  backupNow: () => request<{ running: boolean }>('POST', '/backups'),
+  setRenameWebhook: (renameWebhook: boolean) => request<{ renameWebhook: boolean }>('PATCH', '/backups', { renameWebhook }),
+  /** Restaure une installation vide depuis la sauvegarde rangée sur ce webhook. */
+  restore: async (webhookUrl: string, manifestId: string | null) =>
+    (await request<{ drives: DriveSummary[] }>('POST', '/restore', { webhookUrl, ...(manifestId ? { manifestId } : {}) })).drives,
   /** Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes). */
   createArchive: (driveId: string, ids: readonly number[]) =>
     request<{ name: string; url: string }>('POST', `${drivePath(driveId)}/archives`, { ids }),

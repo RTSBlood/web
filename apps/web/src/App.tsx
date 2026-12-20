@@ -109,6 +109,13 @@ export function App() {
           setPhase({ ...phase, drives: [...phase.drives.filter((item) => item.id !== drive.id), drive] });
           selectDrive(drive.id);
         }}
+        onRestored={(drives) => {
+          setPhase({ ...phase, drives });
+          const [first] = drives;
+          if (first) {
+            selectDrive(first.id);
+          }
+        }}
       />
     );
   } else {

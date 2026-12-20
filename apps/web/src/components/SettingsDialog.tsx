@@ -16,6 +16,7 @@ import {
 import { canRecreateFolders } from '../transfers/folder-download.ts';
 import { applyThemePreference, readThemePreference, useSystemScheme, type ThemePreference } from '../lib/theme.ts';
 import { canSaveWithPicker } from '../transfers/download.ts';
+import { BackupSettings } from './BackupSettings.tsx';
 import { Modal } from './Modal.tsx';
 import { TextField, useField } from './TextField.tsx';
 
@@ -26,6 +27,7 @@ interface SettingsDialogProps {
   readonly onRenameDrive: (name: string) => Promise<void>;
   readonly onRedetectChunkSize: () => Promise<void>;
   readonly onEncryptContentChange: (encrypt: boolean) => Promise<void>;
+  readonly onBackupEnabledChange: (enabled: boolean) => Promise<void>;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
   readonly onClose: () => void;
@@ -259,6 +261,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </button>
             </div>
           </section>
+
+          <BackupSettings drive={drive} onBackupEnabledChange={props.onBackupEnabledChange} onMessage={setMessage} />
 
           <p role="status" className="settings-status">
             {message}

@@ -819,6 +819,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             tiers.reset({ chunkSize: null, probedAt: null });
           }}
           onEncryptContentChange={async (encryptContent) => onDriveChanged(await api.updateDrive(drive.id, { encryptContent }))}
+          onBackupEnabledChange={async (backupEnabled) => onDriveChanged(await api.updateDrive(drive.id, { backupEnabled }))}
           onAddDrive={onAddDrive}
           onRemoveDrive={() => setDialog({ kind: 'remove-drive' })}
           onClose={() => setDialog((current) => (current?.kind === 'settings' ? null : current))}
