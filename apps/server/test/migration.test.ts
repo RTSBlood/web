@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
-import { SCHEMA_VERSION, migrate, normalizeLegacyRows } from '../src/db.ts';
+import { after, describe, it } from 'node:test';
+import {
+  MigrationError,
+  SCHEMA_VERSION,
+  migrate,
+  normalizeLegacyRows,
+  openDatabase,
+  schemaVersion,
+  type MigrationStep,
+} from '../src/db.ts';
+import { loadFixture, snapshot, snapshotFile } from './migration-helpers.ts';
 
 const LEGACY_SCHEMA = `
 CREATE TABLE files (
@@ -87,28 +98,156 @@ describe('migrate', () => {
 });
 
 describe('fixtures de migration', () => {
-  const load = (name: string): DatabaseSync => {
-    const db = new DatabaseSync(':memory:');
-    db.exec(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
-    return db;
-  };
-
-  it("la base d'origine passe en v2", () => {
-    const db = load('legacy-disbox.sql');
-    assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 0);
-    migrate(db);
-    assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
+  it("la base d'origine passe au schéma courant", () => {
+    const db = loadFixture('legacy-disbox.sql');
+    assert.equal(schemaVersion(db), 0);
+    const report = migrate(db);
+    assert.equal(schemaVersion(db), SCHEMA_VERSION);
+    assert.equal(report?.from, 0);
+    assert.equal(report?.stats.converted, 24);
     assert.equal((db.prepare('SELECT count(*) AS n FROM files').get() as { n: number }).n, 24);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     db.close();
   });
 
   it('la base v2 est cohérente', () => {
-    const db = load('v2-plain.sql');
-    assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 2);
+    const db = loadFixture('v2-plain.sql');
+    assert.equal(schemaVersion(db), 2);
     assert.equal((db.prepare('SELECT count(*) AS n FROM drives').get() as { n: number }).n, 3);
     assert.equal((db.prepare("SELECT count(*) AS n FROM files WHERE status = 'uploading'").get() as { n: number }).n, 2);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    db.close();
+  });
+});
+
+describe('cadre de migrations', () => {
+  const dirs: string[] = [];
+  const tempDir = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'disbox-migration-'));
+    dirs.push(dir);
+    return dir;
+  };
+  after(() => {
+    for (const dir of dirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Base sur disque remplie à partir d'une fixture. */
+  const fileDatabase = (fixture: string): { dir: string; path: string } => {
+    const dir = tempDir();
+    const path = join(dir, 'disbox.db');
+    const db = new DatabaseSync(path);
+    db.exec(readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), 'utf8'));
+    db.close();
+    return { dir, path };
+  };
+
+  it('fait une copie de sécurité puis migre une base existante', () => {
+    const { dir, path } = fileDatabase('legacy-disbox.sql');
+    const before = snapshotFile(path);
+    const reports: unknown[] = [];
+    const db = openDatabase(path, { now: () => new Date(2026, 11, 20, 9, 5, 7), onMigrated: (report) => reports.push(report) });
+    assert.equal(schemaVersion(db), SCHEMA_VERSION);
+    db.close();
+    const backup = join(dir, 'backups', `disbox-avant-v${SCHEMA_VERSION}-20261220-090507.db`);
+    assert.ok(existsSync(backup), 'copie de sécurité présente');
+    assert.equal(snapshotFile(backup), before, 'copie identique à la base d’avant');
+    assert.equal(reports.length, 1);
+    // Redémarrage : plus rien à migrer, aucune nouvelle copie.
+    openDatabase(path, { onMigrated: (report) => reports.push(report) }).close();
+    assert.equal(reports.length, 1);
+    assert.equal(readdirSync(join(dir, 'backups')).length, 1);
+  });
+
+  it('ne fait pas de copie pour une base neuve', () => {
+    const dir = tempDir();
+    const db = openDatabase(join(dir, 'disbox.db'));
+    db.close();
+    assert.equal(existsSync(join(dir, 'backups')), false);
+  });
+
+  for (const fixture of ['legacy-disbox.sql', 'v2-plain.sql']) {
+    it(`annule tout sur une panne au milieu (${fixture})`, () => {
+      const db = loadFixture(fixture);
+      const before = snapshot(db);
+      const steps: MigrationStep[] = [
+        { version: 50, description: 'étape factice', up: (context) => context.db.exec('CREATE TABLE trace (x)') },
+        {
+          version: 51,
+          description: 'réécriture ligne à ligne',
+          up(context) {
+            for (const { id } of context.db.prepare('SELECT id FROM files').all() as { id: number }[]) {
+              context.db.prepare("UPDATE files SET name = name || ' (modifié)' WHERE id = ?").run(id);
+              context.row();
+            }
+          },
+        },
+      ];
+      assert.throws(() => migrate(db, { steps, faultAfter: 3 }), (error: unknown) => {
+        assert.ok(error instanceof MigrationError);
+        assert.match(error.message, /étape 51.*panne simulée après 3 ligne/);
+        assert.match(error.message, /Aucune modification/);
+        return true;
+      });
+      assert.equal(snapshot(db), before, 'base identique');
+      db.close();
+    });
+  }
+
+  it('annule tout si une vérification échoue', () => {
+    const db = loadFixture('v2-plain.sql');
+    const before = snapshot(db);
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape vérifiée',
+        up(context) {
+          context.db.exec('DELETE FROM drives');
+          context.check('nombre de disques', () => {
+            throw new Error('0 disque au lieu de 3');
+          });
+        },
+      },
+    ];
+    assert.throws(() => migrate(db, { steps }), /vérification « nombre de disques » : 0 disque au lieu de 3/);
+    assert.equal(snapshot(db), before);
+    db.close();
+  });
+
+  it('refuse de migrer si les références de dossiers sont cassées', () => {
+    const db = loadFixture('v2-plain.sql');
+    const steps: MigrationStep[] = [
+      { version: 3, description: 'casse', up: (context) => context.db.exec('UPDATE files SET parent_id = 9999 WHERE id = 2') },
+    ];
+    assert.throws(() => migrate(db, { steps }), /référence\(s\) de dossier parent invalide/);
+    assert.equal(schemaVersion(db), 2);
+    db.close();
+  });
+
+  it('s’arrête proprement si la copie de sécurité échoue (disque plein, lecture seule)', () => {
+    const { dir, path } = fileDatabase('v2-plain.sql');
+    const before = snapshotFile(path);
+    const steps: MigrationStep[] = [{ version: 3, description: 'x', up: (context) => context.db.exec('DELETE FROM files') }];
+    const full = (): void => {
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    };
+    assert.throws(() => openDatabase(path, { steps, backup: full }), (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.match(error.message, /copie de sécurité.*La base n'a pas été modifiée/);
+      return true;
+    });
+    // Dossier de copies impossible à créer : un fichier porte déjà ce nom.
+    rmSync(join(dir, 'backups'), { recursive: true, force: true });
+    writeFileSync(join(dir, 'backups'), '');
+    assert.throws(() => openDatabase(path, { steps }), MigrationError);
+    assert.equal(snapshotFile(path), before);
+  });
+
+  it('refuse une base créée par une version plus récente', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA user_version = 999');
+    assert.throws(() => migrate(db), /version plus récente/);
     db.close();
   });
 });

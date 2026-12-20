@@ -1,7 +1,7 @@
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
-
-export const SCHEMA_VERSION = 2;
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -152,9 +152,43 @@ export function normalizeLegacyRows(rows: readonly LegacyRow[], now: string): No
   return ordered;
 }
 
-function migrateLegacyFiles(db: DatabaseSync): void {
+/** Erreur de migration : la base est restée identique, le serveur doit s'arrêter. */
+export class MigrationError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'MigrationError';
+  }
+}
+
+export interface MigrationStats {
+  /** Lignes converties ou réparées. */
+  converted: number;
+  /** Valeurs chiffrées. */
+  encrypted: number;
+}
+
+export interface MigrationContext {
+  readonly db: DatabaseSync;
+  /** Horodatage ISO commun à toute la migration. */
+  readonly now: string;
+  readonly stats: MigrationStats;
+  /** À appeler après chaque ligne écrite : permet d'injecter une panne dans les tests. */
+  row(): void;
+  /** Vérification exécutée après toutes les étapes, avant `COMMIT` ; lever une erreur annule tout. */
+  check(label: string, verify: () => void): void;
+}
+
+export interface MigrationStep {
+  /** Valeur de `PRAGMA user_version` une fois l'étape appliquée. */
+  readonly version: number;
+  readonly description: string;
+  up(context: MigrationContext): void;
+}
+
+function migrateLegacyFiles(context: MigrationContext): void {
+  const { db } = context;
   const rows = db.prepare('SELECT * FROM files').all() as LegacyRow[];
-  const normalized = normalizeLegacyRows(rows, new Date().toISOString());
+  const normalized = normalizeLegacyRows(rows, context.now);
   db.exec('ALTER TABLE files RENAME TO files_legacy');
   db.exec(CREATE_FILES);
   const insert = db.prepare(
@@ -163,42 +197,202 @@ function migrateLegacyFiles(db: DatabaseSync): void {
   );
   for (const row of normalized) {
     insert.run(row.id, row.userId, row.parentId, row.name, row.type, row.size, row.content, row.createdAt, row.updatedAt);
+    context.stats.converted += 1;
+    context.row();
   }
   db.exec('DROP TABLE files_legacy');
+  context.check("nombre d'éléments de la base d'origine", () => {
+    const { total } = db.prepare('SELECT count(*) AS total FROM files').get() as { total: number };
+    if (total !== normalized.length) {
+      throw new Error(`${total} éléments au lieu de ${normalized.length}`);
+    }
+  });
 }
 
-/** Crée le schéma, ou convertit une base de Disbox d'origine en conservant ses identifiants. */
-export function migrate(db: DatabaseSync): void {
-  const { user_version: version } = db.prepare('PRAGMA user_version').get() as { user_version: number };
-  if (version >= SCHEMA_VERSION) {
-    return;
+/**
+ * Étapes de migration, dans l'ordre. Chaque étape amène la base à `version` ; toutes les étapes
+ * en attente s'exécutent dans une seule transaction.
+ *
+ * - 2 : création du schéma v2, ou conversion d'une base de Disbox d'origine (identifiants conservés,
+ *       parents disparus, cycles et homonymes réparés).
+ */
+export const MIGRATIONS: readonly MigrationStep[] = [
+  {
+    version: 2,
+    description: "schéma v2 (conversion d'une base de Disbox d'origine)",
+    up(context) {
+      const hasFiles =
+        context.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'").get() !== undefined;
+      if (hasFiles) {
+        migrateLegacyFiles(context);
+      } else {
+        context.db.exec(CREATE_FILES);
+      }
+      context.db.exec(CREATE_INDEXES);
+      context.db.exec(CREATE_DRIVES);
+    },
+  },
+];
+
+export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
+
+export interface MigrateOptions {
+  /** Dossier des copies de sécurité ; `null` : pas de copie (base en mémoire). */
+  readonly backupDir?: string | null;
+  /** Tests : panne simulée après N lignes écrites. */
+  readonly faultAfter?: number;
+  /** Tests : remplace la copie `VACUUM INTO`. */
+  readonly backup?: (db: DatabaseSync, target: string) => void;
+  readonly now?: () => Date;
+  /** Étapes à appliquer (tests) ; `MIGRATIONS` par défaut. */
+  readonly steps?: readonly MigrationStep[];
+}
+
+export interface MigrationReport {
+  readonly from: number;
+  readonly to: number;
+  /** Copie de la base d'avant migration (non chiffrée), ou `null` pour une base neuve. */
+  readonly backupPath: string | null;
+  readonly stats: MigrationStats;
+}
+
+export function schemaVersion(db: DatabaseSync): number {
+  return (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+}
+
+function isEmptyDatabase(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get() === undefined;
+}
+
+function timestamp(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return (
+    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-` +
+    `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+  );
+}
+
+function vacuumInto(db: DatabaseSync, target: string): void {
+  db.prepare('VACUUM INTO ?').run(target);
+}
+
+function quickCheck(db: DatabaseSync): void {
+  const problems = db.prepare('PRAGMA foreign_key_check').all();
+  if (problems.length > 0) {
+    throw new Error(`${problems.length} référence(s) de dossier parent invalide(s)`);
   }
-  const hasFiles = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'").get() !== undefined;
+  const integrity = db.prepare('PRAGMA integrity_check').all() as { integrity_check: string }[];
+  if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok') {
+    throw new Error(`contrôle d'intégrité SQLite en échec (${integrity.map((row) => row.integrity_check).join(' ; ')})`);
+  }
+}
+
+/**
+ * Amène la base au schéma courant. Base existante : copie de sécurité d'abord, puis toutes les
+ * étapes dans une seule transaction, vérifiées avant `COMMIT`. Au moindre échec : `ROLLBACK`
+ * et `MigrationError`, la base reste identique. Renvoie `null` si rien n'était à faire.
+ */
+export function migrate(db: DatabaseSync, options: MigrateOptions = {}): MigrationReport | null {
+  const steps = options.steps ?? MIGRATIONS;
+  const target = steps.at(-1)?.version ?? 0;
+  const from = schemaVersion(db);
+  if (from > target) {
+    throw new MigrationError(
+      `La base a été créée par une version plus récente de Disbox (schéma ${from}, attendu ${target}) : mettez Disbox à jour.`,
+    );
+  }
+  const pending = steps.filter((step) => step.version > from);
+  if (pending.length === 0) {
+    return null;
+  }
+
+  const date = options.now?.() ?? new Date();
+  let backupPath: string | null = null;
+  if (options.backupDir && !isEmptyDatabase(db)) {
+    backupPath = join(options.backupDir, `disbox-avant-v${target}-${timestamp(date)}.db`);
+    try {
+      mkdirSync(dirname(backupPath), { recursive: true });
+      (options.backup ?? vacuumInto)(db, backupPath);
+    } catch (error) {
+      throw new MigrationError(
+        `Impossible de créer la copie de sécurité avant migration (${backupPath}) : vérifiez l'espace disque et les droits d'écriture. La base n'a pas été modifiée.`,
+        { cause: error },
+      );
+    }
+  }
+
+  const stats: MigrationStats = { converted: 0, encrypted: 0 };
+  const checks: { label: string; verify: () => void }[] = [];
+  let rows = 0;
+  const context: MigrationContext = {
+    db,
+    now: date.toISOString(),
+    stats,
+    row() {
+      rows += 1;
+      if (options.faultAfter !== undefined && rows > options.faultAfter) {
+        throw new Error(`panne simulée après ${options.faultAfter} ligne(s)`);
+      }
+    },
+    check(label, verify) {
+      checks.push({ label, verify });
+    },
+  };
+
+  // Les clés étrangères ne se désactivent qu'en dehors d'une transaction.
   db.exec('PRAGMA foreign_keys = OFF');
   db.exec('BEGIN IMMEDIATE');
+  let step: MigrationStep | undefined;
   try {
-    if (hasFiles) {
-      migrateLegacyFiles(db);
-    } else {
-      db.exec(CREATE_FILES);
+    for (step of pending) {
+      step.up(context);
     }
-    db.exec(CREATE_INDEXES);
-    db.exec(CREATE_DRIVES);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    step = undefined;
+    for (const { label, verify } of checks) {
+      try {
+        verify();
+      } catch (error) {
+        throw new Error(`vérification « ${label} » : ${error instanceof Error ? error.message : String(error)}`, {
+          cause: error,
+        });
+      }
+    }
+    quickCheck(db);
+    db.exec(`PRAGMA user_version = ${target}`);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
-    throw error;
+    const where = step ? `à l'étape ${step.version} (${step.description})` : 'pendant la vérification';
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new MigrationError(
+      `Échec de la migration de la base vers le schéma ${target} ${where} : ${reason}. Aucune modification n'a été enregistrée.`,
+      { cause: error },
+    );
   }
+  return { from, to: target, backupPath, stats };
 }
 
-export function openDatabase(path: string): DatabaseSync {
+export interface OpenOptions extends Omit<MigrateOptions, 'backupDir'> {
+  /** Appelé après une migration réussie (journal). */
+  readonly onMigrated?: (report: MigrationReport) => void;
+}
+
+/** Ouvre la base et la migre ; la copie de sécurité va dans `backups/` à côté de la base. */
+export function openDatabase(path: string, options: OpenOptions = {}): DatabaseSync {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA busy_timeout = 5000');
-  if (path !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL');
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    if (path !== ':memory:') {
+      db.exec('PRAGMA journal_mode = WAL');
+    }
+    const report = migrate(db, { ...options, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
+    db.exec('PRAGMA foreign_keys = ON');
+    if (report) {
+      options.onMigrated?.(report);
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  migrate(db);
-  db.exec('PRAGMA foreign_keys = ON');
-  return db;
 }

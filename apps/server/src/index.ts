@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { APP_VERSION } from '@disbox/shared';
 import { createApp } from './app.ts';
 import { ConfigError, loadConfig, REPO_ROOT, type Config } from './config.ts';
-import { openDatabase } from './db.ts';
+import { MigrationError, openDatabase, type MigrationReport } from './db.ts';
 import { createLogger } from './logger.ts';
 
 const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
@@ -31,7 +32,35 @@ for (const warning of config.warnings) {
   logger.warn(warning);
 }
 
-const db = openDatabase(config.databasePath);
+function logMigration(report: MigrationReport): void {
+  const count = new Intl.NumberFormat('fr-FR');
+  if (report.backupPath === null && report.from === 0) {
+    logger.info(`Base de données créée (schéma v${report.to})`);
+    return;
+  }
+  const details = [
+    report.stats.encrypted > 0 ? `${count.format(report.stats.encrypted)} éléments chiffrés` : null,
+    report.stats.converted > 0 ? `${count.format(report.stats.converted)} éléments convertis` : null,
+  ].filter((detail) => detail !== null);
+  logger.info(`Migration v${report.from} → v${report.to} réussie${details.length > 0 ? ` (${details.join(', ')})` : ''}`);
+  if (report.backupPath) {
+    logger.warn(
+      `Copie de la base d'avant migration : ${report.backupPath}. Elle n'est pas chiffrée (elle contient les webhooks en clair) : ` +
+        'supprimez-la une fois la migration vérifiée (Paramètres → Copies d’avant migration).',
+    );
+  }
+}
+
+let db: DatabaseSync;
+try {
+  db = openDatabase(config.databasePath, { onMigrated: logMigration });
+} catch (error) {
+  if (error instanceof MigrationError) {
+    logger.error(error.message);
+    process.exit(1);
+  }
+  throw error;
+}
 const server = createServer(createApp({ config, db, logger }));
 
 server.on('error', (error) => {
