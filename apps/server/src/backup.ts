@@ -391,6 +391,7 @@ export class BackupService {
       .run(drive.id, now.toISOString(), sealed.length, fingerprint);
     const backupId = Number(record.lastInsertRowid);
     const sent: string[] = [];
+    let manifestId: string;
     try {
       const parts = await this.#upload(client, drive, sealed, now, sent);
       const previous = db
@@ -418,14 +419,7 @@ export class BackupService {
         JSON.stringify(parts.map((part) => part.m)),
         backupId,
       );
-      if (this.renameWebhook) {
-        // Seul moyen de retrouver la sauvegarde avec la seule URL du webhook.
-        await client.rename(`${NAME_PREFIX}${message.id}`, this.#controller.signal).catch((error: unknown) => {
-          this.#deps.logger.warn('Renommage du webhook impossible', { drive: drive.id.slice(0, 12), error });
-        });
-      }
-      await this.#prune(drive.id, client);
-      return message.id;
+      manifestId = message.id;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       db.prepare("UPDATE backups SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), backupId);
@@ -434,6 +428,17 @@ export class BackupService {
       }
       throw error;
     }
+    // La sauvegarde est complète et enregistrée : une erreur à partir d'ici ne doit pas l'effacer.
+    if (this.renameWebhook) {
+      // Seul moyen de retrouver la sauvegarde avec la seule URL du webhook.
+      await client.rename(`${NAME_PREFIX}${manifestId}`, this.#controller.signal).catch((error: unknown) => {
+        this.#deps.logger.warn('Renommage du webhook impossible', { drive: drive.id.slice(0, 12), error });
+      });
+    }
+    await this.#prune(drive.id, client).catch((error: unknown) => {
+      this.#deps.logger.warn('Nettoyage des anciennes sauvegardes impossible', { drive: drive.id.slice(0, 12), error });
+    });
+    return manifestId;
   }
 
   /** Envoie la sauvegarde en parties, à la taille du palier accepté par Discord. */

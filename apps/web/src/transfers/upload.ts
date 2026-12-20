@@ -96,6 +96,11 @@ class ChunkSaver {
 
   schedule(): void {
     this.#dirty = true;
+    // Sans ce garde-fou, la boucle se terminerait avant d'être rangée dans `#running`, qui
+    // garderait une promesse résolue : `flush()` et `stop()` tourneraient sans fin.
+    if (this.#stopped || this.error !== null) {
+      return;
+    }
     this.#running ??= this.#loop();
   }
 
@@ -161,6 +166,40 @@ function asError(value: unknown): Error {
 
 function tierNote(from: ChunkTier, to: ChunkTier): string {
   return `Discord refuse les morceaux de ${from} Mio sur ce serveur : passage à ${to} Mio.`;
+}
+
+/**
+ * Retire de Discord les morceaux envoyés que le serveur n'a pas enregistrés (introuvables plus
+ * tard). Si un enregistrement a échoué, le serveur l'a peut-être appliqué sans que la réponse
+ * arrive : sa liste est relue, et sans réponse rien n'est supprimé (un message orphelin coûte
+ * de la place, un morceau enregistré puis supprimé rendrait le fichier illisible).
+ */
+async function removeUnrecorded(
+  deps: UploadDeps,
+  client: DiscordWebhookClient,
+  fileId: number,
+  unsaved: readonly ChunkRef[],
+  saveError: unknown,
+  onSaved: (count: number) => void,
+): Promise<void> {
+  if (unsaved.length === 0) {
+    return;
+  }
+  let recorded = new Set<string>();
+  if (saveError !== null) {
+    try {
+      const chunks = (await deps.api.file(deps.driveId, fileId)).chunks;
+      recorded = new Set(chunks.map((chunk) => chunk.messageId));
+      onSaved(chunks.length);
+    } catch {
+      return;
+    }
+  }
+  for (const chunk of unsaved) {
+    if (!recorded.has(chunk.messageId)) {
+      await client.deleteMessage(chunk.messageId).catch(() => undefined);
+    }
+  }
 }
 
 /**
@@ -231,8 +270,23 @@ async function sendChunks(
 
   const sendPiece = async (piece: Piece): Promise<void> => {
     const signal = AbortSignal.any([context.signal, piece.controller.signal]);
+    // Morceau annulé pour être redécoupé à un palier inférieur : sa plage repart dans la file.
+    const resplit = (): boolean => {
+      if (!piece.controller.signal.aborted || context.signal.aborted || fatal !== null) {
+        return false;
+      }
+      deps.tiers.released(piece.tier);
+      insertRange(pending, { start: piece.start, end: piece.end });
+      return true;
+    };
     const plain = new Uint8Array(await file.slice(piece.start, piece.end).arrayBuffer());
-    signal.throwIfAborted();
+    if (signal.aborted) {
+      if (resplit()) {
+        return;
+      }
+      deps.tiers.released(piece.tier);
+      signal.throwIfAborted();
+    }
     const plainSha256 = await sha256Bytes(plain);
     const body = key ? await encryptChunk(key, entry.id, piece.start, plain) : plain;
     const sha256 = key ? await sha256Bytes(body) : plainSha256;
@@ -242,10 +296,7 @@ async function sendChunks(
       const options = piece.tier > GUARANTEED_TIER_MIB ? { maxAttempts: 2 } : {};
       message = await client.sendFile(`${entry.id}_${counter++}.bin`, new Blob([body]), signal, options);
     } catch (error) {
-      if (piece.controller.signal.aborted && !context.signal.aborted && fatal === null) {
-        // Morceau annulé pour être redécoupé à un palier inférieur.
-        deps.tiers.released(piece.tier);
-        insertRange(pending, { start: piece.start, end: piece.end });
+      if (resplit()) {
         return;
       }
       const tooLarge = error instanceof DiscordError && error.kind === 'payload-too-large';
@@ -347,10 +398,7 @@ async function sendChunks(
     fail(error);
     await Promise.allSettled(running);
     await saver.stop();
-    // Morceaux envoyés mais jamais enregistrés : introuvables plus tard, on les retire de Discord.
-    for (const chunk of confirmed.slice(saver.saved)) {
-      await client.deleteMessage(chunk.messageId).catch(() => undefined);
-    }
+    await removeUnrecorded(deps, client, entry.id, confirmed.slice(saver.saved), saver.error, onSaved);
     throw context.signal.aborted ? (context.signal.reason as Error) : error;
   }
 

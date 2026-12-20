@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
 import type { KeyProvider } from './crypto/at-rest.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { hasKeyring } from './crypto/keyring.ts';
+import { WrongMasterKeyError } from './crypto/master-key.ts';
 import { repairPlainValues, sealPlainValues, type SealResult } from './encrypt-database.ts';
 
 const CREATE_FILES = `
@@ -504,7 +505,9 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
     },
   };
 
-  // Les clés étrangères ne se désactivent qu'en dehors d'une transaction.
+  // Les clés étrangères ne se désactivent qu'en dehors d'une transaction ; leur état d'avant est
+  // rétabli ensuite (une base restaurée à chaud garde ainsi ses suppressions en cascade).
+  const foreignKeys = (db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys === 1;
   db.exec('PRAGMA foreign_keys = OFF');
   db.exec('BEGIN IMMEDIATE');
   let step: MigrationStep | undefined;
@@ -533,6 +536,10 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
       `Échec de la migration de la base vers le schéma ${target} ${where} : ${reason}. Aucune modification n'a été enregistrée.`,
       { cause: error },
     );
+  } finally {
+    if (foreignKeys) {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
   }
   return { from, to: target, backupPath, stats };
 }
@@ -544,6 +551,8 @@ export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> 
   readonly onMigrated?: (report: MigrationReport) => void;
   /** Appelé quand des valeurs en clair ont été trouvées et chiffrées au démarrage. */
   readonly onRepaired?: (result: SealResult) => void;
+  /** Appelé quand une base vide verrouillée par une autre clé maîtresse a été mise de côté (journal). */
+  readonly onSetAside?: (path: string) => void;
 }
 
 export interface Store {
@@ -555,36 +564,85 @@ export interface Store {
  * Ouvre la base, la migre et renvoie son chiffreur. Si la base a déjà un trousseau, la clé
  * maîtresse est vérifiée avant toute écriture (y compris la copie de sécurité). Les valeurs en
  * clair restées dans une base chiffrée sont chiffrées au passage. La copie de sécurité va dans
- * `backups/` à côté de la base.
+ * `backups/` à côté de la base. Seule exception à la vérification de la clé : une installation
+ * vide verrouillée par une autre clé est mise de côté dans `backups/`, puis recréée.
  */
 export function openDatabase(path: string, options: OpenOptions): Store {
   const db = new DatabaseSync(path);
+  let opened: Store | null;
   try {
-    db.exec('PRAGMA busy_timeout = 5000');
-    if (path !== ':memory:') {
-      db.exec('PRAGMA journal_mode = WAL');
-    }
-    const keyringExists = hasKeyring(db);
-    const provider = typeof options.keys === 'function' ? options.keys(keyringExists) : options.keys;
-    let cipher = keyringExists ? provider.cipherFor(db) : null;
-    // Le chiffreur créé pendant la migration est réutilisé : une seule dérivation Argon2id.
-    let created: FieldCipher | null = cipher;
-    const keys: KeyProvider = { cipherFor: (target) => (created ??= provider.cipherFor(target)) };
-    const report = migrate(db, { ...options, keys, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
-    db.exec('PRAGMA foreign_keys = ON');
-    if (report) {
-      options.onMigrated?.(report);
-    }
-    cipher = created ?? provider.cipherFor(db);
-    if (schemaVersion(db) >= 3) {
-      const repaired = repairPlainValues(db, cipher);
-      if (repaired.encrypted > 0) {
-        options.onRepaired?.(repaired);
-      }
-    }
-    return { db, cipher };
+    opened = openConnected(db, path, options);
   } catch (error) {
     db.close();
     throw error;
   }
+  if (opened) {
+    return opened;
+  }
+  // Installation vide (aucun disque, aucun fichier) dont le trousseau a été créé avec une autre clé,
+  // par exemple une clé générée au premier démarrage avant que DISBOX_MASTER_KEY soit renseignée :
+  // rien n'y est à perdre, la base est mise de côté et recréée avec la clé fournie.
+  db.close();
+  const aside = setAsideDatabase(path, options.now?.() ?? new Date());
+  options.onSetAside?.(aside);
+  return openDatabase(path, options);
+}
+
+function isEmptyInstallation(db: DatabaseSync): boolean {
+  const row = db.prepare('SELECT (SELECT count(*) FROM drives) + (SELECT count(*) FROM files) AS total').get() as { total: number };
+  return row.total === 0;
+}
+
+/** Déplace la base (et ses fichiers WAL) dans `backups/` ; renvoie le nouveau chemin. */
+function setAsideDatabase(path: string, date: Date): string {
+  const base = join(dirname(path), 'backups', `disbox-avant-changement-de-cle-${timestamp(date)}`);
+  let target = `${base}.db`;
+  for (let index = 2; existsSync(target); index += 1) {
+    target = `${base}-${index}.db`;
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  renameSync(path, target);
+  for (const suffix of ['-wal', '-shm']) {
+    if (existsSync(`${path}${suffix}`)) {
+      renameSync(`${path}${suffix}`, `${target}${suffix}`);
+    }
+  }
+  return target;
+}
+
+/** Ouvre la base déjà connectée ; `null` si elle doit être mise de côté (voir `openDatabase`). */
+function openConnected(db: DatabaseSync, path: string, options: OpenOptions): Store | null {
+  db.exec('PRAGMA busy_timeout = 5000');
+  if (path !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL');
+  }
+  const keyringExists = hasKeyring(db);
+  const provider = typeof options.keys === 'function' ? options.keys(keyringExists) : options.keys;
+  let cipher: FieldCipher | null = null;
+  if (keyringExists) {
+    try {
+      cipher = provider.cipherFor(db);
+    } catch (error) {
+      if (error instanceof WrongMasterKeyError && path !== ':memory:' && isEmptyInstallation(db)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+  // Le chiffreur créé pendant la migration est réutilisé : une seule dérivation Argon2id.
+  let created: FieldCipher | null = cipher;
+  const keys: KeyProvider = { cipherFor: (target) => (created ??= provider.cipherFor(target)) };
+  const report = migrate(db, { ...options, keys, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
+  db.exec('PRAGMA foreign_keys = ON');
+  if (report) {
+    options.onMigrated?.(report);
+  }
+  cipher = created ?? provider.cipherFor(db);
+  if (schemaVersion(db) >= 3) {
+    const repaired = repairPlainValues(db, cipher);
+    if (repaired.encrypted > 0) {
+      options.onRepaired?.(repaired);
+    }
+  }
+  return { db, cipher };
 }

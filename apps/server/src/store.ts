@@ -68,6 +68,11 @@ export function openStore(config: Config, { env = process.env, logger, kdf }: Op
     },
     onMigrated: (report) => logMigration(logger, report),
     onRepaired: (result) => logRepair(logger, result),
+    onSetAside: (path) =>
+      logger.warn(
+        `Base vide verrouillée par une autre clé maîtresse (clé générée au premier démarrage, par exemple) : mise de côté ` +
+          `(${path}) et recréée avec la clé fournie. Supprimez cette copie depuis Paramètres → Copies d’avant migration.`,
+      ),
   });
   if (!masterKey) {
     throw new Error('Clé maîtresse non résolue.');

@@ -209,6 +209,18 @@ describe('cadre de migrations', () => {
     });
   }
 
+  it('rétablit les clés étrangères après la migration, réussie ou non', () => {
+    const foreignKeys = (db: DatabaseSync): number => (db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys;
+    const steps: MigrationStep[] = [{ version: 60, description: 'étape factice', up: (context) => context.db.exec('CREATE TABLE trace (x)') }];
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON');
+    migrate(db, { steps });
+    assert.equal(foreignKeys(db), 1);
+    assert.throws(() => migrate(db, { steps: [...steps, { version: 61, description: 'panne', up: () => { throw new Error('panne'); } }] }), MigrationError);
+    assert.equal(foreignKeys(db), 1);
+    db.close();
+  });
+
   it('annule tout si une vérification échoue', () => {
     const db = loadFixture('v2-plain.sql');
     const before = snapshot(db);

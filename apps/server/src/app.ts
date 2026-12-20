@@ -580,7 +580,7 @@ export function createApp({
         throw new HttpError(
           'CONFLICT',
           'Cette sauvegarde a été chiffrée avec une autre clé maîtresse : mettez dans DISBOX_MASTER_KEY celle de ' +
-            'l’installation d’origine, redémarrez, puis recommencez.',
+            'l’installation d’origine, redémarrez (cette installation vide est alors recréée avec cette clé), puis recommencez.',
           { cause: error },
         );
       }

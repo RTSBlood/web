@@ -23,7 +23,7 @@ import {
   type HybridKeyPair,
   type SerializedKeyPair,
 } from './hybrid-kem.ts';
-import { DEFAULT_KDF, MasterKeyError, deriveKek, isKdfParams, newKdfParams, type KdfParams } from './master-key.ts';
+import { DEFAULT_KDF, MasterKeyError, WrongMasterKeyError, deriveKek, isKdfParams, newKdfParams, type KdfParams } from './master-key.ts';
 
 export const CREATE_KEYRING = `
 CREATE TABLE IF NOT EXISTS keyring (
@@ -163,7 +163,7 @@ function unlockRow(row: KeyringRow, secret: Buffer, keks: Map<string, Buffer>): 
     privateKey = importPrivateKey(JSON.parse(serialized.toString('utf8')) as SerializedKeyPair);
   } catch (error) {
     if (error instanceof AuthenticationError) {
-      throw new MasterKeyError(
+      throw new WrongMasterKeyError(
         'Clé maîtresse incorrecte : elle ne déverrouille pas le trousseau de cette base. Vérifiez DISBOX_MASTER_KEY ' +
           '(ou DISBOX_MASTER_KEY_FILE). La base n’a pas été modifiée.',
         { cause: error },

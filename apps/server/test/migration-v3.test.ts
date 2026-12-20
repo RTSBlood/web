@@ -244,6 +244,30 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     assert.equal(existsSync(join(dir, 'backups')), false);
   });
 
+  it('recrée une installation vide verrouillée par une autre clé (clé générée avant DISBOX_MASTER_KEY)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disbox-v3-'));
+    dirs.push(dir);
+    const config = testConfig({ dataDir: dir, databasePath: join(dir, 'disbox.db') });
+    const first = openStore(config, { env: {}, logger: silentLogger, kdf: TEST_KDF });
+    assert.equal(first.keySource, 'generated');
+    first.db.close();
+
+    const warnings: string[] = [];
+    const logger = { ...silentLogger, warn: (message: string) => warnings.push(message) };
+    const second = openStore(config, { env: { DISBOX_MASTER_KEY: MASTER_KEY }, logger, kdf: TEST_KDF });
+    assert.equal(second.keySource, 'env');
+    assert.equal(schemaVersion(second.db), SCHEMA_VERSION);
+    second.db.close();
+    const aside = readdirSync(join(dir, 'backups'));
+    assert.equal(aside.length, 1);
+    assert.match(aside[0] ?? '', /^disbox-avant-changement-de-cle-[\d-]+\.db$/);
+    assert.ok(warnings.some((message) => /mise de côté/.test(message)));
+
+    // La base recréée s'ouvre ensuite normalement avec cette clé.
+    openStore(config, { env: { DISBOX_MASTER_KEY: MASTER_KEY }, logger: silentLogger, kdf: TEST_KDF }).db.close();
+    assert.equal(readdirSync(join(dir, 'backups')).length, 1);
+  });
+
   it('refuse de démarrer sans clé quand la base a un trousseau, sans rien modifier', () => {
     const { dir, path } = fixtureFile('v2-plain.sql');
     const config = testConfig({ dataDir: dir, databasePath: path });

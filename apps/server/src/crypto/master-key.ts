@@ -32,6 +32,14 @@ export class MasterKeyError extends Error {
   }
 }
 
+/** La clé maîtresse fournie ne déverrouille pas le trousseau de la base. */
+export class WrongMasterKeyError extends MasterKeyError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'WrongMasterKeyError';
+  }
+}
+
 export const MIN_MASTER_KEY_LENGTH = 32;
 export const DATA_DIR_KEY_FILE = 'master-key';
 

@@ -128,6 +128,24 @@ describe('sauvegardes chiffrées sur Discord', () => {
     }
   });
 
+  it('garde une sauvegarde terminée même si le nettoyage des anciennes échoue', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const { instance } = await server(discord, { keep: 1 });
+    try {
+      await addDrive(instance);
+      await backupNow(instance);
+      // Ancienne sauvegarde à la liste de parties illisible : son nettoyage échoue.
+      instance.db.prepare("UPDATE backups SET parts = 'illisible'").run();
+      await backupNow(instance);
+      const last = (await overview(instance)).drives[0]?.last;
+      assert.equal(last?.status, 'complete');
+      assert.ok(discord.message(last?.manifestId ?? ''), 'manifeste toujours sur Discord');
+      assert.equal(manifestIdFromName(discord.name), last?.manifestId);
+    } finally {
+      await instance.close();
+    }
+  });
+
   it('restaure une installation vide depuis Discord, avec la seule clé maîtresse', async () => {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
     const source = await server(discord);

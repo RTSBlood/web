@@ -17,7 +17,7 @@ import {
   type LearnedChunkSize,
   type UpdateFileBody,
 } from '@disbox/shared';
-import type { Api } from '../src/api.ts';
+import { ApiError, type Api } from '../src/api.ts';
 import { UploadSlots } from '../src/transfers/slots.ts';
 import type { TaskContext } from '../src/transfers/store.ts';
 import { TierSession } from '../src/transfers/tiers.ts';
@@ -40,6 +40,12 @@ interface FakeOptions {
   readonly concurrency?: number;
   readonly learned?: LearnedChunkSize;
   readonly existing?: readonly ChunkRef[];
+  /** Le n-ième enregistrement de la liste (0, 1…) est appliqué mais sa réponse n'arrive pas. */
+  readonly lostUpdate?: number;
+  /** La relecture du fichier échoue (serveur injoignable). */
+  readonly fileUnreachable?: boolean;
+  /** Appelé quand Discord refuse un morceau trop gros. */
+  readonly onTooLarge?: () => void;
 }
 
 /** Faux serveur Disbox et faux webhook Discord, en mémoire. */
@@ -56,6 +62,9 @@ function harness(options: FakeOptions) {
   let maxUpdatesInFlight = 0;
   let sends = 0;
   let nextId = 1_300_000_000_000_000_000n;
+  let updateCalls = 0;
+  /** Liste des morceaux telle que le serveur l'a enregistrée. */
+  let serverChunks: readonly ChunkRef[] = options.existing ?? [];
   const entry = { id: FILE_ID } as FileEntry;
 
   const api = {
@@ -65,11 +74,20 @@ function harness(options: FakeOptions) {
     updateFile: async (_driveId: string, _id: number, body: UpdateFileBody) => {
       updatesInFlight += 1;
       maxUpdatesInFlight = Math.max(maxUpdatesInFlight, updatesInFlight);
+      const call = updateCalls++;
       updates.push(structuredClone(body));
       await new Promise((resolve) => setTimeout(resolve, 1));
       updatesInFlight -= 1;
+      serverChunks = structuredClone(body.chunks ?? serverChunks);
+      if (call === options.lostUpdate) {
+        throw new ApiError(400, 'VALIDATION', 'Réponse perdue.');
+      }
       return entry;
     },
+    file: () =>
+      options.fileUnreachable
+        ? Promise.reject(new ApiError(0, 'NETWORK', 'Serveur injoignable.'))
+        : Promise.resolve({ id: FILE_ID, chunks: serverChunks } as unknown as FileDetail),
   } as unknown as Api;
 
   const client = {
@@ -84,6 +102,7 @@ function harness(options: FakeOptions) {
           throw new DiscordError('invalid-webhook', { status: 404, code: 10015 });
         }
         if (data.size > options.limit) {
+          options.onTooLarge?.();
           throw options.cutInsteadOf413 ? new DiscordError('network') : new DiscordError('payload-too-large', { status: 413 });
         }
         const id = String((nextId += 7n));
@@ -171,7 +190,40 @@ function harness(options: FakeOptions) {
     get progress() {
       return progress;
     },
+    get serverChunks() {
+      return serverChunks;
+    },
   };
+}
+
+/** Morceau dont la lecture attend un signal : il est encore en préparation quand on l'annule. */
+class GatedBlob extends Blob {
+  readonly #gate: Promise<void>;
+
+  constructor(part: Blob, gate: Promise<void>) {
+    super([part]);
+    this.#gate = gate;
+  }
+
+  override async arrayBuffer(): Promise<ArrayBuffer> {
+    await this.#gate;
+    return super.arrayBuffer();
+  }
+}
+
+/** Fichier dont seul le premier morceau se lit tout de suite ; les autres attendent `gate`. */
+class GatedFile extends File {
+  readonly #gate: Promise<void>;
+
+  constructor(data: Uint8Array<ArrayBuffer>, name: string, gate: Promise<void>) {
+    super([data], name);
+    this.#gate = gate;
+  }
+
+  override slice(start?: number, end?: number, type?: string): Blob {
+    const part = super.slice(start, end, type);
+    return start ? new GatedBlob(part, this.#gate) : part;
+  }
 }
 
 function randomFile(size: number, name = 'données.bin'): File {
@@ -295,6 +347,41 @@ describe('envoi : parallélisme et enregistrement', () => {
     await assert.rejects(fake.run(randomFile(10 * MIB)), (error) => error instanceof DiscordError && error.kind === 'invalid-webhook');
     const saved = new Set((fake.updates.at(-1)?.chunks ?? []).map((chunk) => chunk.messageId));
     assert.deepEqual([...fake.stored.keys()].filter((id) => !saved.has(id)), [], 'aucun morceau orphelin');
+  });
+
+  it('relit la liste du serveur après un enregistrement sans réponse et garde ce qu’il a enregistré', async () => {
+    const fake = harness({ limit: MIB, ceilingMib: 1, concurrency: 1, lostUpdate: 1 });
+    await assert.rejects(fake.run(randomFile(6 * MIB)), { message: 'Réponse perdue.' });
+    assert.ok(fake.serverChunks.length > 0);
+    for (const chunk of fake.serverChunks) {
+      assert.ok(fake.stored.has(chunk.messageId), `morceau ${chunk.messageId} enregistré et toujours sur Discord`);
+    }
+    const recorded = new Set(fake.serverChunks.map((chunk) => chunk.messageId));
+    assert.deepEqual([...fake.stored.keys()].filter((id) => !recorded.has(id)), [], 'aucun morceau orphelin');
+  });
+
+  it('ne supprime rien quand le serveur ne répond plus après un enregistrement sans réponse', async () => {
+    const fake = harness({ limit: MIB, ceilingMib: 1, concurrency: 1, lostUpdate: 1, fileUnreachable: true });
+    await assert.rejects(fake.run(randomFile(6 * MIB)), { message: 'Réponse perdue.' });
+    assert.deepEqual(fake.deleted, []);
+  });
+
+  it('redécoupe un morceau annulé avant même son envoi', async () => {
+    const opened = Promise.withResolvers<void>();
+    const fake = harness({
+      limit: 20 * MIB,
+      concurrency: 3,
+      learned: { chunkSize: 50 * MIB, probedAt: new Date().toISOString() },
+      onTooLarge: () => setTimeout(opened.resolve, 5),
+    });
+    const data = (await bytesOf(randomFile(120 * MIB))) as Uint8Array<ArrayBuffer>;
+    const file = new GatedFile(data, 'données.bin', opened.promise);
+    await fake.run(file);
+    assert.ok(fake.notes.some((note) => note?.includes('passage à 20 Mio')));
+    const final = fake.updates.at(-1);
+    assert.equal(final?.status, 'complete');
+    assertCovers(final?.chunks ?? [], file.size);
+    assert.deepEqual(await fake.rebuild(file.size), data);
   });
 
   it('s’arrête à l’annulation', async () => {

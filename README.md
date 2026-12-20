@@ -192,6 +192,10 @@ fichiers chiffrés sont **irrécupérables**. Perdre la base **et** toutes ses s
 **Où la mettre.** Dans `.env` (`DISBOX_MASTER_KEY`) ou dans un secret Docker (`DISBOX_MASTER_KEY_FILE`), hors
 du dossier de données, avec une copie dans un gestionnaire de mots de passe.
 
+Une clé fournie qui n'ouvre pas la base arrête le serveur sans rien modifier. Seule exception : une installation
+encore **vide** (aucun disque, aucun fichier), par exemple démarrée une première fois sans clé ; elle est mise de
+côté dans `backups/` et recréée avec la nouvelle clé (pratique avant une restauration).
+
 ```sh
 npm run key:status -w @disbox/server      # origine de la clé, clé active, algorithme (jamais la clé)
 DISBOX_NEW_MASTER_KEY=… npm run key:rotate -w @disbox/server   # changer de clé maîtresse
