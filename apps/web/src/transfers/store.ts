@@ -31,18 +31,27 @@ export type Task = (context: TaskContext) => Promise<string>;
 export type SettledListener = (transfer: Transfer) => void;
 
 const PROGRESS_INTERVAL_MS = 150;
+/** Petits fichiers envoyés en même temps (un seul morceau chacun). */
+export const MAX_PARALLEL_FILES = 3;
+
+export interface EnqueueOptions {
+  /** Tâche courte qui peut tourner à côté d'autres tâches parallèles (petit fichier). */
+  readonly parallel?: boolean;
+}
 
 /**
- * File des transferts. Les envois et suppressions passent un par un (ils partagent les
- * limites de débit du webhook) ; les téléchargements démarrent immédiatement.
+ * File des transferts. Les envois et suppressions passent dans l'ordre (ils partagent les limites
+ * de débit du webhook) : un gros fichier à la fois, ses morceaux en parallèle, ou jusqu'à
+ * `MAX_PARALLEL_FILES` petits fichiers ensemble. Les téléchargements démarrent immédiatement.
  */
 export class TransferStore {
   #items: readonly Transfer[] = [];
   readonly #listeners = new Set<() => void>();
   readonly #settled = new Set<SettledListener>();
   readonly #controllers = new Map<number, AbortController>();
-  readonly #queue: { id: number; task: Task }[] = [];
+  readonly #queue: { id: number; task: Task; parallel: boolean }[] = [];
   #exclusiveRunning = false;
+  #parallelRunning = 0;
   #nextId = 1;
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -57,7 +66,7 @@ export class TransferStore {
     return () => this.#settled.delete(listener);
   }
 
-  enqueue(kind: TransferKind, label: string, task: Task, fileId: number | null = null): number {
+  enqueue(kind: TransferKind, label: string, task: Task, fileId: number | null = null, options: EnqueueOptions = {}): number {
     const id = this.#nextId++;
     this.#items = [
       ...this.#items,
@@ -67,8 +76,8 @@ export class TransferStore {
     if (kind === 'download') {
       void this.#run(id, task);
     } else {
-      this.#queue.push({ id, task });
-      void this.#pump();
+      this.#queue.push({ id, task, parallel: options.parallel === true });
+      this.#pump();
     }
     return id;
   }
@@ -111,20 +120,34 @@ export class TransferStore {
     return this.#items.some((item) => item.status === 'running' || item.status === 'queued');
   }
 
-  async #pump(): Promise<void> {
-    if (this.#exclusiveRunning) {
+  #pump(): void {
+    for (;;) {
+      const head = this.#queue[0];
+      if (!head || this.#exclusiveRunning) {
+        return;
+      }
+      if (head.parallel) {
+        if (this.#parallelRunning >= MAX_PARALLEL_FILES) {
+          return;
+        }
+        this.#queue.shift();
+        this.#parallelRunning += 1;
+        void this.#run(head.id, head.task).finally(() => {
+          this.#parallelRunning -= 1;
+          this.#pump();
+        });
+        continue;
+      }
+      if (this.#parallelRunning > 0) {
+        return;
+      }
+      this.#queue.shift();
+      this.#exclusiveRunning = true;
+      void this.#run(head.id, head.task).finally(() => {
+        this.#exclusiveRunning = false;
+        this.#pump();
+      });
       return;
-    }
-    const next = this.#queue.shift();
-    if (!next) {
-      return;
-    }
-    this.#exclusiveRunning = true;
-    try {
-      await this.#run(next.id, next.task);
-    } finally {
-      this.#exclusiveRunning = false;
-      void this.#pump();
     }
   }
 

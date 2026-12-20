@@ -13,6 +13,8 @@ import type { Api } from '../src/api.ts';
 import { downloadToHandle } from '../src/transfers/download.ts';
 import { fromFileList, safeName } from '../src/transfers/plan.ts';
 import { TransferStore, type TaskContext, type Transfer } from '../src/transfers/store.ts';
+import { UploadSlots } from '../src/transfers/slots.ts';
+import { TierSession } from '../src/transfers/tiers.ts';
 import { uploadFile, type UploadDeps } from '../src/transfers/upload.ts';
 
 function deferred() {
@@ -26,6 +28,7 @@ function uploadHarness(send: (index: number) => Promise<DiscordMessage>) {
   let sent = 0;
   const api = {
     createFile: () => Promise.resolve(entry),
+    fileKey: () => Promise.resolve(null),
     updateFile: () => {
       calls.updates += 1;
       return Promise.resolve(entry);
@@ -43,8 +46,8 @@ function uploadHarness(send: (index: number) => Promise<DiscordMessage>) {
     api,
     driveId: 'disque',
     client: () => Promise.resolve(client),
-    chunkSize: () => MIB,
-    learnChunkSize: () => Promise.resolve(),
+    tiers: new TierSession({ learned: { chunkSize: null, probedAt: null }, ceilingMib: 1, reprobeDays: 30, remember: () => Promise.resolve() }),
+    slots: new UploadSlots(() => 1),
   };
   const context: TaskContext = { signal: new AbortController().signal, progress() {}, note() {}, bindFile() {} };
   const file = new File([new Uint8Array(2 * MIB + 10)], 'archive.bin');
@@ -82,6 +85,34 @@ describe('file des transferts', () => {
       ['a', 'done', 'a ok'],
       ['b', 'done', 'b ok'],
     ]);
+  });
+
+  it('envoie jusqu’à trois petits fichiers ensemble, un gros fichier seul', async () => {
+    const store = new TransferStore();
+    const gates = Array.from({ length: 5 }, deferred);
+    const log: string[] = [];
+    const task = (name: string, gate: { promise: Promise<void> }) => async () => {
+      log.push(`${name}:début`);
+      await gate.promise;
+      return name;
+    };
+    for (const [index, name] of ['p1', 'p2', 'p3', 'p4'].entries()) {
+      store.enqueue('upload', name, task(name, gates[index] ?? deferred()), null, { parallel: true });
+    }
+    store.enqueue('upload', 'gros', task('gros', gates[4] ?? deferred()));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(log, ['p1:début', 'p2:début', 'p3:début']);
+    gates[0]?.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(log, ['p1:début', 'p2:début', 'p3:début', 'p4:début']);
+    gates[1]?.resolve();
+    gates[2]?.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(log.length, 4, 'le gros fichier attend la fin des petits');
+    gates[3]?.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(log.at(-1), 'gros:début');
+    gates[4]?.resolve();
   });
 
   it('lance les téléchargements sans attendre la file', async () => {
@@ -163,7 +194,7 @@ describe('envoi d’un fichier', () => {
 
   it('garde l’envoi interrompu dès qu’un morceau est enregistré', async () => {
     const harness = uploadHarness((index) =>
-      index === 0 ? Promise.resolve(chunkMessage('m0', MIB)) : Promise.reject(new Error('Connexion perdue.')),
+      index === 0 ? Promise.resolve(chunkMessage('m0', MIB - 64 * 1024)) : Promise.reject(new Error('Connexion perdue.')),
     );
     await assert.rejects(harness.run(), { message: 'Connexion perdue.' });
     assert.equal(harness.calls.updates, 1);

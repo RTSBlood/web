@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DiscordWebhookClient,
+  chunkPayloadSize,
   nextAvailableName,
   parseWebhookUrl,
   type DriveSummary,
@@ -20,7 +21,7 @@ import { SettingsDialog } from '../components/SettingsDialog.tsx';
 import { Spinner } from '../components/Spinner.tsx';
 import { countLabel, formatDuration } from '../lib/format.ts';
 import { pushFolder, readFolderFromUrl, replaceFolder } from '../lib/navigation.ts';
-import { readDownloadMode } from '../lib/storage.ts';
+import { readDownloadMode, readUploadConcurrency } from '../lib/storage.ts';
 import {
   ancestorsOf,
   buildTree,
@@ -35,6 +36,8 @@ import {
 import { canSaveWithPicker, downloadToHandle, pickSaveTarget, startBrowserDownload } from '../transfers/download.ts';
 import { fromDataTransfer, fromFileList, planUploads, type PickedFile } from '../transfers/plan.ts';
 import { removeEntries } from '../transfers/remove.ts';
+import { UploadSlots } from '../transfers/slots.ts';
+import { TierSession } from '../transfers/tiers.ts';
 import { uploadFile, type UploadDeps } from '../transfers/upload.ts';
 
 type DialogState =
@@ -103,11 +106,21 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const resumeInput = useRef<HTMLInputElement>(null);
   const resumeTarget = useRef<FileEntry | null>(null);
   const clientRef = useRef<Promise<DiscordWebhookClient> | null>(null);
-  const chunkSizeRef = useRef(drive.chunkSize ?? config.defaultChunkSize);
-
+  // Une session de paliers et des créneaux d'envoi par disque (la page est remontée à chaque disque).
+  const [tiers] = useState(
+    () =>
+      new TierSession({
+        learned: { chunkSize: drive.chunkSize, probedAt: drive.chunkProbedAt },
+        ceilingMib: config.chunkCeilingMib,
+        reprobeDays: config.chunkReprobeDays,
+      }),
+  );
   useEffect(() => {
-    chunkSizeRef.current = drive.chunkSize ?? config.defaultChunkSize;
-  }, [drive.chunkSize, config.defaultChunkSize]);
+    tiers.setRemember(async (learned) => {
+      onDriveChanged(await api.updateDrive(drive.id, { chunkSize: learned.chunkSize, chunkProbed: learned.probedAt !== null }));
+    });
+  }, [tiers, drive.id, onDriveChanged]);
+  const [slots] = useState(() => new UploadSlots(readUploadConcurrency));
 
   useEffect(() => {
     clientRef.current = null;
@@ -230,21 +243,8 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   );
 
   const uploadDeps = useMemo<UploadDeps>(
-    () => ({
-      api,
-      driveId: drive.id,
-      client: getClient,
-      chunkSize: () => chunkSizeRef.current,
-      learnChunkSize: async (size) => {
-        chunkSizeRef.current = size;
-        try {
-          onDriveChanged(await api.updateDrive(drive.id, { chunkSize: size }));
-        } catch {
-          // La taille réduite reste appliquée pour cette session.
-        }
-      },
-    }),
-    [drive.id, getClient, onDriveChanged],
+    () => ({ api, driveId: drive.id, client: getClient, tiers, slots }),
+    [drive.id, getClient, tiers, slots],
   );
 
   const startUploads = useCallback(
@@ -256,17 +256,25 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
         const plans = await planUploads(api, drive.id, tree, currentFolderId, picked);
         await reload();
         for (const plan of plans) {
-          store.enqueue('upload', `« ${plan.name} »`, async (context) => {
-            await uploadFile(uploadDeps, plan.file, plan, context);
-            return `« ${plan.name} » a été envoyé.`;
-          });
+          // Un fichier qui tient en un morceau peut partir à côté d'autres petits fichiers.
+          const parallel = plan.file.size <= chunkPayloadSize(tiers.safeTier);
+          store.enqueue(
+            'upload',
+            `« ${plan.name} »`,
+            async (context) => {
+              await uploadFile(uploadDeps, plan.file, plan, context);
+              return `« ${plan.name} » a été envoyé.`;
+            },
+            null,
+            { parallel },
+          );
         }
       } catch (error) {
         notify(errorMessage(error), 'error');
         await reload();
       }
     },
-    [drive.id, tree, currentFolderId, reload, store, uploadDeps, notify],
+    [drive.id, tree, currentFolderId, reload, store, uploadDeps, notify, tiers],
   );
 
   const actions = useMemo<RowActions>(
@@ -636,13 +644,14 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
       {dialog?.kind === 'settings' && (
         <SettingsDialog
           drive={drive}
-          defaultChunkSize={config.defaultChunkSize}
+          config={config}
           version={config.version}
           onRenameDrive={async (name) => onDriveChanged(await api.updateDrive(drive.id, { name }))}
-          onResetChunkSize={async () => {
+          onRedetectChunkSize={async () => {
             onDriveChanged(await api.updateDrive(drive.id, { chunkSize: null }));
-            chunkSizeRef.current = config.defaultChunkSize;
+            tiers.reset({ chunkSize: null, probedAt: null });
           }}
+          onEncryptContentChange={async (encryptContent) => onDriveChanged(await api.updateDrive(drive.id, { encryptContent }))}
           onAddDrive={onAddDrive}
           onRemoveDrive={() => setDialog({ kind: 'remove-drive' })}
           onClose={() => setDialog((current) => (current?.kind === 'settings' ? null : current))}

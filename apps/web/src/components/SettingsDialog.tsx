@@ -1,8 +1,15 @@
 import { useRef, useState } from 'react';
-import type { DriveSummary } from '@disbox/shared';
+import type { DriveSummary, ServerConfig } from '@disbox/shared';
 import { errorMessage } from '../api.ts';
-import { formatBytes } from '../lib/format.ts';
-import { readDownloadMode, writeDownloadMode, type DownloadMode } from '../lib/storage.ts';
+import { formatBytes, formatDate } from '../lib/format.ts';
+import {
+  UPLOAD_CONCURRENCY_CHOICES,
+  readDownloadMode,
+  readUploadConcurrency,
+  writeDownloadMode,
+  writeUploadConcurrency,
+  type DownloadMode,
+} from '../lib/storage.ts';
 import { applyThemePreference, readThemePreference, useSystemScheme, type ThemePreference } from '../lib/theme.ts';
 import { canSaveWithPicker } from '../transfers/download.ts';
 import { Modal } from './Modal.tsx';
@@ -10,17 +17,20 @@ import { TextField, useField } from './TextField.tsx';
 
 interface SettingsDialogProps {
   readonly drive: DriveSummary;
-  readonly defaultChunkSize: number;
+  readonly config: ServerConfig;
   readonly version: string;
   readonly onRenameDrive: (name: string) => Promise<void>;
-  readonly onResetChunkSize: () => Promise<void>;
+  readonly onRedetectChunkSize: () => Promise<void>;
+  readonly onEncryptContentChange: (encrypt: boolean) => Promise<void>;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
   readonly onClose: () => void;
 }
 
 export function SettingsDialog(props: SettingsDialogProps) {
-  const { drive, defaultChunkSize } = props;
+  const { drive, config } = props;
+  const [concurrency, setConcurrency] = useState(readUploadConcurrency);
+  const [encrypting, setEncrypting] = useState(false);
   const systemScheme = useSystemScheme();
   const [theme, setTheme] = useState<ThemePreference>(readThemePreference);
   const [downloadMode, setDownloadMode] = useState<DownloadMode>(readDownloadMode);
@@ -89,6 +99,32 @@ export function SettingsDialog(props: SettingsDialogProps) {
             </label>
           </fieldset>
 
+          <fieldset>
+            <legend>Envois</legend>
+            <label className="field-inline" htmlFor="upload-concurrency">
+              Envois simultanés
+              <select
+                id="upload-concurrency"
+                value={concurrency}
+                aria-describedby="upload-concurrency-hint"
+                onChange={(event) => {
+                  const value = Number(event.target.value);
+                  setConcurrency(value);
+                  writeUploadConcurrency(value);
+                }}
+              >
+                {UPLOAD_CONCURRENCY_CHOICES.map((value) => (
+                  <option key={value} value={value}>
+                    {value}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p id="upload-concurrency-hint" className="choice-hint">
+              Morceaux envoyés en même temps (au plus 256 Mio en mémoire). Baissez si votre connexion sature.
+            </p>
+          </fieldset>
+
           <section aria-labelledby="settings-drive">
             <h2 id="settings-drive">Ce disque</h2>
             <form
@@ -111,23 +147,50 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </button>
             </form>
             <p>
-              Taille des morceaux envoyés à Discord : <strong>{formatBytes(drive.chunkSize ?? defaultChunkSize)}</strong>
-              {drive.chunkSize === null ? ' (valeur par défaut du serveur).' : ', réduite automatiquement après un refus de Discord.'}
+              Taille des morceaux : <strong>{drive.chunkSize === null ? 'à détecter' : formatBytes(drive.chunkSize)}</strong>
+              {drive.chunkSize === null
+                ? ` — le prochain envoi part de 20 Mio et monte jusqu’à ${config.chunkCeilingMib} Mio tant que Discord accepte.`
+                : drive.chunkProbedAt === null
+                  ? ' — la détection se poursuivra au prochain envoi.'
+                  : ` (détectée le ${formatDate(drive.chunkProbedAt)}).`}
+              {config.chunkMode === 'fixed' && ` Plafond fixé sur le serveur : ${config.chunkCeilingMib} Mio.`}
             </p>
-            {drive.chunkSize !== null && (
-              <button
-                type="button"
-                className="button"
-                onClick={() => {
+            <button
+              type="button"
+              className="button"
+              onClick={() => {
+                props
+                  .onRedetectChunkSize()
+                  .then(() => setMessage('La taille des morceaux sera redétectée au prochain envoi.'))
+                  .catch((error: unknown) => setMessage(errorMessage(error)));
+              }}
+            >
+              Redétecter
+            </button>
+            <label className="choice">
+              <input
+                type="checkbox"
+                checked={drive.encryptContent}
+                disabled={encrypting}
+                aria-describedby="encrypt-content-hint"
+                onChange={(event) => {
+                  const value = event.target.checked;
+                  setEncrypting(true);
                   props
-                    .onResetChunkSize()
-                    .then(() => setMessage('Taille des morceaux rétablie.'))
-                    .catch((error: unknown) => setMessage(errorMessage(error)));
+                    .onEncryptContentChange(value)
+                    .then(() => setMessage(value ? 'Les nouveaux fichiers seront chiffrés.' : 'Les nouveaux fichiers seront envoyés en clair.'))
+                    .catch((error: unknown) => setMessage(errorMessage(error)))
+                    .finally(() => setEncrypting(false));
                 }}
-              >
-                Rétablir la taille par défaut
-              </button>
-            )}
+              />
+              <span>
+                Chiffrer les nouveaux fichiers
+                <span id="encrypt-content-hint" className="choice-hint">
+                  Le contenu est chiffré dans votre navigateur avant d’arriver sur Discord. Les fichiers déjà envoyés restent
+                  lisibles tels quels. Sans la base et sa clé maîtresse, les fichiers chiffrés sont irrécupérables.
+                </span>
+              </span>
+            </label>
             <div className="settings-actions">
               <button
                 type="button"

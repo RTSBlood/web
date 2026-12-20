@@ -457,6 +457,18 @@
     font-size: 0.9rem;
   }
 
+  .field-inline {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+
+    & select {
+      inline-size: auto;
+      min-inline-size: 5rem;
+    }
+  }
+
   .form-actions,
   .modal-actions,
   .settings-actions {

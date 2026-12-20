@@ -86,6 +86,9 @@ export const api = {
   updateFile: async (driveId: string, id: number, body: UpdateFileBody) =>
     (await request<{ file: FileEntry }>('PATCH', filePath(driveId, id), body)).file,
   deleteFile: (driveId: string, id: number) => request<void>('DELETE', filePath(driveId, id)),
+  /** Clé du contenu (base64url) d'un fichier chiffré, `null` pour un fichier en clair. */
+  fileKey: async (driveId: string, id: number) =>
+    (await request<{ key: string | null }>('GET', `${filePath(driveId, id)}/key`)).key,
 
   downloadUrl: (driveId: string, id: number) => `/api${filePath(driveId, id)}/download`,
 };

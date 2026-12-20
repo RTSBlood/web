@@ -39,3 +39,17 @@ export function readLastDrive(): string | null {
 export function writeLastDrive(driveId: string): void {
   writeSetting(DRIVE_KEY, driveId);
 }
+
+const CONCURRENCY_KEY = 'disbox:upload-concurrency';
+export const UPLOAD_CONCURRENCY_CHOICES = [1, 2, 3, 4] as const;
+export const DEFAULT_UPLOAD_CONCURRENCY = 3;
+
+/** Réglage « Envois simultanés » : nombre maximal de morceaux envoyés en même temps. */
+export function readUploadConcurrency(): number {
+  const value = Number(readSetting(CONCURRENCY_KEY));
+  return Number.isInteger(value) && value >= 1 && value <= 4 ? value : DEFAULT_UPLOAD_CONCURRENCY;
+}
+
+export function writeUploadConcurrency(value: number): void {
+  writeSetting(CONCURRENCY_KEY, value === DEFAULT_UPLOAD_CONCURRENCY ? null : String(value));
+}
