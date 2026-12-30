@@ -33,6 +33,11 @@ export function encryptedFixtureFile(dirs: string[]): { dir: string; path: strin
   return { dir, path };
 }
 
+/** Sauvegarde de cette base au format 1, telle que Disbox 3.0.0 l'envoyait sur Discord. */
+export function oldFormatBackup(): Buffer {
+  return Buffer.from(readFileSync(new URL('v8-backup.txt', FIXTURES), 'utf8'), 'base64');
+}
+
 async function apiJson<T>(server: TestServer, path: string): Promise<T> {
   const response = await server.request(path);
   assert.equal(response.status, 200, `${path} : ${await response.clone().text()}`);

@@ -245,6 +245,7 @@ export function createApp({
   };
   const backups = new BackupService({
     db,
+    cipher,
     dataDir: config.dataDir,
     logger,
     clientFor: safeClientFor,

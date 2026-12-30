@@ -790,7 +790,8 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
       options.onRewriteFailed?.(error instanceof Error ? error.message : String(error));
     }
   }
-  cipher = created ?? provider.cipherFor(db);
+  // Une migration a pu compléter un trousseau existant : il est relu une fois sous sa forme définitive.
+  cipher = report && keyringExists ? provider.cipherFor(db) : (created ?? provider.cipherFor(db));
   if (options.onPlainValues && isEncryptedSchema(schemaVersion(db))) {
     const plain = findPlainValues(db).length;
     if (plain > 0) {

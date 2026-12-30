@@ -6,13 +6,15 @@
 //
 // Usage : node scripts/generate-migration-fixtures.mjs [--repo=<copie de la v2>] [--repo-v3=<copie de la 3.0.0>] [--out=<dossier>]
 //   --repo     écrit legacy-disbox.sql et v2-plain.sql ;
-//   --repo-v3  écrit v8-encrypted.sql (base chiffrée au schéma 8) et v8-encrypted.json (son contenu en clair).
+//   --repo-v3  écrit v8-encrypted.sql (base chiffrée au schéma 8), v8-encrypted.json (son contenu en clair) et
+//              v8-backup.txt (sauvegarde DBXB de cette base, au format 1, en base64).
 // Chaque copie doit contenir node_modules. La base au schéma 8 contient des clés et des nonces aléatoires :
 // elle change à chaque génération, toujours avec la même clé maîtresse de test.
 //
 // Tous les webhooks et toutes les clés utilisés ici sont factices.
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -382,6 +384,20 @@ async function buildV8(repo) {
   };
 }
 
+/** Sauvegarde de la base telle que la 3.0.0 l'envoie sur Discord (format DBXB 1). */
+async function backupV8(repo, db) {
+  const { backupRecipient, encryptBackup, exportKeyring } = await load(repo, 'crypto/backup-format.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'disbox-fixture-'));
+  try {
+    const copy = join(dir, 'instantane.db');
+    db.prepare('VACUUM INTO ?').run(copy);
+    const meta = { app: '3.0.0', schema: 8, createdAt: clock() };
+    return encryptBackup(readFileSync(copy), meta, backupRecipient(db), exportKeyring(db));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // --- Export SQL -------------------------------------------------------------------------------------
 
 function literal(value) {
@@ -441,6 +457,8 @@ if (args['repo-v3']) {
   const { db, expected } = await buildV8(args['repo-v3']);
   writeFileSync(join(out, 'v8-encrypted.sql'), dump(db, 'Base Disbox 3.0.0 chiffrée, schéma 8 (code du commit 1325587), clé maîtresse de test'));
   writeFileSync(join(out, 'v8-encrypted.json'), `${JSON.stringify(expected, null, 2)}\n`);
+  const backup = await backupV8(args['repo-v3'], db);
+  writeFileSync(join(out, 'v8-backup.txt'), `${backup.toString('base64').replace(/.{1,120}/g, '$&\n').trimEnd()}\n`);
   db.close();
 }
 

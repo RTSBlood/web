@@ -10,6 +10,9 @@
  * Chaque ligne est authentifiée : l'empreinte de tous ses autres champs (état, algorithme, clé publique,
  * clé de données enveloppée…) est scellée avec ses clés privées, donc sous la clé maîtresse. La preuve suit la ligne
  * partout : changement de clé maîtresse, export dans l'en-tête des sauvegardes.
+ *
+ * Avec elles est scellé un secret d'origine, propre à la ligne : il entre dans la clé des sauvegardes, qui ne
+ * peuvent donc être faites que par une installation ayant la clé maîtresse.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -42,7 +45,8 @@ CREATE TABLE IF NOT EXISTS keyring (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS keyring_single_active ON keyring (status) WHERE status = 'active';`;
 
-interface KeyringRow {
+/** Ligne du trousseau, telle qu'elle est en base et dans l'en-tête des sauvegardes. */
+export interface KeyringRow {
   readonly id: string;
   readonly status: 'active' | 'retired';
   readonly kem: string;
@@ -66,6 +70,8 @@ export interface UnlockedKey extends KeyEntry {
   readonly privateKey: HybridKeyPair;
   /** La ligne porte la preuve de son intégrité. */
   readonly bound: boolean;
+  /** Secret d'origine des sauvegardes ; `null` avant le schéma 9. À ne jamais journaliser. */
+  readonly originSecret: Buffer | null;
   /** Clé de données : 32 octets, à ne jamais journaliser. */
   readonly dek: Buffer;
 }
@@ -84,12 +90,14 @@ export const FIRST_KEYRING_SCHEMA = 3;
  * Format attendu des lignes : `bound` (preuve obligatoire), `unbound` (base d'avant le schéma 9) ou
  * `any` (trousseau en cours de création, dans la transaction de migration).
  */
-type KeyringFormat = 'bound' | 'unbound' | 'any';
+export type KeyringFormat = 'bound' | 'unbound' | 'any';
 
 /** Contenu scellé par la clé dérivée de la clé maîtresse. */
 interface SealedKeys extends SerializedKeyPair {
   /** Empreinte des autres champs de la ligne ; absente avant le schéma 9. */
   readonly row?: string;
+  /** Secret d'origine des sauvegardes (32 octets, base64url) ; absent avant le schéma 9. */
+  readonly origin?: string;
 }
 
 const privateAad = (id: string): string => `disbox/v3/keyring/${id}`;
@@ -122,9 +130,15 @@ function rowDigest(row: Omit<KeyringRow, 'private_key_enc'>): string {
   return createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('base64url');
 }
 
-/** Scelle les clés privées, avec l'empreinte de la ligne telle qu'elle sera enregistrée. */
-function sealPrivateKey(kek: Buffer, row: Omit<KeyringRow, 'private_key_enc'>, privateKey: HybridKeyPair, bound: boolean): string {
-  const content: SealedKeys = { ...exportPrivateKey(privateKey), ...(bound ? { row: rowDigest(row) } : {}) };
+/**
+ * Scelle les clés privées, avec l'empreinte de la ligne telle qu'elle sera enregistrée et le secret
+ * d'origine des sauvegardes. Sans secret d'origine : format d'avant le schéma 9, gardé tel quel.
+ */
+function sealPrivateKey(kek: Buffer, row: Omit<KeyringRow, 'private_key_enc'>, privateKey: HybridKeyPair, originSecret: Buffer | null): string {
+  const content: SealedKeys = {
+    ...exportPrivateKey(privateKey),
+    ...(originSecret ? { row: rowDigest(row), origin: originSecret.toString('base64url') } : {}),
+  };
   return seal(kek, Buffer.from(JSON.stringify(content), 'utf8'), privateAad(row.id)).toString('base64url');
 }
 
@@ -175,7 +189,7 @@ function parseEntry(row: KeyringRow): KeyEntry {
   };
 }
 
-/** Clé publique active : suffit pour chiffrer une sauvegarde, sans clé maîtresse. */
+/** Clé active, sans la déverrouiller : état du trousseau. */
 export function activeKeyEntry(db: DatabaseSync): KeyEntry | null {
   if (!keyringTableExists(db)) {
     return null;
@@ -210,13 +224,14 @@ export function createKeyEntry(db: DatabaseSync, secret: Buffer, options: Create
     const rows = readRows(db);
     const retire = db.prepare("UPDATE keyring SET status = 'retired', private_key_enc = ? WHERE id = ?");
     for (const row of rows) {
-      const { privateKey, bound } = unlockRow(row, kekFor, 'any');
-      retire.run(sealPrivateKey(kekFor(row.kdf, row.id), { ...row, status: 'retired' }, privateKey, bound), row.id);
+      const { privateKey, originSecret } = unlockRow(row, kekFor, 'any');
+      retire.run(sealPrivateKey(kekFor(row.kdf, row.id), { ...row, status: 'retired' }, privateKey, originSecret), row.id);
     }
     const id = `k${rows.length + 1}`;
     const kdf = newKdfParams(options.kdf ?? DEFAULT_KDF);
     const { publicKey, privateKey } = generateHybridKeyPair();
     const dek = randomBytes(32);
+    const originSecret = randomBytes(32);
     const row: Omit<KeyringRow, 'private_key_enc'> = {
       id,
       status: 'active',
@@ -229,8 +244,8 @@ export function createKeyEntry(db: DatabaseSync, secret: Buffer, options: Create
     db.prepare(
       `INSERT INTO keyring (id, status, kem, kdf, public_key, private_key_enc, dek_wrapped, created_at)
        VALUES (:id, :status, :kem, :kdf, :public_key, :private_key_enc, :dek_wrapped, :created_at)`,
-    ).run({ ...row, private_key_enc: sealPrivateKey(kekFor(row.kdf, id), row, privateKey, true) });
-    return { id, status: 'active', kem: HYBRID_KEM, kdf, publicKey, privateKey, bound: true, dek, createdAt: options.now };
+    ).run({ ...row, private_key_enc: sealPrivateKey(kekFor(row.kdf, id), row, privateKey, originSecret) });
+    return { id, status: 'active', kem: HYBRID_KEM, kdf, publicKey, privateKey, bound: true, originSecret, dek, createdAt: options.now };
   });
 }
 
@@ -267,6 +282,7 @@ function unlockRow(row: KeyringRow, kekFor: (kdf: string, id: string) => Buffer,
     );
   }
   const entry = parseEntry(row);
+  const originSecret = sealed.origin === undefined ? null : Buffer.from(sealed.origin, 'base64url');
   const privateKey = importPrivateKey(sealed);
   let dek: Buffer;
   try {
@@ -274,7 +290,12 @@ function unlockRow(row: KeyringRow, kekFor: (kdf: string, id: string) => Buffer,
   } catch (error) {
     throw new MasterKeyError(`Trousseau altéré : la clé de données ${row.id} est illisible.`, { cause: error });
   }
-  return { ...entry, privateKey, bound, dek };
+  return { ...entry, privateKey, bound, originSecret, dek };
+}
+
+/** Ouvre une ligne du trousseau exportée dans l'en-tête d'une sauvegarde. */
+export function unlockExportedKey(row: KeyringRow, secret: Buffer, format: KeyringFormat): UnlockedKey {
+  return withKeks(secret, (kekFor) => unlockRow(row, kekFor, format));
 }
 
 /** Déverrouille toutes les clés du trousseau ; `MasterKeyError` si la clé maîtresse est incorrecte ou le trousseau altéré. */
@@ -289,8 +310,8 @@ export function unlockKeyring(db: DatabaseSync, secret: Buffer): UnlockedKeyring
 }
 
 /**
- * Migration vers le schéma 9 : ajoute à chaque ligne la preuve de son intégrité, dans la transaction en
- * cours, puis relit le trousseau. Renvoie le nombre de lignes complétées.
+ * Migration vers le schéma 9 : ajoute à chaque ligne la preuve de son intégrité et son secret d'origine,
+ * dans la transaction en cours, puis relit le trousseau. Renvoie le nombre de lignes complétées.
  */
 export function bindKeyring(db: DatabaseSync, secret: Buffer): number {
   const format = expectedFormat(db);
@@ -300,7 +321,7 @@ export function bindKeyring(db: DatabaseSync, secret: Buffer): number {
     for (const row of readRows(db)) {
       const { privateKey, bound } = unlockRow(row, kekFor, format);
       if (!bound) {
-        update.run(sealPrivateKey(kekFor(row.kdf, row.id), row, privateKey, true), row.id);
+        update.run(sealPrivateKey(kekFor(row.kdf, row.id), row, privateKey, randomBytes(32)), row.id);
         completed += 1;
       }
     }
@@ -330,7 +351,7 @@ export function rewrapKeyring(
       for (const row of readRows(db)) {
         const key = keys.get(row.id);
         if (key) {
-          update.run(kdf, sealPrivateKey(kekFor(kdf, row.id), { ...row, kdf }, key.privateKey, key.bound), row.id);
+          update.run(kdf, sealPrivateKey(kekFor(kdf, row.id), { ...row, kdf }, key.privateKey, key.originSecret), row.id);
         }
       }
     });

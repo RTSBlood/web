@@ -31,7 +31,7 @@ export class MasterKeyring implements KeyProvider {
     if (!hasKeyring(db)) {
       // Appelé dans la transaction de migration : si elle échoue, le trousseau disparaît avec elle.
       const created = createKeyEntry(db, this.#secret, { now: this.#now(), kdf: this.#kdf });
-      return new FieldCipher(new Map([[created.id, created.dek]]), created.id);
+      return FieldCipher.fromKeyring({ active: created, keys: new Map([[created.id, created]]) });
     }
     return FieldCipher.fromKeyring(unlockKeyring(db, this.#secret));
   }

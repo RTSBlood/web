@@ -5,8 +5,13 @@
  *
  * L'en-tête (en clair, mais authentifié : son SHA-256 entre dans la donnée associée de chaque segment)
  * porte la version de l'application et du schéma, la date, l'identifiant de clé, le KEM, la clé X25519
- * éphémère et le chiffré ML-KEM, les paramètres Argon2id et l'export du trousseau (clés privées toujours
- * enveloppées par la clé dérivée de la clé maîtresse).
+ * éphémère, le chiffré ML-KEM et l'export du trousseau (clés privées toujours enveloppées par la clé dérivée
+ * de la clé maîtresse, avec la preuve d'intégrité de chaque ligne).
+ *
+ * Clé de la charge utile = HKDF-SHA-256(secret hybride ‖ secret d'origine). Le secret d'origine est scellé
+ * dans le trousseau, avec les clés privées : seule une installation qui a la clé maîtresse peut faire une
+ * sauvegarde lisible. Le format 1 (Disbox 3.0) n'a pas ce secret, son origine ne peut pas être vérifiée : il
+ * n'est lu que sur demande explicite.
  *
  * Charge utile : base compressée (zstd), en segments de 1 Mio chiffrés en AES-256-GCM ; nonce = préfixe
  * aléatoire de 8 octets ‖ compteur u32 ; donnée associée = SHA-256(en-tête) ‖ indicateur « dernier
@@ -15,34 +20,16 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import type { DatabaseSync } from 'node:sqlite';
-import { open } from './aead.ts';
-import {
-  hybridDecapsulate,
-  hybridEncapsulate,
-  importPrivateKey,
-  importPublicKey,
-  type HybridKeyPair,
-  type SerializedKeyPair,
-} from './hybrid-kem.ts';
-import { activeKeyEntry, type KeyEntry } from './keyring.ts';
-import { MasterKeyError, deriveKek, isKdfParams, type KdfParams } from './master-key.ts';
+import type { BackupIdentity } from './envelope.ts';
+import { hybridDecapsulate, hybridEncapsulate } from './hybrid-kem.ts';
+import { unlockExportedKey, type KeyringRow, type UnlockedKey } from './keyring.ts';
+import { MasterKeyError, WrongMasterKeyError } from './master-key.ts';
 
 const MAGIC = Buffer.from('DBXB', 'ascii');
-const VERSION = 1;
+const OLD_VERSION = 1;
+export const BACKUP_VERSION = 2;
 export const SEGMENT_SIZE = 1024 * 1024;
 const TAG_LENGTH = 16;
-
-/** Ligne du trousseau telle qu'elle est exportée dans l'en-tête. */
-export interface KeyringExport {
-  readonly id: string;
-  readonly status: string;
-  readonly kem: string;
-  readonly kdf: string;
-  readonly public_key: string;
-  readonly private_key_enc: string;
-  readonly dek_wrapped: string;
-  readonly created_at: string;
-}
 
 export interface BackupHeader {
   readonly format: 'DBXB';
@@ -56,8 +43,7 @@ export interface BackupHeader {
   readonly ephemeral: string;
   /** Chiffré ML-KEM-768 (base64url). */
   readonly mlkemCiphertext: string;
-  readonly kdf: KdfParams;
-  readonly keyring: readonly KeyringExport[];
+  readonly keyring: readonly KeyringRow[];
   readonly compression: 'zstd';
   readonly segmentSize: number;
   /** Préfixe des nonces (8 octets, base64url). */
@@ -71,8 +57,19 @@ export class BackupFormatError extends Error {
   }
 }
 
-function backupKey(sharedSecret: Buffer): Buffer {
-  return Buffer.from(hkdfSync('sha256', sharedSecret, Buffer.alloc(0), 'disbox/v3/backup', 32));
+/** Sauvegarde au format 1 : lisible, mais son origine ne peut pas être vérifiée. */
+export class OldBackupFormatError extends BackupFormatError {
+  constructor() {
+    super('Cette sauvegarde est à l’ancien format (Disbox 3.0) : son origine ne peut pas être vérifiée.');
+    this.name = 'OldBackupFormatError';
+  }
+}
+
+/** Clé de la charge utile ; sans secret d'origine pour le format 1. */
+function backupKey(sharedSecret: Buffer, originSecret: Buffer | null): Buffer {
+  return originSecret
+    ? Buffer.from(hkdfSync('sha256', Buffer.concat([sharedSecret, originSecret]), Buffer.alloc(0), 'disbox/v3/backup/2', 32))
+    : Buffer.from(hkdfSync('sha256', sharedSecret, Buffer.alloc(0), 'disbox/v3/backup', 32));
 }
 
 function segmentNonce(prefix: Buffer, counter: number): Buffer {
@@ -86,8 +83,8 @@ function segmentAad(headerHash: Buffer, last: boolean): Buffer {
   return Buffer.concat([headerHash, Buffer.from([last ? 1 : 0])]);
 }
 
-export function exportKeyring(db: DatabaseSync): KeyringExport[] {
-  return db.prepare('SELECT * FROM keyring ORDER BY id').all() as unknown as KeyringExport[];
+export function exportKeyring(db: DatabaseSync): KeyringRow[] {
+  return db.prepare('SELECT * FROM keyring ORDER BY id').all() as unknown as KeyringRow[];
 }
 
 export interface BackupMeta {
@@ -96,21 +93,20 @@ export interface BackupMeta {
   readonly createdAt: string;
 }
 
-/** Chiffre une base (octets du fichier SQLite) vers la clé publique active du trousseau. */
-export function encryptBackup(database: Buffer, meta: BackupMeta, entry: KeyEntry, keyring: readonly KeyringExport[]): Buffer {
-  const { sharedSecret, encapsulation } = hybridEncapsulate(entry.publicKey);
+/** Chiffre une base (octets du fichier SQLite) vers la clé active du trousseau, avec son secret d'origine. */
+export function encryptBackup(database: Buffer, meta: BackupMeta, identity: BackupIdentity, keyring: readonly KeyringRow[]): Buffer {
+  const { sharedSecret, encapsulation } = hybridEncapsulate(identity.publicKey);
   const noncePrefix = randomBytes(8);
   const header: BackupHeader = {
     format: 'DBXB',
-    version: VERSION,
+    version: BACKUP_VERSION,
     app: meta.app,
     schema: meta.schema,
     createdAt: meta.createdAt,
-    keyId: entry.id,
-    kem: entry.kem,
+    keyId: identity.id,
+    kem: identity.kem,
     ephemeral: encapsulation.subarray(0, 32).toString('base64url'),
     mlkemCiphertext: encapsulation.subarray(32).toString('base64url'),
-    kdf: entry.kdf,
     keyring,
     compression: 'zstd',
     segmentSize: SEGMENT_SIZE,
@@ -118,12 +114,12 @@ export function encryptBackup(database: Buffer, meta: BackupMeta, entry: KeyEntr
   };
   const headerBytes = Buffer.from(JSON.stringify(header), 'utf8');
   const headerHash = createHash('sha256').update(headerBytes).digest();
-  const key = backupKey(sharedSecret);
+  const key = backupKey(sharedSecret, identity.originSecret);
   const compressed = zstdCompressSync(database);
   const parts: Buffer[] = [];
   const prefix = Buffer.alloc(9);
   MAGIC.copy(prefix, 0);
-  prefix.writeUInt8(VERSION, 4);
+  prefix.writeUInt8(BACKUP_VERSION, 4);
   prefix.writeUInt32LE(headerBytes.length, 5);
   parts.push(prefix, headerBytes);
   const segments = Math.max(1, Math.ceil(compressed.length / SEGMENT_SIZE));
@@ -141,8 +137,9 @@ export function readBackupHeader(data: Buffer): { header: BackupHeader; headerBy
   if (data.length < 9 || !data.subarray(0, 4).equals(MAGIC)) {
     throw new BackupFormatError('Ce fichier n’est pas une sauvegarde Disbox (signature DBXB absente).');
   }
-  if (data[4] !== VERSION) {
-    throw new BackupFormatError(`Version de sauvegarde ${data[4]} non prise en charge par cette version de Disbox.`);
+  const version = data[4] ?? 0;
+  if (version !== OLD_VERSION && version !== BACKUP_VERSION) {
+    throw new BackupFormatError(`Version de sauvegarde ${version} non prise en charge par cette version de Disbox.`);
   }
   const length = data.readUInt32LE(5);
   if (9 + length > data.length) {
@@ -155,34 +152,49 @@ export function readBackupHeader(data: Buffer): { header: BackupHeader; headerBy
   } catch (error) {
     throw new BackupFormatError('En-tête de sauvegarde illisible.', { cause: error });
   }
-  if (header.format !== 'DBXB' || !isKdfParams(header.kdf) || !Array.isArray(header.keyring)) {
-    throw new BackupFormatError('En-tête de sauvegarde incomplet.');
+  if (header.format !== 'DBXB' || header.version !== version || !Array.isArray(header.keyring)) {
+    throw new BackupFormatError('En-tête de sauvegarde incomplet ou incohérent.');
   }
   return { header, headerBytes, payload: data.subarray(9 + length) };
 }
 
-/** Déchiffre une sauvegarde avec la clé maîtresse ; renvoie les octets du fichier SQLite. */
-export function decryptBackup(data: Buffer, secret: Buffer): { database: Buffer; header: BackupHeader } {
-  const { header, headerBytes, payload } = readBackupHeader(data);
+export interface DecryptOptions {
+  /** Lire aussi le format 1, dont l'origine ne peut pas être vérifiée. */
+  readonly allowOldFormat?: boolean;
+}
+
+/** Clé de la charge utile, retrouvée avec la clé maîtresse. */
+function openBackupKey(header: BackupHeader, secret: Buffer): Buffer {
   const row = header.keyring.find((key) => key.id === header.keyId);
   if (!row) {
     throw new BackupFormatError(`Clé ${header.keyId} absente du trousseau de la sauvegarde.`);
   }
-  let privateKey: HybridKeyPair;
+  let unlocked: UnlockedKey;
   try {
-    const kek = deriveKek(secret, header.kdf);
-    const serialized = open(kek, Buffer.from(row.private_key_enc, 'base64url'), `disbox/v3/keyring/${row.id}`);
-    privateKey = importPrivateKey(JSON.parse(serialized.toString('utf8')) as SerializedKeyPair);
+    unlocked = unlockExportedKey(row, secret, header.version === OLD_VERSION ? 'unbound' : 'bound');
   } catch (error) {
-    throw new MasterKeyError(
-      'Clé maîtresse incorrecte pour cette sauvegarde : il faut la clé maîtresse de l’installation qui l’a créée.',
-      { cause: error },
-    );
+    if (error instanceof WrongMasterKeyError) {
+      throw new MasterKeyError(
+        'Clé maîtresse incorrecte pour cette sauvegarde : il faut la clé maîtresse de l’installation qui l’a créée.',
+        { cause: error },
+      );
+    }
+    throw error;
   }
-  // La clé publique X25519 du destinataire entre dans le combinateur : on la reprend du trousseau exporté.
-  const recipient = importPublicKey(JSON.parse(row.public_key) as SerializedKeyPair);
+  if (header.version !== OLD_VERSION && !unlocked.originSecret) {
+    throw new BackupFormatError('Trousseau de sauvegarde incomplet.');
+  }
   const encapsulation = Buffer.concat([Buffer.from(header.ephemeral, 'base64url'), Buffer.from(header.mlkemCiphertext, 'base64url')]);
-  const key = backupKey(hybridDecapsulate(privateKey, recipient, encapsulation));
+  return backupKey(hybridDecapsulate(unlocked.privateKey, unlocked.publicKey, encapsulation), unlocked.originSecret);
+}
+
+/** Déchiffre une sauvegarde avec la clé maîtresse ; renvoie les octets du fichier SQLite et l'en-tête authentifié. */
+export function decryptBackup(data: Buffer, secret: Buffer, options: DecryptOptions = {}): { database: Buffer; header: BackupHeader } {
+  const { header, headerBytes, payload } = readBackupHeader(data);
+  if (header.version === OLD_VERSION && options.allowOldFormat !== true) {
+    throw new OldBackupFormatError();
+  }
+  const key = openBackupKey(header, secret);
   const headerHash = createHash('sha256').update(headerBytes).digest();
   const noncePrefix = Buffer.from(header.noncePrefix, 'base64url');
   const segmentBytes = header.segmentSize + TAG_LENGTH;
@@ -214,13 +226,4 @@ export function decryptBackup(data: Buffer, secret: Buffer): { database: Buffer;
     throw new BackupFormatError('Décompression de la sauvegarde impossible.', { cause: error });
   }
   return { database, header };
-}
-
-/** Clé publique active de la base (aucune clé maîtresse nécessaire pour chiffrer une sauvegarde). */
-export function backupRecipient(db: DatabaseSync): KeyEntry {
-  const entry = activeKeyEntry(db);
-  if (!entry) {
-    throw new BackupFormatError('Aucune clé active dans le trousseau.');
-  }
-  return entry;
 }

@@ -2,7 +2,8 @@
  * Sauvegarde chiffrée de la base sur Discord et restauration.
  *
  * Instantané (VACUUM INTO dans <données>/tmp), chiffrement DBXB, envoi en pièces jointes découpées selon
- * les paliers, puis un petit manifeste JSON en clair (non secret : l'authenticité vient du déchiffrement).
+ * les paliers, puis un petit manifeste JSON en clair, qui sert seulement à retrouver les parties. L'origine de la
+ * sauvegarde est prouvée par sa clé, qui dépend d'un secret scellé par la clé maîtresse (format DBXB 2).
  * Un webhook ne sait pas lister ses messages : l'identifiant du dernier manifeste est rangé dans le nom
  * du webhook (« Disbox · <id> »), affiché dans Paramètres et dans les journaux.
  */
@@ -22,7 +23,8 @@ import {
   type DiscordMessage,
   type DiscordWebhookClient,
 } from '@disbox/shared';
-import { backupRecipient, decryptBackup, encryptBackup, exportKeyring } from './crypto/backup-format.ts';
+import { decryptBackup, encryptBackup, exportKeyring } from './crypto/backup-format.ts';
+import type { FieldCipher } from './crypto/envelope.ts';
 import { schemaVersion } from './db.ts';
 import type { Logger } from './logger.ts';
 import { RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
@@ -244,6 +246,7 @@ export async function restoreInto(data: Buffer, secret: Buffer, targetPath: stri
 
 export interface BackupServiceDeps {
   readonly db: DatabaseSync;
+  readonly cipher: FieldCipher;
   readonly dataDir: string;
   readonly logger: Logger;
   /** Client Discord du disque, ou `null` si son webhook est inutilisable. */
@@ -344,11 +347,15 @@ export class BackupService {
     if (due.length === 0) {
       return;
     }
+    const identity = this.#deps.cipher.backupIdentity;
+    if (!identity) {
+      throw new Error('trousseau incomplet : redémarrez Disbox');
+    }
     const now = new Date(this.#now());
     const sealed = encryptBackup(
       takeSnapshot(db, this.#deps.dataDir, now),
       { app: APP_VERSION, schema: schemaVersion(db), createdAt: now.toISOString() },
-      backupRecipient(db),
+      identity,
       exportKeyring(db),
     );
     for (const drive of due) {

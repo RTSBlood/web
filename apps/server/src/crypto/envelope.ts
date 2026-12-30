@@ -9,7 +9,7 @@
 import { createHmac, hkdfSync } from 'node:crypto';
 import { normalizeName } from '@disbox/shared';
 import { AuthenticationError, open, seal } from './aead.ts';
-import type { UnlockedKeyring } from './keyring.ts';
+import type { KeyEntry, UnlockedKey, UnlockedKeyring } from './keyring.ts';
 
 export const FIELD_PREFIX = 'dbx3.';
 const KEY_ID = /^k\d{1,6}$/;
@@ -51,15 +51,25 @@ export class FieldDecryptionError extends Error {
   }
 }
 
+/** Ce qu'il faut pour faire une sauvegarde : clé publique active et secret d'origine (à ne jamais journaliser). */
+export interface BackupIdentity extends KeyEntry {
+  readonly originSecret: Buffer;
+}
+
 export type RowId = string | number;
 
 const fieldAad = (table: string, column: string, rowId: RowId): string => `disbox/v3/${table}/${column}/${rowId}`;
+
+function identityOf({ id, status, kem, kdf, publicKey, createdAt, originSecret }: UnlockedKey): BackupIdentity | null {
+  return originSecret ? { id, status, kem, kdf, publicKey, createdAt, originSecret } : null;
+}
 
 /** Chiffre et déchiffre les colonnes sensibles de la base ; testable avec une clé fixe. */
 export class FieldCipher {
   #keys: ReadonlyMap<string, DataKeys>;
   #activeId: string;
   #active: DataKeys;
+  #backupIdentity: BackupIdentity | null = null;
 
   constructor(deks: ReadonlyMap<string, Buffer>, activeKeyId: string) {
     const keys = new Map<string, DataKeys>();
@@ -79,7 +89,14 @@ export class FieldCipher {
   }
 
   static fromKeyring({ active, keys }: UnlockedKeyring): FieldCipher {
-    return new FieldCipher(new Map([...keys].map(([id, key]) => [id, key.dek])), active.id);
+    const cipher = new FieldCipher(new Map([...keys].map(([id, key]) => [id, key.dek])), active.id);
+    cipher.#backupIdentity = identityOf(active);
+    return cipher;
+  }
+
+  /** Identité des sauvegardes de cette base ; `null` pour un trousseau d'avant le schéma 9. */
+  get backupIdentity(): BackupIdentity | null {
+    return this.#backupIdentity;
   }
 
   get activeKeyId(): string {
@@ -94,6 +111,7 @@ export class FieldCipher {
     this.#keys = other.#keys;
     this.#activeId = other.#activeId;
     this.#active = other.#active;
+    this.#backupIdentity = other.#backupIdentity;
   }
 
   #seal(key: Buffer, aad: string, plaintext: Buffer): string {
