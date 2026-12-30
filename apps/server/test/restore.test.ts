@@ -109,6 +109,7 @@ describe('restauration d’une sauvegarde', () => {
       assert.deepEqual(readdirSync(join(dir, 'tmp')), [], 'fichier temporaire effacé');
 
       assert.equal((await restore({ manifestId })).status, 400, 'sans confirmation');
+      assert.equal((await preview({ manifestId: '123' })).status, 400, 'identifiant mal formé : pas de repli sur la dernière');
       assert.match(await errorOf(restore({ manifestId, sha256: 'a'.repeat(64), keepPasskeys: false }), 409), /changé/);
       assert.deepEqual(await drivesOf(server), []);
 

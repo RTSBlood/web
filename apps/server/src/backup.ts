@@ -19,6 +19,7 @@ import {
   MIB,
   chunkPayloadSize,
   initialTierState,
+  isSnowflake,
   nextTier,
   tierAccepted,
   tierRejected,
@@ -69,6 +70,7 @@ export interface BackupStatus {
 }
 
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+const isSha256 = (value: unknown): boolean => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 function stamp(date: Date): string {
   return date.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
@@ -114,11 +116,11 @@ function isPart(value: unknown): value is BackupPart {
   return (
     typeof part === 'object' &&
     part !== null &&
-    typeof part.m === 'string' &&
+    isSnowflake(part.m) &&
     Number.isSafeInteger(part.s) &&
     (part.s ?? 0) > 0 &&
     (part.s ?? 0) <= MAX_CHUNK_SIZE &&
-    typeof part.h === 'string'
+    isSha256(part.h)
   );
 }
 
@@ -132,7 +134,7 @@ function isManifest(value: unknown): value is BackupManifest {
     Array.isArray(manifest.parts) &&
     manifest.parts.length > 0 &&
     (manifest.parts as unknown[]).every(isPart) &&
-    typeof manifest.sha256 === 'string'
+    isSha256(manifest.sha256)
   );
 }
 

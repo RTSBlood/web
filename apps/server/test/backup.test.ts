@@ -280,6 +280,15 @@ describe('sauvegardes chiffrées sur Discord', () => {
       assert.deepEqual(requested.map((url) => url.split('/').at(-1)), [tooMany, tooBig], 'aucune partie demandée');
     });
 
+    it('n’accepte dans un manifeste que des identifiants, tailles et empreintes bien formés', () => {
+      const part = { m: '1900000000000000001', s: 10, h: 'a'.repeat(64) };
+      assert.ok(parseManifest(manifestOf([part])));
+      assert.equal(parseManifest(manifestOf([])), null, 'aucune partie');
+      for (const change of [{ m: 'message' }, { m: '12' }, { s: 0 }, { s: 1.5 }, { s: 200 * MIB }, { h: 'zz' }]) {
+        assert.equal(parseManifest(manifestOf([{ ...part, ...change }])), null, JSON.stringify(change));
+      }
+    });
+
     it('ne télécharge pas une partie dont la taille annoncée par Discord diffère', async () => {
       const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
       const { requested, download } = spyOn(discord);

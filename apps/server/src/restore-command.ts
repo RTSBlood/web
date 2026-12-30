@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DiscordWebhookClient, parseWebhookUrl } from '@disbox/shared';
+import { DiscordWebhookClient, isSnowflake, parseWebhookUrl } from '@disbox/shared';
 import { downloadBackup } from './backup.ts';
 import type { Config } from './config.ts';
 import { MasterKeyring } from './crypto/at-rest.ts';
@@ -85,7 +85,7 @@ export async function restoreCommand({ args, env, config, fetch: fetchImpl = glo
     throw new MasterKeyError(RESTORE_USAGE);
   }
   const requested = args.find((arg) => arg.startsWith('--manifest='))?.slice('--manifest='.length).trim() || null;
-  if (requested !== null && !/^\d{17,20}$/.test(requested)) {
+  if (requested !== null && !isSnowflake(requested)) {
     throw new MasterKeyError('Identifiant de manifeste invalide (17 à 20 chiffres).');
   }
   const confirmed = args.includes('--confirm');

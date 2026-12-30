@@ -1,4 +1,5 @@
 import { MIB } from './constants.ts';
+import { isSnowflake } from './discord.ts';
 
 /** Chiffrement du contenu d'un fichier sur Discord (`null` : en clair). */
 export type ContentEncryption = 'DBX1-A256GCM' | null;
@@ -24,7 +25,6 @@ export interface ChunkList {
   readonly chunks: readonly ChunkRef[];
 }
 
-const SNOWFLAKE = /^\d{17,20}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const MAX_STORED_CHUNK_SIZE = 1024 * MIB;
 
@@ -42,7 +42,7 @@ export function isValidChunkSize(size: unknown): size is number {
 
 /** Valide un morceau reçu par l'API (champs en clair). */
 export function isChunkRef(value: unknown): value is ChunkRef {
-  if (!isRecord(value) || typeof value.messageId !== 'string' || !SNOWFLAKE.test(value.messageId)) {
+  if (!isRecord(value) || !isSnowflake(value.messageId)) {
     return false;
   }
   if (value.size !== undefined && !isValidChunkSize(value.size)) {
@@ -112,7 +112,7 @@ export function parseChunkList(content: string | null | undefined): ChunkList {
   const data: unknown = JSON.parse(content);
   if (Array.isArray(data)) {
     const chunks = data.map((id) => {
-      if (typeof id !== 'string' || !SNOWFLAKE.test(id)) {
+      if (!isSnowflake(id)) {
         throw new TypeError('Identifiant de message invalide.');
       }
       return { messageId: id };

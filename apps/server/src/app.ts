@@ -7,6 +7,7 @@ import {
   DiscordError,
   DiscordWebhookClient,
   abortableSleep,
+  isSnowflake,
   parseWebhookUrl,
   previewTypeOf,
   type MigrationBackup,
@@ -732,7 +733,10 @@ export function createApp({
     if (!webhook) {
       throw new HttpError('VALIDATION', 'URL de webhook Discord invalide.');
     }
-    const manifestId = typeof body.manifestId === 'string' && /^\d{17,20}$/.test(body.manifestId.trim()) ? body.manifestId.trim() : null;
+    const { manifestId = null } = body;
+    if (manifestId !== null && !isSnowflake(manifestId)) {
+      throw new HttpError('VALIDATION', 'Identifiant de manifeste invalide (17 à 20 chiffres).');
+    }
     requireEmptyInstallation();
     if (!masterKey || config.databasePath === ':memory:') {
       throw new HttpError('CONFLICT', 'Restauration indisponible sur ce serveur.');
