@@ -331,7 +331,8 @@ packages/shared  Contrat d'API typé, client Discord, paliers, formats de morcea
 | `npm run icons` | Régénère les icônes PNG à partir du logo. |
 
 Les fixtures des tests de migration (`apps/server/test/fixtures/*.sql`) sont générées par
-`node scripts/generate-migration-fixtures.mjs --repo=<copie de la v2>` à partir du code de la v2.
+`node scripts/generate-migration-fixtures.mjs --repo=<copie de la v2> --repo-v3=<copie de la 3.0.0>`, à partir du
+code de chaque version.
 
 ## Crédits et licence
 

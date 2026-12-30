@@ -1,0 +1,301 @@
+{
+  "drives": [
+    {
+      "id": "15e47d497ff55ef7f4635a709ee97599ae713b2c9b8ae9f96852280f6753a79b",
+      "name": "Disque principal 🗄️",
+      "chunkSize": 52428800,
+      "chunkProbedAt": "2025-03-01T08:04:04.000Z",
+      "encryptContent": true,
+      "backupEnabled": true,
+      "createdAt": "2025-03-01T08:02:02.000Z",
+      "updatedAt": "2025-03-01T08:04:04.000Z",
+      "webhookUrl": "https://discord.com/api/webhooks/111111111111111111/faux_jeton_disque_A_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "files": [
+        {
+          "id": 1,
+          "parentId": null,
+          "name": "Documents",
+          "type": "directory",
+          "size": 0,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:06:06.000Z",
+          "updatedAt": "2025-03-01T08:06:06.000Z",
+          "chunks": [],
+          "encryption": null,
+          "source": null,
+          "key": null
+        },
+        {
+          "id": 7,
+          "parentId": null,
+          "name": "fichier vide.txt",
+          "type": "file",
+          "size": 0,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:15:15.000Z",
+          "updatedAt": "2025-03-01T08:16:16.000Z",
+          "chunks": [],
+          "encryption": "DBX1-A256GCM",
+          "source": null,
+          "key": "5-5YA8CUmadIoYtKBf7h6ZuEeLBf5XawGGz_BNrDQWI"
+        },
+        {
+          "id": 2,
+          "parentId": 1,
+          "name": "Été 2026 🌞",
+          "type": "directory",
+          "size": 0,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:07:07.000Z",
+          "updatedAt": "2025-03-01T08:07:07.000Z",
+          "chunks": [],
+          "encryption": null,
+          "source": null,
+          "key": null
+        },
+        {
+          "id": 4,
+          "parentId": 1,
+          "name": "Relevé d’identité.pdf",
+          "type": "file",
+          "size": 1234567,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:09:09.000Z",
+          "updatedAt": "2025-03-01T08:10:10.000Z",
+          "chunks": [
+            {
+              "messageId": "1300000000000007919",
+              "size": 1234600,
+              "sha256": "215b2fd945fd7f0829d771c28feb57a501bd63254fc62fac7f4b8e6f57571958",
+              "offset": 0,
+              "plainSize": 1234567,
+              "plainSha256": "c56dba160caad4b78bbb3df1fe1f75a5e5530e694e011d369acef78c000a394e"
+            }
+          ],
+          "encryption": "DBX1-A256GCM",
+          "source": null,
+          "key": "FgnWjGsCsf7gyw_aDpl5vZ5IasCTMtcswe31fnaPrXg"
+        },
+        {
+          "id": 3,
+          "parentId": 2,
+          "name": "Dossier vide",
+          "type": "directory",
+          "size": 0,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:08:08.000Z",
+          "updatedAt": "2025-03-01T08:08:08.000Z",
+          "chunks": [],
+          "encryption": null,
+          "source": null,
+          "key": null
+        },
+        {
+          "id": 8,
+          "parentId": 2,
+          "name": "film interrompu.mkv",
+          "type": "file",
+          "size": 60000000,
+          "status": "uploading",
+          "createdAt": "2025-03-01T08:17:17.000Z",
+          "updatedAt": "2025-03-01T08:18:18.000Z",
+          "chunks": [
+            {
+              "messageId": "1300000000000047514",
+              "size": 20000033,
+              "sha256": "768ab99b563c568c540a51f7a6620ff2361d4f33964a56f8d9e2bad87215fdb2",
+              "offset": 0,
+              "plainSize": 20000000,
+              "plainSha256": "ef03fad2521e5c9f52ddf1e4d5b1cff6b2cf6e3e63a1d3c2bf3de50d711c5031"
+            },
+            {
+              "messageId": "1300000000000055433",
+              "size": 20000033,
+              "sha256": "441f9ae9045e60e6d52d323e1de1bc5015907094582fd4fe0c5fe7c074054701",
+              "offset": 40000000,
+              "plainSize": 20000000,
+              "plainSha256": "c34bf809fca2be57ee405a96d3dec9752e3105eeb768bd4029a3d4b69c83d859"
+            }
+          ],
+          "encryption": "DBX1-A256GCM",
+          "source": {
+            "name": "film interrompu.mkv",
+            "size": 60000000,
+            "lastModified": 1750000000000,
+            "sample": "31eb96e32bba9a94721e491e35a55fa7f485bbb073af4d44eea61104f69233c7"
+          },
+          "key": "xBlTzEs3oFyOFXww7MRK3zhhLueW4sUkWc_sMQQjy4A"
+        },
+        {
+          "id": 5,
+          "parentId": 2,
+          "name": "Présentation finale.pptx",
+          "type": "file",
+          "size": 104858534,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:11:11.000Z",
+          "updatedAt": "2025-03-01T08:12:12.000Z",
+          "chunks": [
+            {
+              "messageId": "1300000000000015838",
+              "size": 52428800,
+              "sha256": "8eef55887cc21456a7aa0503fdf384e9a5309d6d4afbf170df1cb537cf3aca3d",
+              "offset": 0,
+              "plainSize": 52428767,
+              "plainSha256": "67028a84da6d6e8069b62c478d6abaa77fc955a35e9856a420260d10bb67e9d3"
+            },
+            {
+              "messageId": "1300000000000023757",
+              "size": 52428800,
+              "sha256": "08c1fea2f29c4af11fa1d1850d50655a7026a863bf7928e686da134b8aaa804a",
+              "offset": 52428767,
+              "plainSize": 52428767,
+              "plainSha256": "47687318affe921010e696a302c48513251a521df6a016342c15813c803c512d"
+            },
+            {
+              "messageId": "1300000000000031676",
+              "size": 1033,
+              "sha256": "e9a68e7532b1b5069914182aa210e33d508909a0503615e5f84dd7e190e9c2fc",
+              "offset": 104857534,
+              "plainSize": 1000,
+              "plainSha256": "b8650ae29bf9e8df5307c5c5bdee8b535abed4a380161aeb1707ca0e9df894ee"
+            }
+          ],
+          "encryption": "DBX1-A256GCM",
+          "source": null,
+          "key": "NVmaC9k4NdhLgAv6cWeRmT9Oi80YlA3ssgoS5Y30gd4"
+        },
+        {
+          "id": 6,
+          "parentId": 2,
+          "name": "日本語のメモ.md",
+          "type": "file",
+          "size": 2345,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:13:13.000Z",
+          "updatedAt": "2025-03-01T08:14:14.000Z",
+          "chunks": [
+            {
+              "messageId": "1300000000000039595",
+              "size": 2378,
+              "sha256": "10baf7073d20602481fad0847d5dbffc6f7ac2a47aa25ad5082088a4e90ef6ee",
+              "offset": 0,
+              "plainSize": 2345,
+              "plainSha256": "eeae5a41895556ae5d78da72faf56203bab1fb9ebd16e35bec7c0b5b34f9739a"
+            }
+          ],
+          "encryption": "DBX1-A256GCM",
+          "source": null,
+          "key": "CIpEWQXtLjfWz56d8Xm2HOruBSsa3QFONr1--kmjM3A"
+        }
+      ],
+      "trash": [
+        {
+          "id": 9,
+          "name": "À jeter",
+          "type": "directory",
+          "size": 4096,
+          "count": 2,
+          "deletedAt": "2025-03-01T08:22:22.000Z",
+          "originalPath": "/Documents",
+          "purgeAt": "2025-03-31T08:22:22.000Z",
+          "purging": false
+        }
+      ]
+    },
+    {
+      "id": "77058b5090f3501a4dda75f5e96b3b42c9e14a36a61b463cb6409976608791f3",
+      "name": "Été — musique",
+      "chunkSize": null,
+      "chunkProbedAt": null,
+      "encryptContent": false,
+      "backupEnabled": false,
+      "createdAt": "2025-03-01T08:03:03.000Z",
+      "updatedAt": "2025-03-01T08:05:05.000Z",
+      "webhookUrl": "https://discord.com/api/webhooks/222222222222222222/faux_jeton_disque_B_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "files": [
+        {
+          "id": 11,
+          "parentId": null,
+          "name": "Musique 🎵",
+          "type": "directory",
+          "size": 0,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:23:23.000Z",
+          "updatedAt": "2025-03-01T08:23:23.000Z",
+          "chunks": [],
+          "encryption": null,
+          "source": null,
+          "key": null
+        },
+        {
+          "id": 13,
+          "parentId": 11,
+          "name": "ancien fichier.bin",
+          "type": "file",
+          "size": 300,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:26:26.000Z",
+          "updatedAt": "2025-03-01T08:26:26.000Z",
+          "chunks": [
+            {
+              "messageId": "1300000000000087109"
+            },
+            {
+              "messageId": "1300000000000095028"
+            }
+          ],
+          "encryption": null,
+          "source": null,
+          "key": null
+        },
+        {
+          "id": 12,
+          "parentId": 11,
+          "name": "morceau.flac",
+          "type": "file",
+          "size": 20983865,
+          "status": "complete",
+          "createdAt": "2025-03-01T08:24:24.000Z",
+          "updatedAt": "2025-03-01T08:25:25.000Z",
+          "chunks": [
+            {
+              "messageId": "1300000000000071271",
+              "size": 20971520,
+              "sha256": "f71b2a39aaa415c4bfc5d11a2dcaa504691c83d3239584ef66904afa0dd874a5",
+              "offset": 0,
+              "plainSize": 20971520,
+              "plainSha256": "f71b2a39aaa415c4bfc5d11a2dcaa504691c83d3239584ef66904afa0dd874a5"
+            },
+            {
+              "messageId": "1300000000000079190",
+              "size": 12345,
+              "sha256": "c31447ca91c79a7aec4f423ccbcfc487c0e1d0fbbab84fdf270d9d99353152ec",
+              "offset": 20971520,
+              "plainSize": 12345,
+              "plainSha256": "c31447ca91c79a7aec4f423ccbcfc487c0e1d0fbbab84fdf270d9d99353152ec"
+            }
+          ],
+          "encryption": null,
+          "source": null,
+          "key": null
+        }
+      ],
+      "trash": []
+    }
+  ],
+  "passkey": {
+    "id": "kdrEeJG7Lsfp-8FWZpIymw",
+    "name": "Téléphone 📱",
+    "privateKey": {
+      "kty": "EC",
+      "x": "R5sYIGqOv20Jd1XSLshnUdWo8hHs1CB85L1pZVitl64",
+      "y": "-aLhQsiCNZTYLK2xnJGgUQpZv-tnZF8ZksMvN7miFco",
+      "crv": "P-256",
+      "d": "mKlsCs95xSBh6IlgLwhHKIIzdNt-8BwwyreWqxd-gEE"
+    }
+  },
+  "backup": {
+    "manifestId": "1300000000000110866"
+  }
+}

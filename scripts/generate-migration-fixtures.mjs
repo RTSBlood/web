@@ -1,14 +1,17 @@
 // Génère les fixtures SQL des tests de migration à partir du code d'une version donnée de Disbox.
 //
 // Les fixtures doivent coller au vrai format des anciennes bases : elles sont produites par le code de
-// `main` (v2, commit dc2389a) et par une reproduction fidèle des requêtes de Disbox d'origine
-// (upstream/server/disbox-file.js), jamais écrites à la main.
+// la v2 (commit dc2389a), par une reproduction fidèle des requêtes de Disbox d'origine
+// (upstream/server/disbox-file.js) et par le code de la 3.0.0 (commit 1325587), jamais écrites à la main.
 //
-// Usage : node scripts/generate-migration-fixtures.mjs --repo=<racine d'une copie de main> [--out=<dossier>]
-// (`--repo` vaut par défaut la racine de ce dépôt ; elle doit contenir node_modules).
+// Usage : node scripts/generate-migration-fixtures.mjs [--repo=<copie de la v2>] [--repo-v3=<copie de la 3.0.0>] [--out=<dossier>]
+//   --repo     écrit legacy-disbox.sql et v2-plain.sql ;
+//   --repo-v3  écrit v8-encrypted.sql (base chiffrée au schéma 8) et v8-encrypted.json (son contenu en clair).
+// Chaque copie doit contenir node_modules. La base au schéma 8 contient des clés et des nonces aléatoires :
+// elle change à chaque génération, toujours avec la même clé maîtresse de test.
 //
-// Tous les webhooks utilisés ici sont factices.
-import { createHash } from 'node:crypto';
+// Tous les webhooks et toutes les clés utilisés ici sont factices.
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -21,12 +24,14 @@ const args = Object.fromEntries(
     return [key, rest.join('=')];
   }),
 );
-const repo = resolve(args.repo || join(here, '..'));
+if (!args.repo && !args['repo-v3']) {
+  console.error('Indiquez --repo=<copie de la v2> et/ou --repo-v3=<copie de la 3.0.0>.');
+  process.exit(2);
+}
 const out = resolve(args.out || join(here, '..', 'apps', 'server', 'test', 'fixtures'));
 
-const { migrate } = await import(pathToFileURL(join(repo, 'apps/server/src/db.ts')).href);
-const { FilesRepo } = await import(pathToFileURL(join(repo, 'apps/server/src/files-repo.ts')).href);
-const { DrivesRepo } = await import(pathToFileURL(join(repo, 'apps/server/src/drives-repo.ts')).href);
+/** Module d'une copie de Disbox (la version qui a créé la base). */
+const load = (repo, path) => import(pathToFileURL(join(resolve(repo), 'apps/server/src', path)).href);
 
 /** Webhooks factices : identifiants plausibles, jetons visiblement faux. */
 const FAKE_WEBHOOKS = {
@@ -149,7 +154,10 @@ function buildLegacy(db) {
 
 // --- v2 (code de main) ------------------------------------------------------------------------------
 
-async function buildV2(db) {
+async function buildV2(db, repo) {
+  const { migrate } = await load(repo, 'db.ts');
+  const { FilesRepo } = await load(repo, 'files-repo.ts');
+  const { DrivesRepo } = await load(repo, 'drives-repo.ts');
   // Point de départ réaliste : une base d'origine convertie par main.
   buildLegacy(db);
   migrate(db);
@@ -229,6 +237,151 @@ async function buildV2(db) {
   complete(b.id, music?.id ?? null, 'album complet.zip', [8_388_608, 8_388_608, 8_388_608, 42]);
 }
 
+// --- 3.0.0, schéma 8 (base chiffrée) ------------------------------------------------------------------
+
+/** Clé maîtresse des tests (`MASTER_KEY` de apps/server/test/helpers.ts). */
+const TEST_MASTER_KEY = 'cle-maitresse-de-test-assez-longue-0123456789';
+
+/** Clé publique P-256 au format COSE (CBOR), comme l'enregistre une clé d'accès. */
+function coseKey(publicKey) {
+  const { x, y } = publicKey.export({ format: 'jwk' });
+  return Buffer.concat([
+    Buffer.from('a5010203262001215820', 'hex'),
+    Buffer.from(x, 'base64url'),
+    Buffer.from('225820', 'hex'),
+    Buffer.from(y, 'base64url'),
+  ]);
+}
+
+/** Remplit une base 3.0.0 et renvoie, avec elle, son contenu en clair (référence des tests). */
+async function buildV8(repo) {
+  const { openDatabase, schemaVersion } = await load(repo, 'db.ts');
+  const { MasterKeyring } = await load(repo, 'crypto/at-rest.ts');
+  const { DEFAULT_KDF } = await load(repo, 'crypto/master-key.ts');
+  const { FilesRepo } = await load(repo, 'files-repo.ts');
+  const { DrivesRepo } = await load(repo, 'drives-repo.ts');
+  const { TrashRepo } = await load(repo, 'trash.ts');
+
+  // Argon2id allégé, comme dans les tests : les paramètres sont enregistrés avec la clé.
+  const keys = new MasterKeyring(Buffer.from(TEST_MASTER_KEY), { kdf: { ...DEFAULT_KDF, memory: 1024, passes: 1 }, now: clock });
+  const { db, cipher } = openDatabase(':memory:', { keys });
+  if (schemaVersion(db) !== 8) {
+    throw new Error(`schéma ${schemaVersion(db)} au lieu de 8 : --repo-v3 doit désigner une copie de la 3.0.0`);
+  }
+  const files = new FilesRepo(db, cipher, clock);
+  const drives = new DrivesRepo(db, files, cipher, clock);
+  const trash = new TrashRepo(db, cipher, files, 30, clock);
+
+  const a = (await drives.create({ webhookUrl: url('discord.com', FAKE_WEBHOOKS.a), name: 'Disque principal 🗄️' })).drive;
+  const b = (await drives.create({ webhookUrl: url('discordapp.com', FAKE_WEBHOOKS.b), name: 'Été — musique' })).drive;
+  drives.update(a.id, { chunkSize: 50 * 1024 * 1024, chunkProbed: true });
+  drives.update(b.id, { encryptContent: false, backupEnabled: false });
+
+  const folder = (driveId, parentId, name) => files.create(driveId, { parentId, name, type: 'directory' }, {}).id;
+  /** Fichier complet ; chiffré, chaque morceau pèse 33 octets de plus sur Discord. */
+  const complete = (driveId, parentId, name, sizes, encryptContent) => {
+    const file = files.create(driveId, { parentId, name, type: 'file', status: 'uploading' }, { encryptContent });
+    let offset = 0;
+    const chunks = sizes.map((plainSize, index) => {
+      const chunk = {
+        messageId: messageId(),
+        size: plainSize + (encryptContent ? 33 : 0),
+        sha256: fakeSha(`${name}:${index}`),
+        offset,
+        plainSize,
+        plainSha256: fakeSha(encryptContent ? `clair:${name}:${index}` : `${name}:${index}`),
+      };
+      offset += plainSize;
+      return chunk;
+    });
+    files.update(driveId, file.id, { size: offset, chunks, status: 'complete' });
+    return file.id;
+  };
+
+  // Disque A : contenu chiffré, dossiers imbriqués, noms accentués et emoji.
+  const documents = folder(a.id, null, 'Documents');
+  const ete = folder(a.id, documents, 'Été 2026 🌞');
+  folder(a.id, ete, 'Dossier vide');
+  complete(a.id, documents, 'Relevé d’identité.pdf', [1_234_567], true);
+  complete(a.id, ete, 'Présentation finale.pptx', [52_428_767, 52_428_767, 1_000], true);
+  complete(a.id, ete, '日本語のメモ.md', [2_345], true);
+  complete(a.id, null, 'fichier vide.txt', [], true);
+  // Envoi interrompu : empreinte de la source, un trou au milieu.
+  const interrupted = files.create(
+    a.id,
+    {
+      parentId: ete,
+      name: 'film interrompu.mkv',
+      type: 'file',
+      status: 'uploading',
+      source: { name: 'film interrompu.mkv', size: 60_000_000, lastModified: 1_750_000_000_000, sample: sha256('premier et dernier Mio') },
+    },
+    { encryptContent: true },
+  ).id;
+  files.update(a.id, interrupted, {
+    size: 60_000_000,
+    chunks: [
+      { messageId: messageId(), size: 20_000_033, sha256: fakeSha('film:0'), offset: 0, plainSize: 20_000_000, plainSha256: fakeSha('film clair:0') },
+      { messageId: messageId(), size: 20_000_033, sha256: fakeSha('film:2'), offset: 40_000_000, plainSize: 20_000_000, plainSha256: fakeSha('film clair:2') },
+    ],
+  });
+  // Corbeille : un dossier et son contenu.
+  const trashed = folder(a.id, documents, 'À jeter');
+  complete(a.id, trashed, 'brouillon.odt', [4_096], true);
+  trash.trash(a.id, trashed);
+
+  // Disque B : contenu en clair sur Discord, dont un fichier hérité de Disbox d'origine (ni taille ni empreinte).
+  const music = folder(b.id, null, 'Musique 🎵');
+  complete(b.id, music, 'morceau.flac', [20_971_520, 12_345], false);
+  files.insert(b.id, {
+    parentId: music,
+    name: 'ancien fichier.bin',
+    type: 'file',
+    size: 300,
+    content: JSON.stringify([messageId(), messageId()]),
+    createdAt: clock(),
+  });
+
+  // Clé d'accès : vraie paire de clés, pour que les tests puissent s'en servir après la migration.
+  const passkey = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const passkeyId = randomBytes(16).toString('base64url');
+  db.prepare(
+    `INSERT INTO passkeys (id, public_key, counter, transports, name, aaguid, backed_up, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    passkeyId,
+    coseKey(passkey.publicKey).toString('base64url'),
+    0,
+    '["internal","hybrid"]',
+    'Téléphone 📱',
+    '00000000-0000-0000-0000-000000000000',
+    1,
+    clock(),
+  );
+  db.prepare("INSERT INTO settings (key, value) VALUES ('passkeys.userId', ?)").run(JSON.stringify(randomBytes(32).toString('base64url')));
+  // Sauvegarde déjà envoyée sur le disque A.
+  const [part, manifest] = [messageId(), messageId()];
+  db.prepare(
+    "INSERT INTO backups (drive_id, manifest_id, parts, size, content_sha256, status, created_at) VALUES (?, ?, ?, ?, ?, 'complete', ?)",
+  ).run(a.id, manifest, JSON.stringify([part]), 6_789, sha256('contenu sauvegardé'), clock());
+
+  const view = (driveId) => ({
+    files: files.list(driveId).map((entry) => {
+      const { chunks, encryption, source } = files.detail(driveId, entry.id);
+      return { ...entry, chunks, encryption, source, key: files.fileKey(driveId, entry.id)?.toString('base64url') ?? null };
+    }),
+    trash: trash.list(driveId),
+  });
+  return {
+    db,
+    expected: {
+      drives: drives.list().map((drive) => ({ ...drive, webhookUrl: drives.webhookOf(drive.id).url, ...view(drive.id) })),
+      passkey: { id: passkeyId, name: 'Téléphone 📱', privateKey: passkey.privateKey.export({ format: 'jwk' }) },
+      backup: { manifestId: manifest },
+    },
+  };
+}
+
 // --- Export SQL -------------------------------------------------------------------------------------
 
 function literal(value) {
@@ -272,14 +425,23 @@ function dump(db, title) {
 
 mkdirSync(out, { recursive: true });
 
-const legacy = new DatabaseSync(':memory:');
-buildLegacy(legacy);
-writeFileSync(join(out, 'legacy-disbox.sql'), dump(legacy, "Base de Disbox d'origine (schéma de upstream/server/disbox-file.js)"));
-legacy.close();
+if (args.repo) {
+  const legacy = new DatabaseSync(':memory:');
+  buildLegacy(legacy);
+  writeFileSync(join(out, 'legacy-disbox.sql'), dump(legacy, "Base de Disbox d'origine (schéma de upstream/server/disbox-file.js)"));
+  legacy.close();
 
-const plain = new DatabaseSync(':memory:');
-await buildV2(plain);
-writeFileSync(join(out, 'v2-plain.sql'), dump(plain, 'Base Disbox v2 en clair (code de main, dc2389a)'));
-plain.close();
+  const plain = new DatabaseSync(':memory:');
+  await buildV2(plain, args.repo);
+  writeFileSync(join(out, 'v2-plain.sql'), dump(plain, 'Base Disbox v2 en clair (code de main, dc2389a)'));
+  plain.close();
+}
+
+if (args['repo-v3']) {
+  const { db, expected } = await buildV8(args['repo-v3']);
+  writeFileSync(join(out, 'v8-encrypted.sql'), dump(db, 'Base Disbox 3.0.0 chiffrée, schéma 8 (code du commit 1325587), clé maîtresse de test'));
+  writeFileSync(join(out, 'v8-encrypted.json'), `${JSON.stringify(expected, null, 2)}\n`);
+  db.close();
+}
 
 console.log(`Fixtures écrites dans ${out}`);
