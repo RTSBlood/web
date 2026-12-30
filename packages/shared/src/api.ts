@@ -85,6 +85,24 @@ export interface SessionInfo {
   readonly current: boolean;
 }
 
+export interface PasskeyInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly createdAt: string;
+  readonly lastUsedAt: string | null;
+  /** Synchronisée par le gestionnaire de mots de passe, ou liée à un appareil. */
+  readonly backedUp: boolean;
+}
+
+export interface PasskeyOverview {
+  readonly passkeys: readonly PasskeyInfo[];
+  /** Identité du site pour WebAuthn, ou `null` si les clés d'accès sont désactivées. */
+  readonly rpID: string | null;
+  readonly userId: string;
+  /** Pourquoi les clés d'accès sont désactivées, en français ; `null` si elles sont utilisables. */
+  readonly disabledReason: string | null;
+}
+
 export type IntegrityReason =
   | 'missing-message'
   | 'missing-attachment'

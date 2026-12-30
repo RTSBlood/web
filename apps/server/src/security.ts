@@ -94,7 +94,7 @@ export const fetchMetadataGuard: RequestHandler = (req, res, next) => {
 /** Les écritures n'acceptent que du JSON : un formulaire tiers ne peut pas les déclencher. */
 export const requireJsonBody: RequestHandler = (req, _res, next) => {
   const hasBody = req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0';
-  if (['POST', 'PUT', 'PATCH'].includes(req.method) && (hasBody || req.headers['transfer-encoding'])) {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && (hasBody || req.headers['transfer-encoding'])) {
     if (!req.is('application/json')) {
       next(new HttpError('UNSUPPORTED_MEDIA_TYPE', 'Le corps de la requête doit être au format JSON.'));
       return;

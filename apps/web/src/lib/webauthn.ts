@@ -106,10 +106,19 @@ export function credentialToJSON(credential: PublicKeyCredential): Json {
 
 /** Prévient le gestionnaire de mots de passe qu'une clé n'existe plus côté serveur (si l'API Signal existe). */
 export async function signalUnknownCredential(rpId: string, credentialId: string): Promise<void> {
-  await statics()?.signalUnknownCredential?.({ rpId, credentialId }).catch(() => undefined);
+  try {
+    await statics()?.signalUnknownCredential?.({ rpId, credentialId });
+  } catch (error) {
+    // Synchronisation facultative : son échec ne gêne personne.
+    console.warn('Gestionnaire de mots de passe non prévenu :', error);
+  }
 }
 
 /** Aligne le gestionnaire de mots de passe sur la liste des clés acceptées (si l'API Signal existe). */
 export async function signalAcceptedCredentials(rpId: string, userId: string, ids: string[]): Promise<void> {
-  await statics()?.signalAllAcceptedCredentials?.({ rpId, userId, allAcceptedCredentialIds: ids }).catch(() => undefined);
+  try {
+    await statics()?.signalAllAcceptedCredentials?.({ rpId, userId, allAcceptedCredentialIds: ids });
+  } catch (error) {
+    console.warn('Gestionnaire de mots de passe non synchronisé :', error);
+  }
 }

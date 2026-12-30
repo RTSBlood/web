@@ -7,6 +7,8 @@ import type {
   FileEntry,
   IntegrityReport,
   MigrationBackup,
+  PasskeyInfo,
+  PasskeyOverview,
   RestoreResult,
   ServerConfig,
   SessionInfo,
@@ -73,17 +75,12 @@ export const api = {
   session: () => request<{ authenticated: boolean; passkeys: boolean }>('GET', '/session'),
   passkeyLoginOptions: () => request<Record<string, unknown>>('POST', '/session/passkey/options'),
   passkeyLogin: (response: Record<string, unknown>) => request<void>('POST', '/session/passkey', { response }),
-  passkeys: () =>
-    request<{
-      passkeys: { id: string; name: string; createdAt: string; lastUsedAt: string | null; backedUp: boolean }[];
-      rpID: string;
-      userId: string;
-    }>('GET', '/passkeys'),
+  passkeys: () => request<PasskeyOverview>('GET', '/passkeys'),
   passkeyRegistrationOptions: (password: string) => request<Record<string, unknown>>('POST', '/passkeys/options', { password }),
   registerPasskey: (name: string, response: Record<string, unknown>) =>
-    request<{ passkey: { id: string; name: string } }>('POST', '/passkeys', { name, response }),
+    request<{ passkey: PasskeyInfo }>('POST', '/passkeys', { name, response }),
   renamePasskey: (id: string, name: string) => request<void>('PATCH', `/passkeys/${encodeURIComponent(id)}`, { name }),
-  deletePasskey: (id: string) => request<void>('DELETE', `/passkeys/${encodeURIComponent(id)}`),
+  deletePasskey: (id: string, password: string) => request<void>('DELETE', `/passkeys/${encodeURIComponent(id)}`, { password }),
   login: (password: string) => request<void>('POST', '/session', { password }),
   logout: () => request<void>('DELETE', '/session'),
   sessions: () => request<{ sessions: SessionInfo[] }>('GET', '/sessions'),

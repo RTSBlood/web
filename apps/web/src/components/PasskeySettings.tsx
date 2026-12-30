@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { PasskeyOverview } from '@disbox/shared';
 import { ApiError, api, errorMessage } from '../api.ts';
 import { formatDate } from '../lib/format.ts';
 import { credentialToJSON, parseCreationOptions, signalAcceptedCredentials, signalUnknownCredential, webAuthnAvailable } from '../lib/webauthn.ts';
 import { TextField, useField } from './TextField.tsx';
 
-type Passkey = Awaited<ReturnType<typeof api.passkeys>>['passkeys'][number];
+/** Les gestionnaires de mots de passe oublient les clés supprimées d'ici (API Signal, si elle existe). */
+async function syncPasswordManager({ rpID, userId, passkeys }: PasskeyOverview): Promise<void> {
+  if (rpID !== null) {
+    await signalAcceptedCredentials(rpID, userId, passkeys.map((passkey) => passkey.id));
+  }
+}
 
-/** Paramètres → Clés d'accès : liste, ajout (mot de passe redemandé), renommage, suppression. */
+/** Paramètres → Clés d'accès : liste, ajout et suppression (mot de passe redemandé), renommage. */
 export function PasskeySettings({ onMessage }: { onMessage: (message: string) => void }) {
-  const available = webAuthnAvailable();
-  const [list, setList] = useState<readonly Passkey[] | null>(null);
+  const [overview, setOverview] = useState<PasskeyOverview | null>(null);
+  const list = overview?.passkeys ?? null;
+  const supported = webAuthnAvailable();
+  const available = supported && overview !== null && overview.disabledReason === null;
   const [adding, setAdding] = useState(false);
   const [pending, setPending] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
@@ -17,16 +25,19 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
   const nameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
+  const removalRef = useRef<HTMLInputElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const hintId = useId();
+  const removalHintId = useId();
   const name = useField('', (value) => (value.trim() === '' ? 'Donnez un nom à cette clé (ex. : Téléphone).' : value.trim().length > 60 ? '60 caractères au plus.' : null), nameRef);
   const password = useField('', (value) => (value === '' ? 'Confirmez le mot de passe de Disbox.' : null), passwordRef);
+  const removal = useField('', (value) => (value === '' ? 'Confirmez le mot de passe de Disbox.' : null), removalRef);
   const rename = useField('', (value) => (value.trim() === '' || value.trim().length > 60 ? 'Entre 1 et 60 caractères.' : null), renameRef);
 
   const load = useCallback(async () => {
     const result = await api.passkeys();
-    setList(result.passkeys);
-    // Les gestionnaires de mots de passe oublient les clés supprimées d'ici (API Signal, si elle existe).
-    await signalAcceptedCredentials(result.rpID, result.userId, result.passkeys.map((passkey) => passkey.id));
+    setOverview(result);
+    await syncPasswordManager(result);
   }, []);
 
   useEffect(() => {
@@ -34,7 +45,8 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
     api.passkeys().then(
       (result) => {
         if (active) {
-          setList(result.passkeys);
+          setOverview(result);
+          void syncPasswordManager(result);
         }
       },
       (error: unknown) => onMessage(errorMessage(error)),
@@ -53,6 +65,11 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
     } catch (error) {
       if (error instanceof DOMException && error.name === 'InvalidStateError') {
         throw new Error('Cette clé d’accès est déjà enregistrée sur Disbox.', { cause: error });
+      }
+      if (error instanceof DOMException && error.name === 'ConstraintError') {
+        throw new Error('Cet appareil ne peut pas vérifier votre identité (code, empreinte ou visage) : réglez un code sur la clé ou prenez-en une autre.', {
+          cause: error,
+        });
       }
       if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'AbortError')) {
         return;
@@ -80,8 +97,12 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
 
   return (
     <section aria-labelledby="settings-passkeys">
-      <h2 id="settings-passkeys">Clés d’accès (passkeys)</h2>
-      {!available ? (
+      <h2 id="settings-passkeys" ref={headingRef} tabIndex={-1}>
+        Clés d’accès (passkeys)
+      </h2>
+      {overview?.disabledReason ? (
+        <p className="notice">{overview.disabledReason}</p>
+      ) : !supported ? (
         <p>
           Les clés d’accès demandent une connexion sécurisée (HTTPS, ou localhost) et un navigateur récent. Ouvrez Disbox en
           HTTPS (derrière un proxy, renseignez <code>DISBOX_PUBLIC_ORIGIN</code>) pour en ajouter. Le mot de passe reste toujours
@@ -90,6 +111,7 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
       ) : (
         <p>Connectez-vous sans mot de passe avec l’empreinte, le visage ou le code de votre appareil. Le mot de passe reste utilisable.</p>
       )}
+      {list?.length === 0 && <p className="choice-hint">Aucune clé d’accès enregistrée.</p>}
       {list && list.length > 0 && (
         <ul className="settings-list" role="list">
           {list.map((passkey) => (
@@ -120,6 +142,55 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                     Annuler
                   </button>
                 </form>
+              ) : confirmDelete === passkey.id ? (
+                <form
+                  className="passkey-add"
+                  noValidate
+                  aria-describedby={removalHintId}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (pending || !removal.check()) {
+                      return;
+                    }
+                    setPending(true);
+                    api
+                      .deletePasskey(passkey.id, removal.value)
+                      .then(async () => {
+                        onMessage(`Clé d’accès « ${passkey.name} » supprimée.`);
+                        setConfirmDelete(null);
+                        // Le formulaire disparaît avec sa ligne : le focus revient au titre de la rubrique.
+                        headingRef.current?.focus();
+                        await load();
+                      })
+                      .catch((error: unknown) => {
+                        removal.setError(errorMessage(error));
+                        removalRef.current?.focus();
+                      })
+                      .finally(() => setPending(false));
+                  }}
+                >
+                  <p id={removalHintId} className="choice-hint">
+                    « {passkey.name} » ne permettra plus de se connecter. Opération sensible : le mot de passe de Disbox est redemandé.
+                  </p>
+                  <TextField
+                    label="Mot de passe de Disbox"
+                    name="passkey-removal-password"
+                    type="password"
+                    autoComplete="current-password"
+                    autoFocus
+                    error={removal.error}
+                    inputRef={removalRef}
+                    {...removal.props}
+                  />
+                  <div className="settings-actions">
+                    <button type="button" className="button" onClick={() => setConfirmDelete(null)}>
+                      Garder
+                    </button>
+                    <button type="submit" className="button danger" disabled={pending}>
+                      Supprimer la clé d’accès
+                    </button>
+                  </div>
+                </form>
               ) : (
                 <>
                   <div>
@@ -140,35 +211,19 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                         setEditing(passkey.id);
                       }}
                     >
-                      Renommer
+                      Renommer<span className="visually-hidden"> « {passkey.name} »</span>
                     </button>
-                    {confirmDelete === passkey.id ? (
-                      <>
-                        <button type="button" className="button small" onClick={() => setConfirmDelete(null)} autoFocus>
-                          Garder
-                        </button>
-                        <button
-                          type="button"
-                          className="button small danger"
-                          onClick={() => {
-                            api
-                              .deletePasskey(passkey.id)
-                              .then(async () => {
-                                onMessage(`Clé d’accès « ${passkey.name} » supprimée.`);
-                                setConfirmDelete(null);
-                                await load();
-                              })
-                              .catch((error: unknown) => onMessage(errorMessage(error)));
-                          }}
-                        >
-                          Confirmer la suppression
-                        </button>
-                      </>
-                    ) : (
-                      <button type="button" className="button small danger-outline" onClick={() => setConfirmDelete(passkey.id)}>
-                        Supprimer…
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="button small danger-outline"
+                      onClick={() => {
+                        removal.setValue('');
+                        removal.setError(null);
+                        setConfirmDelete(passkey.id);
+                      }}
+                    >
+                      Supprimer…<span className="visually-hidden"> « {passkey.name} »</span>
+                    </button>
                   </div>
                 </>
               )}

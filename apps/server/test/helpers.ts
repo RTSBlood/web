@@ -12,7 +12,6 @@ import { DEFAULT_KDF } from '../src/crypto/master-key.ts';
 import { openDatabase, type Store } from '../src/db.ts';
 import type { BackupService } from '../src/backup.ts';
 import type { IntegrityChecker } from '../src/integrity.ts';
-import type { WebAuthnVerifier } from '../src/passkeys.ts';
 import type { TrashPurger } from '../src/trash.ts';
 import { silentLogger, type Logger } from '../src/logger.ts';
 
@@ -91,7 +90,6 @@ export async function startServer(
     sleep?: (ms: number) => Promise<void>;
     masterKey?: Buffer;
     logger?: Logger;
-    webauthn?: WebAuthnVerifier;
   } = {},
 ): Promise<TestServer> {
   const { db, cipher } = options.store ?? memoryStore();
@@ -104,7 +102,6 @@ export async function startServer(
     ...(options.now ? { now: options.now } : {}),
     ...(options.sleep ? { sleep: options.sleep } : {}),
     ...(options.masterKey ? { masterKey: options.masterKey } : {}),
-    ...(options.webauthn ? { webauthn: options.webauthn } : {}),
   });
   const { purger, backups, integrity } = jobsOf(app);
   const server = createServer(app);
@@ -153,6 +150,49 @@ export async function startServer(
       });
     },
   };
+}
+
+/** Navigateur de test : garde ses cookies d'une requête à l'autre, indépendamment des autres. */
+export class TestBrowser {
+  readonly #url: string;
+  readonly #headers: Record<string, string>;
+  readonly #cookies = new Map<string, string>();
+
+  constructor(server: Pick<TestServer, 'url'>, headers: Record<string, string> = {}) {
+    this.#url = server.url;
+    this.#headers = headers;
+  }
+
+  cookie(name: string): string | undefined {
+    return this.#cookies.get(name);
+  }
+
+  async request(path: string, { json, ...init }: TestInit = {}): Promise<Response> {
+    const headers = new Headers({ ...this.#headers, ...(init.headers as Record<string, string> | undefined) });
+    if (this.#cookies.size > 0) {
+      headers.set('cookie', [...this.#cookies].map(([name, value]) => `${name}=${value}`).join('; '));
+    }
+    if (json !== undefined) {
+      headers.set('content-type', 'application/json');
+    }
+    const response = await fetch(`${this.#url}${path}`, { ...init, headers, body: json === undefined ? (init.body ?? null) : JSON.stringify(json) });
+    for (const header of response.headers.getSetCookie()) {
+      const [pair = ''] = header.split(';');
+      const separator = pair.indexOf('=');
+      const [name, value] = [pair.slice(0, separator), pair.slice(separator + 1)];
+      if (value === '') {
+        this.#cookies.delete(name);
+      } else {
+        this.#cookies.set(name, value);
+      }
+    }
+    return response;
+  }
+
+  async login(password = PASSWORD): Promise<void> {
+    const response = await this.request('/api/session', { method: 'POST', json: { password } });
+    assert.equal(response.status, 204, await response.clone().text());
+  }
 }
 
 export async function createDrive(server: TestServer): Promise<string> {

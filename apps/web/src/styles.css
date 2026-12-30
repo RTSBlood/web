@@ -1367,12 +1367,12 @@
     justify-content: flex-start;
   }
 
-  .settings-warnings {
+  .notice.settings-warnings {
     display: grid;
     gap: 0.5rem;
     justify-self: stretch;
     margin: 0;
-    padding-inline-start: 2rem;
+    padding-inline-start: 2.1rem;
     overflow-wrap: anywhere;
   }
 

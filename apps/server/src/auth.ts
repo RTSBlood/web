@@ -8,6 +8,10 @@ import type { Site } from './site.ts';
 const SESSION_COOKIE = 'disbox_session';
 const DEVICE_COOKIE = 'disbox_device';
 const DEVICE_COOKIE_AGE_MS = 365 * 86_400_000;
+const CEREMONY_COOKIE = 'disbox_passkey';
+const CEREMONY_COOKIE_AGE_MS = 5 * 60_000;
+const RANDOM_ID = /^[\w-]{22}$/;
+const randomId = (): string => randomBytes(16).toString('base64url');
 
 /**
  * Le préfixe `__Host-` impose HTTPS, le chemin `/` et cet hôte seul : c'est le seul nom accepté quand le
@@ -64,7 +68,7 @@ const deviceProof = (id: string, cipher: FieldCipher): string => cipher.mac('dev
 export function deviceIdOf(req: Request, cipher: FieldCipher, secure: boolean): string | null {
   const value = readCookie(req.headers.cookie, cookieName(DEVICE_COOKIE, secure));
   const [id = '', proof = '', ...rest] = (value ?? '').split('.');
-  if (!/^[\w-]{22}$/.test(id) || rest.length > 0) {
+  if (!RANDOM_ID.test(id) || rest.length > 0) {
     return null;
   }
   const given = Buffer.from(proof, 'utf8');
@@ -74,8 +78,21 @@ export function deviceIdOf(req: Request, cipher: FieldCipher, secure: boolean): 
 
 /** Connexion réussie : l'appareil sera reconnu la prochaine fois (il garde son identifiant s'il en a un). */
 export function setDeviceCookie(res: Response, cipher: FieldCipher, knownId: string | null, secure: boolean): void {
-  const id = knownId ?? randomBytes(16).toString('base64url');
+  const id = knownId ?? randomId();
   setCookie(res, DEVICE_COOKIE, `${id}.${deviceProof(id, cipher)}`, secure, DEVICE_COOKIE_AGE_MS);
+}
+
+/** Navigateur qui répond à un défi de clé d'accès, ou `null` s'il n'en a pas demandé récemment. */
+export function ceremonyBrowserOf(req: Request, secure: boolean): string | null {
+  const id = readCookie(req.headers.cookie, cookieName(CEREMONY_COOKIE, secure)) ?? '';
+  return RANDOM_ID.test(id) ? id : null;
+}
+
+/** Identifie, le temps d'un défi, le navigateur qui le demande ; commun à tous ses onglets. */
+export function startCeremony(req: Request, res: Response, secure: boolean): string {
+  const id = ceremonyBrowserOf(req, secure) ?? randomId();
+  setCookie(res, CEREMONY_COOKIE, id, secure, CEREMONY_COOKIE_AGE_MS);
+  return id;
 }
 
 export function requireSession(sessions: SessionStore, site: Site): RequestHandler {

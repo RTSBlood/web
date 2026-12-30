@@ -10,10 +10,12 @@ import {
   parseWebhookUrl,
   previewTypeOf,
   type MigrationBackup,
+  type PasskeyOverview,
   type ServerConfig,
 } from '@disbox/shared';
 import {
   AttemptLimiter,
+  ceremonyBrowserOf,
   clearSessionCookies,
   passwordMatches,
   requireSession,
@@ -21,6 +23,7 @@ import {
   sessionTokenOf,
   setDeviceCookie,
   setSessionCookie,
+  startCeremony,
 } from './auth.ts';
 import { clientNetwork } from './client-address.ts';
 import type { Config } from './config.ts';
@@ -48,7 +51,7 @@ import {
   securityHeaders,
 } from './security.ts';
 import { IntegrityChecker } from './integrity.ts';
-import { PasskeyService, type WebAuthnVerifier } from './passkeys.ts';
+import { PASSKEYS_NEED_ORIGIN, PasskeyService, passkeyRefusal } from './passkeys.ts';
 import { SessionStore } from './sessions.ts';
 import { Site } from './site.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
@@ -72,8 +75,6 @@ export interface AppDeps {
   readonly now?: () => number;
   /** Tests : attentes simulées (reprises vers Discord, ralentissement des connexions). */
   readonly sleep?: Sleep;
-  /** Tests : vérification WebAuthn simulée. */
-  readonly webauthn?: WebAuthnVerifier;
 }
 
 const DRIVE_ID = /^[0-9a-f]{64}$/;
@@ -81,7 +82,8 @@ const DRIVE_ID = /^[0-9a-f]{64}$/;
 const undeclaredProxyWarning = (publicOrigin: string | null): string =>
   'Un reverse proxy transmet les requêtes sans être déclaré : ajoutez DISBOX_TRUST_PROXY=1 (le nombre de proxys)' +
   (publicOrigin === null ? ' et DISBOX_PUBLIC_ORIGIN=https://… (votre adresse)' : '') +
-  ' dans .env, puis redémarrez. D’ici là, Disbox ne sait ni d’où viennent les visiteurs, ni s’ils sont en HTTPS.';
+  ' dans .env, puis redémarrez. D’ici là, Disbox ne sait ni d’où viennent les visiteurs, ni s’ils sont en HTTPS' +
+  (publicOrigin === null ? ', et les clés d’accès sont désactivées.' : '.');
 
 /**
  * Erreurs 4xx levées par Express et ses intergiciels (`http-errors`) : fichier statique absent,
@@ -169,7 +171,6 @@ export function createApp({
   fetch: fetchImpl = globalThis.fetch,
   now = Date.now,
   sleep = abortableSleep,
-  webauthn,
 }: AppDeps): express.Express {
   const files = new FilesRepo(db, cipher);
   const drives = new DrivesRepo(db, files, cipher);
@@ -177,12 +178,16 @@ export function createApp({
   sessions.syncPassword(config.password);
   const site = new Site(config);
   const warnings = [...config.warnings, ...storeWarnings];
+  if (config.trustProxy !== false && config.publicOrigin === null) {
+    logger.warn(PASSKEYS_NEED_ORIGIN);
+    warnings.push(PASSKEYS_NEED_ORIGIN);
+  }
   const guard = new LoginGuard({ cipher, site, logger, now, sleep });
   // La page de connexion demande un défi à chaque chargement : limite plus large que celle du mot de passe.
   const challengeRequests = new AttemptLimiter(30, 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
   const archives = new ArchiveTokens(now);
-  const passkeys = new PasskeyService({ db, publicOrigin: config.publicOrigin, now, ...(webauthn ? { verifier: webauthn } : {}) });
+  const passkeys = new PasskeyService({ db, site, now });
   const trash = new TrashRepo(db, cipher, files, config.trashDays);
 
   const clientFor = (driveId: string): DiscordWebhookClient => {
@@ -308,7 +313,7 @@ export function createApp({
   });
 
   api.get('/session', (req, res) => {
-    res.json({ authenticated: sessions.find(sessionTokenOf(req, site.isSecure(req))) !== null, passkeys: passkeys.count() > 0 });
+    res.json({ authenticated: sessions.find(sessionTokenOf(req, site.isSecure(req))) !== null, passkeys: passkeys.usable(req) });
   });
 
   /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
@@ -320,13 +325,13 @@ export function createApp({
       throw new HttpError('RATE_LIMITED', 'Trop de demandes : réessayez dans une minute.');
     }
     challengeRequests.fail(key);
-    res.json(await passkeys.authenticationOptions(req));
+    res.json(await passkeys.authenticationOptions(req, startCeremony(req, res, site.isSecure(req))));
   });
 
   api.post('/session/passkey', express.json({ limit: '64kb' }), async (req, res) => {
     const attempt = guard.attemptOf(req);
     guard.check(attempt, res);
-    const result = await passkeys.authenticate(req, req.body);
+    const result = await passkeys.authenticate(req, req.body, ceremonyBrowserOf(req, site.isSecure(req)));
     if (result === 'ok') {
       guard.succeeded(attempt);
     } else {
@@ -337,10 +342,7 @@ export function createApp({
       return;
     }
     if (result !== 'ok') {
-      // 404 : le navigateur peut signaler au gestionnaire de mots de passe une clé qui n'existe plus ici.
-      throw result === 'unknown'
-        ? new HttpError('NOT_FOUND', 'Cette clé d’accès n’est plus enregistrée sur ce Disbox.')
-        : new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
+      throw passkeyRefusal(result);
     }
     openSession(req, res, attempt);
     res.status(204).end();
@@ -449,17 +451,24 @@ export function createApp({
   });
 
   api.get('/passkeys', (req, res) => {
-    res.json({ passkeys: passkeys.list(), rpID: passkeys.relyingParty(req).rpID, userId: passkeys.userId() });
+    const rpID = passkeys.relyingParty(req)?.rpID ?? null;
+    const body: PasskeyOverview = {
+      passkeys: passkeys.list(),
+      rpID,
+      userId: passkeys.userId(),
+      disabledReason: rpID === null ? PASSKEYS_NEED_ORIGIN : null,
+    };
+    res.json(body);
   });
 
   /** Ajouter une passkey est une opération sensible : le mot de passe est redemandé. */
   api.post('/passkeys/options', async (req, res) => {
     await confirmPassword(req, res);
-    res.json(await passkeys.registrationOptions(req));
+    res.json(await passkeys.registrationOptions(req, startCeremony(req, res, site.isSecure(req))));
   });
 
   api.post('/passkeys', async (req, res) => {
-    res.status(201).json({ passkey: await passkeys.register(req, req.body) });
+    res.status(201).json({ passkey: await passkeys.register(req, req.body, ceremonyBrowserOf(req, site.isSecure(req))) });
   });
 
   api.patch('/passkeys/:passkeyId', (req, res) => {
@@ -467,7 +476,9 @@ export function createApp({
     res.status(204).end();
   });
 
-  api.delete('/passkeys/:passkeyId', (req, res) => {
+  /** Supprimer une passkey redemande aussi le mot de passe. */
+  api.delete('/passkeys/:passkeyId', async (req, res) => {
+    await confirmPassword(req, res);
     passkeys.remove(String(req.params.passkeyId));
     res.status(204).end();
   });
