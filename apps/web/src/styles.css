@@ -1338,6 +1338,8 @@
 
     &.modal-wide {
       inline-size: min(42rem, calc(100vw - 2rem));
+      /* Un élément atteint au clavier ne se cache pas sous le résultat de la dernière action. */
+      scroll-padding-block-end: 4rem;
     }
 
     /* Enfants directs seulement : les formulaires en ligne (.inline-form) gardent leur flex. */

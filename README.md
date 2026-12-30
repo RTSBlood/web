@@ -348,8 +348,8 @@ lister ses messages : l'identifiant du dernier manifeste est rangé dans le **no
 - Chaque sauvegarde est **relue avant l'envoi**, comme pour une restauration. Un échec (sauvegarde qui ne se relit pas,
   disque plein, Discord injoignable) s'affiche dans **Paramètres → Sauvegardes**.
 - Pour chaque disque, Disbox garde toutes les sauvegardes du dernier jour, puis la plus récente de chacune des
-  `DISBOX_BACKUP_KEEP` dernières périodes (une période dure `DISBOX_BACKUP_INTERVAL_HOURS` heures) : plusieurs
-  sauvegardes à la demande ne chassent pas celles des jours précédents.
+  `DISBOX_BACKUP_KEEP` dernières périodes qui en ont une (une période dure `DISBOX_BACKUP_INTERVAL_HOURS` heures) :
+  plusieurs sauvegardes à la demande ne chassent pas celles des jours précédents.
 
 **Restaurer** (il faut la clé maîtresse de l'installation d'origine) :
 
@@ -370,7 +370,7 @@ lister ses messages : l'identifiant du dernier manifeste est rangé dans le **no
   | `--manifest=<id>` | Prend cette sauvegarde plutôt que la dernière. |
   | `--confirm` | Restaure la sauvegarde, après l'avoir relue et vérifiée en entier. |
   | `--with-passkeys` | Reprend aussi ses clés d'accès. Sans cette option, il faudra les enregistrer de nouveau. |
-  | `--force` | Remplace une base qui n'est pas vide, après une copie de sécurité. |
+  | `--force` | Remplace une base qui n'est pas vide, après une copie de sécurité ; une base abîmée est mise de côté telle quelle. |
   | `--allow-old-format` | Accepte une sauvegarde faite par Disbox 3.0. Son origine ne peut pas être vérifiée : relisez bien ce qu'elle contient. |
 
   Avec Docker : `docker compose stop disbox`, puis
@@ -411,7 +411,9 @@ L'extension ne collecte ni ne transmet aucune donnée.
   (adresse IPv4, bloc `/64` en IPv6) ; les réponses ralentissent quand les échecs se multiplient.
 - **Sessions** gardées par le serveur : **Paramètres → Appareils connectés** les liste et les ferme, une par une ou
   toutes. Changer `DISBOX_PASSWORD` les ferme toutes au démarrage suivant. Le cookie ne contient qu'un jeton aléatoire
-  (`HttpOnly`, `SameSite=Strict`, préfixe `__Host-` en HTTPS). La déconnexion efface aussi les cookies et le cache.
+  (`HttpOnly`, `SameSite=Strict`, préfixe `__Host-` en HTTPS). La déconnexion efface aussi les cookies et le cache
+  (`Clear-Site-Data`) ; les navigateurs effacent alors les cookies de tout le domaine : un autre service sur le même
+  domaine peut demander de se reconnecter.
 - Base chiffrée et authentifiée (voir plus haut) ; contenu des nouveaux fichiers chiffré avant Discord ; morceaux vérifiés
   avant d'être livrés ; sauvegardes dont l'origine est vérifiée avant toute restauration.
 - API refusée aux autres sites (Fetch Metadata, origine des écritures, JSON obligatoire), CSP stricte sans aucun script

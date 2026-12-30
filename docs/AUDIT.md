@@ -559,7 +559,7 @@ tests du comportement voulu (`apps/server/test`, `packages/shared/test`, `apps/w
 | **Base authentifiée** | Trousseau, valeurs chiffrées, clés d'accès et sessions portent une preuve que seule la clé maîtresse permet de produire ; un webhook n'est utilisé que s'il est celui de son disque. Une valeur non chiffrée est signalée, jamais lue (`db:repair` pour l'examiner). Une ligne illisible n'empêche pas d'utiliser le reste. Après une migration, le fichier est réécrit : il ne contient plus que les données actuelles (`VACUUM`, `secure_delete`). | `crypto/keyring.ts`, `crypto/envelope.ts`, `db.ts`, `repair-command.ts` |
 | **Sauvegardes et restauration** | Format DBXB 2, dont l'origine est vérifiable. Restauration en deux temps : résumé, puis confirmation ; tout est préparé et contrôlé dans un fichier à part, au schéma comparé à celui de Disbox. En-tête, tailles et paramètres bornés. Chaque sauvegarde est relue avant l'envoi ; conservation par période ; après une restauration, aucune suppression sur Discord sans accord. | `crypto/backup-format.ts`, `restore.ts`, `backup.ts`, `SetupPage.tsx` |
 | **Fichiers** | Chaque morceau dont l'empreinte est connue est vérifié **avant** d'être livré, chiffré ou non, y compris pour une plage. Une taille inconnue n'est plus annoncée ; un écart interrompt la réponse. La vérification approfondie présente à part ce qui ne peut pas être vérifié. Requêtes vers le CDN limitées aux hôtes prévus, redirections comprises ; identifiants de messages contrôlés dans le client Discord. | `download.ts`, `integrity.ts`, `cdn.ts`, `packages/shared/src/discord.ts` |
-| **Pannes de stockage** | Tâches de fond et démarrage tolérants à un disque plein ; l'échec d'une sauvegarde s'affiche même si la base refuse l'écriture. | `storage-errors.ts` |
+| **Pannes de stockage** | Tâches de fond, démarrage et connexion tolérants à un disque plein ; l'échec d'une sauvegarde s'affiche même si la base refuse l'écriture. Une base abîmée est refusée avec la marche à suivre, et mise de côté par une restauration. Copies incomplètes ou temporaires effacées. | `storage-errors.ts`, `transaction.ts`, `restore-command.ts` |
 | **Noms** | Marques d'écriture bidirectionnelle refusées dans un nouveau nom et rendues visibles ; noms isolés du texte voisin (`<bdi>`). | `packages/shared/src/names.ts`, `FileName.tsx` |
 | **Clés** | Rotation complète (`key:rotate --full`) : clé de données neuve, tout est rechiffré dans une seule transaction vérifiée. | `full-rotation.ts`, `crypto/key-admin.ts` |
 | **Système et dépôt** | Secrets par fichier ou entrée standard, `umask 077`, dossier de données en 0700. Image de base fixée par empreinte, sans script d'installation, mémoire et processus limités. Vérifications automatiques et Dependabot. | `secret-input.ts`, `config.ts`, `Dockerfile`, `.github/` |
@@ -587,12 +587,14 @@ par la 3.0 : la copie d'avant migration sert à revenir en arrière.
 ### Guides modern-web-guidance appliqués (v3.1)
 
 `security` (Fetch Metadata, cookies `__Host-`, HSTS, `Clear-Site-Data`), `accessibility` (focus rendu après chaque
-changement d'écran, noms accessibles, messages annoncés), `passkeys`, `passkey-authentication`, `passkey-management`,
-`search-hidden-content` (`<details>` pour les listes secondaires).
+changement d'écran, noms accessibles, messages annoncés), `accessible-error-announcement` (erreur d'un champ annoncée depuis
+son dialogue, ou lue quand le focus y revient), `passkeys`, `passkey-authentication` (suggestion réarmée après chaque essai),
+`passkey-management`, `search-hidden-content` (`<details>` pour les listes secondaires).
 
 **Écarts assumés** :
 
-- `Clear-Site-Data` sans `"storage"` : les préférences du navigateur (thème, réglages de téléchargement) restent ;
+- `Clear-Site-Data` sans `"storage"` : les préférences du navigateur (thème, réglages de téléchargement) restent. Avec
+  `"cookies"`, les navigateurs effacent ceux de tout le domaine enregistré, sous-domaines compris ;
 - vérification de l'utilisateur **exigée** (`required`) là où le guide propose `preferred` : la clé remplace le mot de
   passe. Une clé sans code ni biométrie ne convient donc pas.
 
