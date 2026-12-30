@@ -11,7 +11,7 @@ import { assertFixtureContent, encryptedFixtureFile } from './encrypted-fixture.
 import { silentLogger } from '../src/logger.ts';
 import { openStore } from '../src/store.ts';
 import { MASTER_KEY, TEST_KDF, startServer, testConfig, testKeys } from './helpers.ts';
-import { snapshotFile } from './migration-helpers.ts';
+import { rawBytes, snapshotFile } from './migration-helpers.ts';
 
 describe('mise à jour d’une base chiffrée de Disbox 3.0 (schéma 8 → 9)', () => {
   const dirs: string[] = [];
@@ -40,6 +40,56 @@ describe('mise à jour d’une base chiffrée de Disbox 3.0 (schéma 8 → 9)', 
     }
     assert.equal(reports.length, 1, 'redémarrage sans nouvelle migration');
     assert.equal(readdirSync(join(dir, 'backups')).length, 1);
+  });
+
+  const MARKER = 'valeur-supprimee-avant-la-mise-a-jour';
+  /** Laisse dans les pages libres du fichier une valeur supprimée avant la mise à jour. */
+  const leaveRemains = (path: string): void => {
+    const db = new DatabaseSync(path);
+    db.exec(`PRAGMA secure_delete = OFF; CREATE TABLE reste (texte TEXT); INSERT INTO reste VALUES ('${MARKER}'); DROP TABLE reste;`);
+    db.close();
+    assert.ok(rawBytes(path).includes(MARKER), 'présente dans les octets avant la mise à jour');
+  };
+
+  it('réécrit le fichier de la base : rien de ce qui a été supprimé n’y reste', () => {
+    const { path } = encryptedFixtureFile(dirs);
+    leaveRemains(path);
+    openDatabase(path, { keys: testKeys() }).db.close();
+    assert.ok(!rawBytes(path).includes(MARKER));
+
+    // Ensuite, ce qui est supprimé est effacé au fur et à mesure.
+    const later = 'valeur-supprimee-apres-la-mise-a-jour';
+    const db = openDatabase(path, { keys: testKeys() }).db;
+    db.prepare("INSERT INTO settings (key, value) VALUES ('essai', ?)").run(later);
+    db.exec("DELETE FROM settings WHERE key = 'essai'");
+    db.close();
+    assert.ok(!rawBytes(path).includes(later));
+  });
+
+  it('signale une réécriture impossible sans arrêter le serveur, et réessaie au démarrage suivant', async () => {
+    const { dir, path } = encryptedFixtureFile(dirs);
+    leaveRemains(path);
+    const warnings: string[] = [];
+    const logger = { ...silentLogger, warn: (message: string) => void warnings.push(message) };
+    const rewrite = (): void => {
+      throw new Error('database or disk is full');
+    };
+    const config = testConfig({ dataDir: dir, databasePath: path });
+    const store = openStore(config, { env: { DISBOX_MASTER_KEY: MASTER_KEY }, logger, kdf: TEST_KDF, rewrite });
+    assert.ok(warnings.some((message) => /réécriture.*database or disk is full/.test(message)));
+    const server = await startServer({ store, config });
+    try {
+      assert.equal(schemaVersion(server.db), 9);
+      await server.login();
+      await assertFixtureContent(server);
+    } finally {
+      await server.close();
+    }
+    openDatabase(path, { keys: testKeys() }).db.close();
+    assert.ok(!rawBytes(path).includes(MARKER), 'réécrite au démarrage suivant');
+    const attempts: number[] = [];
+    openDatabase(path, { keys: testKeys(), rewrite: () => void attempts.push(1) }).db.close();
+    assert.deepEqual(attempts, [], 'une seule fois');
   });
 
   it('annonce une copie d’avant migration chiffrée comme la base', async () => {

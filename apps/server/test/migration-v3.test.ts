@@ -11,7 +11,7 @@ import { MigrationError, SCHEMA_VERSION, openDatabase, schemaVersion, type Migra
 import { silentLogger } from '../src/logger.ts';
 import { openStore } from '../src/store.ts';
 import { MASTER_KEY, TEST_KDF, startServer, testConfig, testKeys, type TestServer } from './helpers.ts';
-import { snapshotFile } from './migration-helpers.ts';
+import { rawBytes, snapshotFile } from './migration-helpers.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 const WEBHOOK_TOKENS = ['faux_jeton_disque_A_', 'faux_jeton_disque_B_', 'faux_jeton_disque_C_'];
@@ -67,18 +67,21 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     return (await response.json()) as T;
   }
 
-  /** Aucun nom, aucun webhook, aucune liste de morceaux ne doit rester lisible dans le fichier. */
+  /**
+   * Aucun nom, aucun webhook, aucune liste de morceaux ne doit rester lisible : ni dans les lignes, ni dans les
+   * octets des fichiers de la base (pages libres, journal), base fermée.
+   */
   function assertNothingInClear(path: string, plain: { files: PlainFile[] }): void {
-    const dump = snapshotFile(path);
+    const bytes = rawBytes(path);
     for (const token of WEBHOOK_TOKENS) {
-      assert.ok(!dump.includes(token), `jeton ${token} en clair`);
+      assert.ok(!bytes.includes(token), `jeton ${token} en clair`);
     }
     for (const file of plain.files) {
       if (typeof file.name === 'string' && file.name.length >= 6) {
-        assert.ok(!dump.includes(JSON.stringify(file.name).slice(1, -1)), `nom « ${file.name} » en clair`);
+        assert.ok(!bytes.includes(Buffer.from(file.name, 'utf8')), `nom « ${file.name} » en clair`);
       }
     }
-    assert.ok(!dump.includes('130000000000'), 'identifiant de message en clair');
+    assert.ok(!bytes.includes('130000000000'), 'identifiant de message en clair');
   }
 
   it('v2 en clair → v3 : mêmes disques, même arborescence, mêmes noms, mêmes morceaux', async () => {

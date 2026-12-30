@@ -7,7 +7,7 @@ import type { FieldCipher } from './crypto/envelope.ts';
 import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
 import { WrongMasterKeyError } from './crypto/master-key.ts';
 import { findPlainValues, sealPlainValues } from './encrypt-database.ts';
-import { PASSKEY_REVIEW_SETTING, SettingsRepo } from './settings.ts';
+import { PASSKEY_REVIEW_SETTING, REWRITE_SETTING, SettingsRepo } from './settings.ts';
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -453,6 +453,8 @@ export interface MigrateOptions {
   readonly faultAfter?: number;
   /** Tests : remplace la copie `VACUUM INTO`. */
   readonly backup?: (db: DatabaseSync, target: string) => void;
+  /** Tests : remplace la réécriture du fichier (`VACUUM`). */
+  readonly rewrite?: (db: DatabaseSync) => void;
   readonly now?: () => Date;
   /** Étapes à appliquer (tests) ; `MIGRATIONS` par défaut. */
   readonly steps?: readonly MigrationStep[];
@@ -514,6 +516,27 @@ function vacuumInto(db: DatabaseSync, target: string): void {
   db.prepare('VACUUM INTO ?').run(target);
 }
 
+/**
+ * Réécrit la base : seules les données actuelles restent dans le fichier, sans les pages libérées par
+ * d'anciennes modifications, puis le journal WAL est vidé. Hors transaction ; demande de la place disque.
+ */
+function rewriteDatabase(db: DatabaseSync): void {
+  db.exec('VACUUM');
+  const { busy } = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number };
+  if (busy !== 0) {
+    throw new Error('journal de la base occupé par un autre programme');
+  }
+}
+
+/** Réécriture demandée par une migration ; la demande n'est retirée qu'en cas de réussite. */
+function rewriteOnce(db: DatabaseSync, rewrite: MigrateOptions['rewrite']): void {
+  (rewrite ?? rewriteDatabase)(db);
+  new SettingsRepo(db).remove(REWRITE_SETTING);
+}
+
+const hasSettings = (db: DatabaseSync): boolean =>
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get() !== undefined;
+
 function quickCheck(db: DatabaseSync): void {
   const problems = db.prepare('PRAGMA foreign_key_check').all();
   if (problems.length > 0) {
@@ -528,8 +551,8 @@ function quickCheck(db: DatabaseSync): void {
 /**
  * Amène la base au schéma courant. Base existante : copie de sécurité d'abord, puis toutes les
  * étapes dans une seule transaction, vérifiées avant `COMMIT`. Au moindre échec : `ROLLBACK`
- * et `MigrationError`, la base reste identique. Les travaux d'après-validation viennent ensuite ; un
- * échec y est seulement signalé dans le rapport. Renvoie `null` si rien n'était à faire.
+ * et `MigrationError`, la base reste identique. Les travaux d'après-validation viennent ensuite, dont la
+ * réécriture du fichier d'une base existante ; un échec y est seulement signalé dans le rapport. Renvoie `null` si rien n'était à faire.
  */
 export function migrate(db: DatabaseSync, options: MigrateOptions = {}): MigrationReport | null {
   const steps = options.steps ?? MIGRATIONS;
@@ -546,8 +569,9 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   }
 
   const date = options.now?.() ?? new Date();
+  const existing = !isEmptyDatabase(db);
   let backupPath: string | null = null;
-  if (options.backupDir && !isEmptyDatabase(db)) {
+  if (options.backupDir && existing) {
     const base = join(options.backupDir, `disbox-avant-v${target}-${timestamp(date)}`);
     backupPath = `${base}.db`;
     // Deux démarrages dans la même seconde (redémarrage automatique après un échec) : nom suivant.
@@ -612,6 +636,10 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
       step.up(context);
     }
     step = undefined;
+    if (existing && hasSettings(db)) {
+      new SettingsRepo(db).set(REWRITE_SETTING, true);
+      context.afterCommit('réécriture du fichier de la base, nouvel essai au prochain démarrage', () => rewriteOnce(db, options.rewrite));
+    }
     for (const { label, verify } of checks) {
       try {
         verify();
@@ -655,6 +683,8 @@ export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> 
   readonly keys: KeyProvider | ((keyringExists: boolean) => KeyProvider);
   /** Appelé après une migration réussie (journal). */
   readonly onMigrated?: (report: MigrationReport) => void;
+  /** Appelé quand la réécriture demandée par une migration précédente échoue encore. */
+  readonly onRewriteFailed?: (reason: string) => void;
   /** Appelé quand une base chiffrée contient des valeurs en clair : elles ne sont ni lues ni modifiées. */
   readonly onPlainValues?: (count: number) => void;
   /** Appelé quand une base vide verrouillée par une autre clé maîtresse a été mise de côté (journal). */
@@ -719,6 +749,8 @@ function setAsideDatabase(path: string, date: Date): string {
 /** Ouvre la base déjà connectée ; `null` si elle doit être mise de côté (voir `openDatabase`). */
 function openConnected(db: DatabaseSync, path: string, options: OpenOptions): Store | null {
   db.exec('PRAGMA busy_timeout = 5000');
+  // Ce qui est supprimé ou remplacé est effacé du fichier, pas seulement marqué comme libre.
+  db.exec('PRAGMA secure_delete = ON');
   if (path !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL');
   }
@@ -751,6 +783,12 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
   db.exec('PRAGMA foreign_keys = ON');
   if (report) {
     options.onMigrated?.(report);
+  } else if (new SettingsRepo(db).get(REWRITE_SETTING, false)) {
+    try {
+      rewriteOnce(db, options.rewrite);
+    } catch (error) {
+      options.onRewriteFailed?.(error instanceof Error ? error.message : String(error));
+    }
   }
   cipher = created ?? provider.cipherFor(db);
   if (options.onPlainValues && isEncryptedSchema(schemaVersion(db))) {

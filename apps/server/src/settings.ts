@@ -25,8 +25,14 @@ export class SettingsRepo {
       .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
       .run(key, JSON.stringify(value));
   }
+
+  remove(key: string): void {
+    this.#db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+  }
 }
 
+/** Le fichier de la base reste à réécrire : posé par chaque migration, retiré une fois la réécriture faite. */
+export const REWRITE_SETTING = 'db.rewriteNeeded';
 export const RENAME_WEBHOOK_SETTING = 'backup.renameWebhook';
 /** La liste des clés d'accès vient d'une mise à jour ou d'une restauration : l'utilisateur doit la relire. */
 export const PASSKEY_REVIEW_SETTING = 'passkeys.reviewNeeded';

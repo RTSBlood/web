@@ -8,7 +8,7 @@ import {
   type ResolvedMasterKey,
 } from './crypto/master-key.ts';
 import type { Config } from './config.ts';
-import { copyNotice, isEncryptedSchema, openDatabase, type MigrationReport, type Store } from './db.ts';
+import { copyNotice, isEncryptedSchema, openDatabase, type MigrationReport, type OpenOptions, type Store } from './db.ts';
 import type { Logger } from './logger.ts';
 
 export interface OpenedStore extends Store {
@@ -25,6 +25,8 @@ export interface OpenStoreOptions {
   readonly logger: Logger;
   /** Tests : paramètres Argon2id allégés. */
   readonly kdf?: Omit<KdfParams, 'salt'>;
+  /** Tests : remplace la réécriture du fichier de la base. */
+  readonly rewrite?: OpenOptions['rewrite'];
 }
 
 function logMigration(logger: Logger, report: MigrationReport): void {
@@ -63,7 +65,7 @@ const plainValuesWarning = (count: number): string =>
  * ML-KEM, recherche de la clé maîtresse, migration, contrôles. Lève `MasterKeyError` ou
  * `MigrationError` avec un message prêt à afficher.
  */
-export function openStore(config: Config, { env = process.env, logger, kdf }: OpenStoreOptions): OpenedStore {
+export function openStore(config: Config, { env = process.env, logger, kdf, rewrite }: OpenStoreOptions): OpenedStore {
   assertPostQuantumSupport();
   let masterKey: ResolvedMasterKey | undefined;
   const warnings: string[] = [];
@@ -72,7 +74,13 @@ export function openStore(config: Config, { env = process.env, logger, kdf }: Op
       masterKey = resolveMasterKey({ env, dataDir: config.dataDir, keyringExists });
       return new MasterKeyring(masterKey.secret, kdf ? { kdf } : {});
     },
+    ...(rewrite ? { rewrite } : {}),
     onMigrated: (report) => logMigration(logger, report),
+    onRewriteFailed: (reason) =>
+      warnings.push(
+        `La réécriture du fichier de la base, demandée par la dernière mise à jour, a encore échoué (${reason}) : libérez de ` +
+          'l’espace disque, puis redémarrez Disbox. La base est utilisable.',
+      ),
     onPlainValues: (count) => warnings.push(plainValuesWarning(count)),
     onSetAside: (path) =>
       logger.warn(
