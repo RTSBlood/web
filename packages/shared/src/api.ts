@@ -121,6 +121,15 @@ export interface BackupOverview {
   }[];
 }
 
+/** Copie de la base faite avant une migration, une restauration ou un changement de clé. */
+export interface MigrationBackup {
+  readonly name: string;
+  readonly size: number;
+  readonly createdAt: string;
+  /** Chiffrée comme la base dont elle vient ; sinon (base v2), elle contient les webhooks en clair. */
+  readonly encrypted: boolean;
+}
+
 /** Élément mis à la corbeille par l'utilisateur (avec tout ce qu'il contient). */
 export interface TrashItem {
   readonly id: number;

@@ -241,6 +241,7 @@ describe('sauvegardes chiffrées sur Discord', () => {
     await assert.rejects(run([discord.url]), /n’est pas vide.*--force/);
     assert.equal(await run([discord.url, '--force']), 1);
     assert.equal(readdirSync(join(dir, 'backups')).filter((name) => name.startsWith('disbox-avant-restauration-')).length, 1);
+    assert.ok(lines.some((line) => /^Copie de sécurité .*chiffrée comme la base dont elle vient/.test(line)));
     assert.ok(lines.some((line) => line.includes('Base restaurée : 1 disque(s)')));
     await assert.rejects(run(['pas une url']), /Usage/);
   });

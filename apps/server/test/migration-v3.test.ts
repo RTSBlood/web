@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
-import { parseChunkList, type DriveSummary, type FileDetail, type FileEntry } from '@disbox/shared';
+import { parseChunkList, type DriveSummary, type FileDetail, type FileEntry, type MigrationBackup } from '@disbox/shared';
 import { isSealedField } from '../src/crypto/envelope.ts';
 import { hasKeyring } from '../src/crypto/keyring.ts';
 import { MasterKeyError } from '../src/crypto/master-key.ts';
@@ -331,8 +331,9 @@ describe('copies d’avant migration (Paramètres)', () => {
       });
       try {
         await server.login();
-        const { files } = (await (await server.request('/api/migration-backups')).json()) as { files: { name: string; size: number }[] };
+        const { files } = (await (await server.request('/api/migration-backups')).json()) as { files: MigrationBackup[] };
         assert.equal(files.length, 1);
+        assert.equal(files[0]?.encrypted, false, 'copie d’une base v2 : en clair');
         assert.match(files[0]?.name ?? '', /^disbox-avant-v\d+-\d{8}-\d{6}\.db$/);
         assert.ok((files[0]?.size ?? 0) > 0);
         assert.equal((await server.request('/api/migration-backups/..%2Fdisbox.db', { method: 'DELETE' })).status, 404, 'hors du dossier : refusé');

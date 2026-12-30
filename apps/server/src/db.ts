@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
@@ -421,7 +421,7 @@ export interface MigrateOptions {
 export interface MigrationReport {
   readonly from: number;
   readonly to: number;
-  /** Copie de la base d'avant migration (non chiffrée), ou `null` pour une base neuve. */
+  /** Copie de la base d'avant migration (chiffrée si elle l'était : schéma 3 et suivants), ou `null` pour une base neuve. */
   readonly backupPath: string | null;
   readonly stats: MigrationStats;
   /** Travaux d'après-validation qui ont échoué : la base est migrée et utilisable malgré tout. */
@@ -430,6 +430,30 @@ export interface MigrationReport {
 
 export function schemaVersion(db: DatabaseSync): number {
   return (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+}
+
+/** Schéma d'une base fermée, lu dans l'en-tête du fichier sans l'ouvrir ; `null` si ce n'est pas une base SQLite. */
+export function fileSchemaVersion(path: string): number | null {
+  const header = Buffer.alloc(100);
+  const file = openSync(path, 'r');
+  try {
+    readSync(file, header, 0, header.length, 0);
+  } finally {
+    closeSync(file);
+  }
+  return header.toString('latin1', 0, 16) === 'SQLite format 3\u0000' ? header.readUInt32BE(60) : null;
+}
+
+/** Les valeurs sensibles d'une base de ce schéma sont chiffrées. */
+export function isEncryptedSchema(schema: number | null): boolean {
+  return schema !== null && schema >= FIRST_KEYRING_SCHEMA;
+}
+
+/** Ce qu'il faut savoir d'une copie de la base avant de la garder ou de la supprimer. */
+export function copyNotice(schema: number | null): string {
+  return isEncryptedSchema(schema)
+    ? 'Elle est chiffrée comme la base dont elle vient : supprimez-la'
+    : "Elle n'est pas chiffrée (elle contient les webhooks en clair) : supprimez-la";
 }
 
 function isEmptyDatabase(db: DatabaseSync): boolean {

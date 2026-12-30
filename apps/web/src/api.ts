@@ -6,6 +6,7 @@ import type {
   FileDetail,
   FileEntry,
   IntegrityReport,
+  MigrationBackup,
   RestoreResult,
   ServerConfig,
   TrashItem,
@@ -122,7 +123,7 @@ export const api = {
   startIntegrity: (driveId: string, deep: boolean) =>
     request<{ report: IntegrityReport }>('POST', `${drivePath(driveId)}/integrity`, { deep }),
   cancelIntegrity: (driveId: string) => request<{ cancelled: boolean }>('DELETE', `${drivePath(driveId)}/integrity`),
-  migrationBackups: () => request<{ files: { name: string; size: number; createdAt: string }[] }>('GET', '/migration-backups'),
+  migrationBackups: () => request<{ files: MigrationBackup[] }>('GET', '/migration-backups'),
   deleteMigrationBackup: (name: string) => request<void>('DELETE', `/migration-backups/${encodeURIComponent(name)}`),
   backups: () => request<BackupOverview>('GET', '/backups'),
   backupNow: () => request<{ running: boolean }>('POST', '/backups'),

@@ -2,7 +2,15 @@ import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import express, { type ErrorRequestHandler, type Request } from 'express';
-import { APP_VERSION, DiscordError, DiscordWebhookClient, parseWebhookUrl, previewTypeOf, type ServerConfig } from '@disbox/shared';
+import {
+  APP_VERSION,
+  DiscordError,
+  DiscordWebhookClient,
+  parseWebhookUrl,
+  previewTypeOf,
+  type MigrationBackup,
+  type ServerConfig,
+} from '@disbox/shared';
 import {
   AttemptLimiter,
   clearSessionCookies,
@@ -20,7 +28,7 @@ import { MasterKeyring } from './crypto/at-rest.ts';
 import { FieldCipher as Cipher } from './crypto/envelope.ts';
 import { unlockKeyring } from './crypto/keyring.ts';
 import { MasterKeyError } from './crypto/master-key.ts';
-import { SCHEMA_VERSION, migrate, schemaVersion } from './db.ts';
+import { SCHEMA_VERSION, fileSchemaVersion, isEncryptedSchema, migrate, schemaVersion } from './db.ts';
 import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
 import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
@@ -317,17 +325,18 @@ export function createApp({
   });
 
   /**
-   * Copies d'avant migration (non chiffrées : elles contiennent les webhooks en clair) : à supprimer
-   * une fois la migration vérifiée.
+   * Copies d'avant migration, à supprimer une fois la migration vérifiée. Celles d'une base chiffrée le
+   * sont aussi ; celle d'une base v2 contient les webhooks en clair.
    */
   const migrationBackupsDir = join(config.dataDir, 'backups');
   const MIGRATION_BACKUP = /^disbox-avant-[\w.-]+\.db$/;
   api.get('/migration-backups', (_req, res) => {
     const names = existsSync(migrationBackupsDir) ? readdirSync(migrationBackupsDir).filter((name) => MIGRATION_BACKUP.test(name)) : [];
     const files = names
-      .map((name) => {
-        const stats = statSync(join(migrationBackupsDir, name));
-        return { name, size: stats.size, createdAt: stats.mtime.toISOString() };
+      .map((name): MigrationBackup => {
+        const path = join(migrationBackupsDir, name);
+        const stats = statSync(path);
+        return { name, size: stats.size, createdAt: stats.mtime.toISOString(), encrypted: isEncryptedSchema(fileSchemaVersion(path)) };
       })
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     res.json({ files });

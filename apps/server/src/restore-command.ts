@@ -6,7 +6,7 @@ import { downloadBackup, restoreInto } from './backup.ts';
 import type { Config } from './config.ts';
 import { MasterKeyring } from './crypto/at-rest.ts';
 import { MasterKeyError, findMasterKey } from './crypto/master-key.ts';
-import { SCHEMA_VERSION, openDatabase } from './db.ts';
+import { SCHEMA_VERSION, copyNotice, openDatabase, schemaVersion } from './db.ts';
 
 export interface RestoreOptions {
   readonly args: readonly string[];
@@ -76,12 +76,14 @@ export async function restoreCommand({ args, env, config, fetch: fetchImpl = glo
     mkdirSync(dir, { recursive: true });
     const copy = join(dir, `disbox-avant-restauration-${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}.db`);
     const db = new DatabaseSync(path);
+    let schema: number;
     try {
+      schema = schemaVersion(db);
       db.prepare('VACUUM INTO ?').run(copy);
     } finally {
       db.close();
     }
-    log(`Copie de sécurité de la base actuelle : ${copy} (non chiffrée : à supprimer une fois la restauration vérifiée).`);
+    log(`Copie de sécurité de la base actuelle : ${copy}. ${copyNotice(schema)} une fois la restauration vérifiée.`);
   }
 
   log('Téléchargement de la sauvegarde depuis Discord…');

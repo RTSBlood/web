@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { MigrationBackup } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { formatBytes, formatDate } from '../lib/format.ts';
 
-type Copy = Awaited<ReturnType<typeof api.migrationBackups>>['files'][number];
-
 /** Paramètres → Copies d'avant migration : affiché seulement s'il en reste. */
 export function MigrationBackups({ onMessage }: { onMessage: (message: string) => void }) {
-  const [files, setFiles] = useState<readonly Copy[]>([]);
+  const [files, setFiles] = useState<readonly MigrationBackup[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -35,8 +34,14 @@ export function MigrationBackups({ onMessage }: { onMessage: (message: string) =
     <section aria-labelledby="settings-migration-copies">
       <h2 id="settings-migration-copies">Copies d’avant migration</h2>
       <p className="notice">
-        Copies de la base faites avant la mise à jour vers Disbox 3. Elles ne sont <strong>pas chiffrées</strong> (elles
-        contiennent les webhooks en clair) : supprimez-les une fois que tout fonctionne.
+        Copies de la base faites avant une mise à jour, une restauration ou un changement de clé : supprimez-les une fois que
+        tout fonctionne.
+        {files.some((file) => !file.encrypted) && (
+          <>
+            {' '}
+            Une copie <strong>non chiffrée</strong> contient les webhooks en clair : commencez par elle.
+          </>
+        )}
       </p>
       <ul className="passkey-list">
         {files.map((file) => (
@@ -44,7 +49,7 @@ export function MigrationBackups({ onMessage }: { onMessage: (message: string) =
             <div>
               <code>{file.name}</code>
               <span className="choice-hint">
-                {formatBytes(file.size)} · {formatDate(file.createdAt)}
+                {formatBytes(file.size)} · {formatDate(file.createdAt)} · {file.encrypted ? 'chiffrée' : <strong>non chiffrée</strong>}
               </span>
             </div>
             <div className="settings-actions">

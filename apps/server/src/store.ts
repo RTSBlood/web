@@ -8,7 +8,7 @@ import {
   type ResolvedMasterKey,
 } from './crypto/master-key.ts';
 import type { Config } from './config.ts';
-import { openDatabase, type MigrationReport, type Store } from './db.ts';
+import { copyNotice, isEncryptedSchema, openDatabase, type MigrationReport, type Store } from './db.ts';
 import type { SealResult } from './encrypt-database.ts';
 import type { Logger } from './logger.ts';
 
@@ -41,10 +41,14 @@ function logMigration(logger: Logger, report: MigrationReport): void {
     logger.warn(warning);
   }
   if (report.backupPath) {
-    logger.warn(
-      `Copie de la base d'avant migration : ${report.backupPath}. Elle n'est pas chiffrée (elle contient les webhooks ` +
-        'en clair) : supprimez-la une fois la migration vérifiée (Paramètres → Copies d’avant migration).',
-    );
+    const notice =
+      `Copie de la base d'avant migration : ${report.backupPath}. ${copyNotice(report.from)} une fois la migration ` +
+      'vérifiée (Paramètres → Copies d’avant migration).';
+    if (isEncryptedSchema(report.from)) {
+      logger.info(notice);
+    } else {
+      logger.warn(notice);
+    }
   }
 }
 

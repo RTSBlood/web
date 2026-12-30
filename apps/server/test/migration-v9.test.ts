@@ -3,11 +3,14 @@ import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
+import type { MigrationBackup } from '@disbox/shared';
 import { rewrapKeyring } from '../src/crypto/keyring.ts';
 import { MasterKeyError } from '../src/crypto/master-key.ts';
 import { MigrationError, openDatabase, schemaVersion, type MigrationReport } from '../src/db.ts';
 import { assertFixtureContent, encryptedFixtureFile } from './encrypted-fixture.ts';
-import { MASTER_KEY, TEST_KDF, startServer, testKeys } from './helpers.ts';
+import { silentLogger } from '../src/logger.ts';
+import { openStore } from '../src/store.ts';
+import { MASTER_KEY, TEST_KDF, startServer, testConfig, testKeys } from './helpers.ts';
 import { snapshotFile } from './migration-helpers.ts';
 
 describe('mise à jour d’une base chiffrée de Disbox 3.0 (schéma 8 → 9)', () => {
@@ -37,6 +40,25 @@ describe('mise à jour d’une base chiffrée de Disbox 3.0 (schéma 8 → 9)', 
     }
     assert.equal(reports.length, 1, 'redémarrage sans nouvelle migration');
     assert.equal(readdirSync(join(dir, 'backups')).length, 1);
+  });
+
+  it('annonce une copie d’avant migration chiffrée comme la base', async () => {
+    const { dir, path } = encryptedFixtureFile(dirs);
+    const config = testConfig({ dataDir: dir, databasePath: path });
+    const lines: string[] = [];
+    const logger = { ...silentLogger, info: (message: string) => void lines.push(message), warn: (message: string) => void lines.push(message) };
+    const store = openStore(config, { env: { DISBOX_MASTER_KEY: MASTER_KEY }, logger, kdf: TEST_KDF });
+    const copy = lines.find((line) => line.startsWith('Copie de la base d'));
+    assert.match(copy ?? '', /chiffrée comme la base dont elle vient/);
+    assert.doesNotMatch(copy ?? '', /en clair/);
+    const server = await startServer({ store, config });
+    try {
+      await server.login();
+      const { files } = (await (await server.request('/api/migration-backups')).json()) as { files: MigrationBackup[] };
+      assert.deepEqual(files.map((file) => file.encrypted), [true]);
+    } finally {
+      await server.close();
+    }
   });
 
   it('annule tout sur une panne au milieu, puis migre au démarrage suivant', () => {
