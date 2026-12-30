@@ -9,6 +9,7 @@ import type {
   MigrationBackup,
   RestoreResult,
   ServerConfig,
+  SessionInfo,
   TrashItem,
   UpdateDriveBody,
   UpdateFileBody,
@@ -85,6 +86,10 @@ export const api = {
   deletePasskey: (id: string) => request<void>('DELETE', `/passkeys/${encodeURIComponent(id)}`),
   login: (password: string) => request<void>('POST', '/session', { password }),
   logout: () => request<void>('DELETE', '/session'),
+  sessions: () => request<{ sessions: SessionInfo[] }>('GET', '/sessions'),
+  closeSession: (id: string) => request<void>('DELETE', `/sessions/${encodeURIComponent(id)}`),
+  /** Ferme toutes les sessions, celle-ci comprise. */
+  closeAllSessions: () => request<void>('DELETE', '/sessions'),
   config: () => request<ServerConfig>('GET', '/config'),
 
   drives: async () => (await request<{ drives: DriveSummary[] }>('GET', '/drives')).drives,

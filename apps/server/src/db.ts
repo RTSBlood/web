@@ -30,6 +30,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS files_unique_name ON files (user_id, ifnull(pa
 const CREATE_NAME_HMAC_INDEX =
   'CREATE UNIQUE INDEX IF NOT EXISTS files_unique_name_hmac ON files (user_id, ifnull(parent_id, 0), name_hmac)';
 
+const CREATE_SESSIONS = `
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  seal TEXT NOT NULL
+)`;
+
 const CREATE_DRIVES = `
 CREATE TABLE IF NOT EXISTS drives (
   id TEXT PRIMARY KEY,
@@ -252,7 +263,7 @@ function migrateLegacyFiles(context: MigrationContext): void {
  * - 8 : connexion par passkey. Table `passkeys` (identifiant d'identifiant en base64url, clé publique,
  *       compteur, transports, nom, AAGUID, sauvegardée ou non, dates de création et de dernier usage).
  * - 9 : base authentifiée. Chaque ligne de `keyring` porte la preuve de son intégrité, scellée avec ses
- *       clés privées.
+ *       clés privées. Table `sessions` : SHA-256 du jeton, libellé d'appareil, dates, sceau de la ligne.
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -394,10 +405,11 @@ export const MIGRATIONS: readonly MigrationStep[] = [
   },
   {
     version: 9,
-    description: 'base authentifiée',
+    description: 'base authentifiée et sessions',
     up(context) {
       context.bindKeyring();
       context.row();
+      context.db.exec(CREATE_SESSIONS);
     },
   },
 ];

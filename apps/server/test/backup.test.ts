@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import type { BackupOverview, DriveSummary, FileEntry } from '@disbox/shared';
+import type { BackupOverview, DriveSummary, FileEntry, SessionInfo } from '@disbox/shared';
 import { manifestIdFromName, parseManifest } from '../src/backup.ts';
 import { openDatabase } from '../src/db.ts';
 import { restoreCommand } from '../src/restore-command.ts';
@@ -180,6 +180,8 @@ describe('sauvegardes chiffrées sur Discord', () => {
       assert.equal(drives[0]?.name, 'Mes archives 🗄️');
       const files = ((await (await target.instance.request(`/api/drives/${drives[0]?.id}/files`)).json()) as { files: FileEntry[] }).files;
       assert.deepEqual(files.map((file) => file.name), names);
+      const sessions = ((await (await target.instance.request('/api/sessions')).json()) as { sessions: SessionInfo[] }).sessions;
+      assert.deepEqual(sessions.map((session) => session.current), [true], 'seule reste la session qui a lancé la restauration');
       // Une installation qui n'est plus vide refuse une nouvelle restauration.
       const again = await target.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url } });
       assert.equal(again.status, 409);

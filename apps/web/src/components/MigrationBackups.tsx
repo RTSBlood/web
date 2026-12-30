@@ -43,7 +43,7 @@ export function MigrationBackups({ onMessage }: { onMessage: (message: string) =
           </>
         )}
       </p>
-      <ul className="passkey-list">
+      <ul className="settings-list" role="list">
         {files.map((file) => (
           <li key={file.name}>
             <div>

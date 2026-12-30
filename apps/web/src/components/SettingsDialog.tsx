@@ -20,6 +20,7 @@ import { BackupSettings } from './BackupSettings.tsx';
 import { IntegritySettings } from './IntegritySettings.tsx';
 import { MigrationBackups } from './MigrationBackups.tsx';
 import { PasskeySettings } from './PasskeySettings.tsx';
+import { SessionSettings } from './SessionSettings.tsx';
 import { Modal } from './Modal.tsx';
 import { TextField, useField } from './TextField.tsx';
 
@@ -37,6 +38,8 @@ interface SettingsDialogProps {
   readonly onIntegrityFinished: () => void;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
+  /** Toutes les sessions viennent d'être fermées, celle-ci comprise. */
+  readonly onSignedOut: () => void;
   readonly onClose: () => void;
 }
 
@@ -285,6 +288,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
           />
 
           <PasskeySettings onMessage={setMessage} />
+
+          <SessionSettings onMessage={setMessage} onSignedOut={props.onSignedOut} />
 
           <MigrationBackups onMessage={setMessage} />
 

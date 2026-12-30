@@ -91,7 +91,7 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
         <p>Connectez-vous sans mot de passe avec l’empreinte, le visage ou le code de votre appareil. Le mot de passe reste utilisable.</p>
       )}
       {list && list.length > 0 && (
-        <ul className="passkey-list">
+        <ul className="settings-list" role="list">
           {list.map((passkey) => (
             <li key={passkey.id}>
               {editing === passkey.id ? (

@@ -18,11 +18,16 @@ export function isSealedField(value: string): boolean {
   return value.startsWith(FIELD_PREFIX);
 }
 
+/** Usages des empreintes à clé : sceau d'une session, comparaison du mot de passe d'un démarrage à l'autre. */
+const MAC_PURPOSES = ['session', 'password'] as const;
+export type MacPurpose = (typeof MAC_PURPOSES)[number];
+
 /** Sous-clés de la clé de données, une par usage. */
 export interface DataKeys {
   readonly field: Buffer;
   readonly nameHmac: Buffer;
   readonly fileKey: Buffer;
+  readonly mac: Readonly<Record<MacPurpose, Buffer>>;
 }
 
 function subkey(dek: Buffer, info: string): Buffer {
@@ -34,6 +39,7 @@ export function deriveDataKeys(dek: Buffer): DataKeys {
     field: subkey(dek, 'disbox/v3/field'),
     nameHmac: subkey(dek, 'disbox/v3/name-hmac'),
     fileKey: subkey(dek, 'disbox/v3/file-key'),
+    mac: Object.fromEntries(MAC_PURPOSES.map((purpose) => [purpose, subkey(dek, `disbox/v3/mac/${purpose}`)])) as Record<MacPurpose, Buffer>,
   };
 }
 
@@ -133,6 +139,11 @@ export class FieldCipher {
   /** Empreinte du nom normalisé : garde l'unicité des noms dans un dossier sans révéler le nom. */
   nameHmac(name: string): string {
     return createHmac('sha256', this.#active.nameHmac).update(normalizeName(name), 'utf8').digest('hex');
+  }
+
+  /** Empreinte à clé (HMAC-SHA-256) d'un texte, avec la clé active : ne peut être refaite sans le trousseau. */
+  mac(purpose: MacPurpose, text: string): Buffer {
+    return createHmac('sha256', this.#active.mac[purpose]).update(text, 'utf8').digest();
   }
 
   sealFileKey(fileId: number, key: Buffer): string {

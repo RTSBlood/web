@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import express, { type ErrorRequestHandler, type Request } from 'express';
+import express, { type ErrorRequestHandler, type Request, type Response } from 'express';
 import {
   APP_VERSION,
   DiscordError,
@@ -11,16 +11,7 @@ import {
   type MigrationBackup,
   type ServerConfig,
 } from '@disbox/shared';
-import {
-  AttemptLimiter,
-  clearSessionCookies,
-  createSessionToken,
-  passwordMatches,
-  requireSession,
-  sessionTokenOf,
-  setSessionCookie,
-  verifySessionToken,
-} from './auth.ts';
+import { AttemptLimiter, clearSessionCookies, passwordMatches, requireSession, sessionOf, sessionTokenOf, setSessionCookie } from './auth.ts';
 import type { Config } from './config.ts';
 import type { MasterKeySource } from './crypto/master-key.ts';
 import { BackupService, downloadBackup, restoreInto } from './backup.ts';
@@ -30,6 +21,7 @@ import { unlockKeyring } from './crypto/keyring.ts';
 import { MasterKeyError } from './crypto/master-key.ts';
 import { SCHEMA_VERSION, fileSchemaVersion, isEncryptedSchema, migrate, schemaVersion } from './db.ts';
 import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
+import { deviceLabel } from './device-label.ts';
 import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
 import { HttpError } from './errors.ts';
@@ -45,6 +37,7 @@ import {
 } from './security.ts';
 import { IntegrityChecker } from './integrity.ts';
 import { PasskeyService, type WebAuthnVerifier } from './passkeys.ts';
+import { SessionStore } from './sessions.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
@@ -156,6 +149,8 @@ export function createApp({
 }: AppDeps): express.Express {
   const files = new FilesRepo(db, cipher);
   const drives = new DrivesRepo(db, files, cipher);
+  const sessions = new SessionStore({ db, cipher, ttlMs: config.sessionTtlMs, idleMs: config.sessionIdleMs, now });
+  sessions.syncPassword(config.password);
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
   const archives = new ArchiveTokens(now);
@@ -209,6 +204,15 @@ export function createApp({
 
   const integrity = new IntegrityChecker({ db, files, clientFor, fetch: fetchImpl, logger, now });
 
+  /** Connexion réussie : nouvelle session, à la place de celle que ce navigateur avait peut-être encore. */
+  const openSession = (req: Request, res: Response): void => {
+    const previous = sessions.find(sessionTokenOf(req));
+    if (previous) {
+      sessions.close(previous.id);
+    }
+    setSessionCookie(req, res, sessions.create(deviceLabel(req.get('user-agent'))), config.sessionTtlMs);
+  };
+
   const driveParam = (req: Request): string => {
     const id = req.params.driveId;
     if (typeof id !== 'string' || !DRIVE_ID.test(id)) {
@@ -250,11 +254,7 @@ export function createApp({
   });
 
   api.get('/session', (req, res) => {
-    const token = sessionTokenOf(req);
-    res.json({
-      authenticated: token !== undefined && verifySessionToken(token, config.sessionSecret, now()),
-      passkeys: passkeys.count() > 0,
-    });
+    res.json({ authenticated: sessions.find(sessionTokenOf(req)) !== null, passkeys: passkeys.count() > 0 });
   });
 
   /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
@@ -279,7 +279,7 @@ export function createApp({
         : new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
     }
     loginAttempts.reset(key);
-    setSessionCookie(req, res, createSessionToken(config.sessionSecret, now() + config.sessionTtlMs), config.sessionTtlMs);
+    openSession(req, res);
     res.status(204).end();
   });
 
@@ -298,16 +298,21 @@ export function createApp({
       throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
     }
     loginAttempts.reset(key);
-    setSessionCookie(req, res, createSessionToken(config.sessionSecret, now() + config.sessionTtlMs), config.sessionTtlMs);
+    openSession(req, res);
     res.status(204).end();
   });
 
-  api.delete('/session', (_req, res) => {
+  /** Déconnexion : la session se ferme côté serveur, puis le navigateur oublie le cookie. */
+  api.delete('/session', (req, res) => {
+    const session = sessions.find(sessionTokenOf(req));
+    if (session) {
+      sessions.close(session.id);
+    }
     clearSessionCookies(res);
     res.status(204).end();
   });
 
-  api.use(requireSession(config.sessionSecret, now));
+  api.use(requireSession(sessions));
   // Après chaque morceau, l'interface renvoie la liste complète (~130 octets par morceau) : 16 Mio
   // couvrent environ 130 000 morceaux, soit 1 Tio avec des morceaux de 8 Mio (512 Kio bloquaient à 32 Gio).
   api.use(express.json({ limit: '16mb' }));
@@ -322,6 +327,28 @@ export function createApp({
       backupIntervalHours: config.backupIntervalHours,
     };
     res.json(body);
+  });
+
+  /** Appareils connectés : liste, fermeture d'une session, fermeture de toutes (celle-ci comprise). */
+  api.get('/sessions', (_req, res) => {
+    res.json({ sessions: sessions.list(sessionOf(res).id) });
+  });
+
+  api.delete('/sessions/:sessionId', (req, res) => {
+    const id = String(req.params.sessionId);
+    if (!sessions.close(id)) {
+      throw new HttpError('NOT_FOUND', 'Cette session est déjà fermée.');
+    }
+    if (id === sessionOf(res).id) {
+      clearSessionCookies(res);
+    }
+    res.status(204).end();
+  });
+
+  api.delete('/sessions', (_req, res) => {
+    sessions.closeAll();
+    clearSessionCookies(res);
+    res.status(204).end();
   });
 
   /**
@@ -599,6 +626,10 @@ export function createApp({
     // La base vient d'être remplacée : schéma à jour, puis trousseau restauré pour tous les dépôts.
     migrate(db, { keys: new MasterKeyring(masterKey) });
     cipher.adopt(Cipher.fromKeyring(unlockKeyring(db, masterKey)));
+    // Aucune session de la sauvegarde ne revient ; celle qui a lancé la restauration reste ouverte.
+    sessions.closeAll();
+    sessions.syncPassword(config.password);
+    sessions.reopen(sessionOf(res));
     clients.clear();
     logger.info('Base restaurée depuis une sauvegarde Discord', { drives: drives.list().length });
     res.json({ drives: drives.list() });

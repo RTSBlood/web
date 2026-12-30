@@ -7,6 +7,7 @@ import { ConfigError, loadConfig, REPO_ROOT, type Config } from './config.ts';
 import { MasterKeyError } from './crypto/master-key.ts';
 import { MigrationError } from './db.ts';
 import { createLogger } from './logger.ts';
+import { removeLegacySessionSecret } from './sessions.ts';
 import { openStore, type OpenedStore } from './store.ts';
 
 const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
@@ -44,6 +45,7 @@ try {
   throw error;
 }
 const { db } = store;
+removeLegacySessionSecret(config.dataDir, logger);
 const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, masterKey: store.masterKey, logger });
 const server = createServer(app);
 const { purger, backups, integrity } = jobsOf(app);

@@ -63,6 +63,19 @@ export interface ServerConfig {
   readonly backupIntervalHours: number;
 }
 
+/** Appareil connecté : une session ouverte. */
+export interface SessionInfo {
+  readonly id: string;
+  /** Navigateur et système, relevés à la connexion : « Firefox sur Linux ». */
+  readonly label: string;
+  readonly createdAt: string;
+  readonly lastUsedAt: string;
+  /** Fermeture automatique si l'appareil ne sert plus d'ici là. */
+  readonly expiresAt: string;
+  /** Session de l'appareil qui fait la demande. */
+  readonly current: boolean;
+}
+
 export type IntegrityReason =
   | 'missing-message'
   | 'missing-attachment'

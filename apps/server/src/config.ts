@@ -1,5 +1,4 @@
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
@@ -17,8 +16,9 @@ export interface Config {
   readonly databasePath: string;
   readonly webDir: string;
   readonly password: string;
-  readonly sessionSecret: Buffer;
   readonly sessionTtlMs: number;
+  /** Durée sans usage au-delà de laquelle une session se ferme ; 0 : pas de limite. */
+  readonly sessionIdleMs: number;
   readonly trustProxy: boolean | number;
   /** Plafond des morceaux en Mio (100 en mode `auto`). */
   readonly chunkCeilingMib: number;
@@ -89,31 +89,6 @@ function readTrustProxy(raw: string | undefined, problems: string[]): boolean | 
   return false;
 }
 
-const SESSION_SECRET_BYTES = 32;
-
-/** Secret fourni par l'environnement, sinon généré une fois et conservé dans le dossier de données. */
-function readSessionSecret(raw: string | undefined, dataDir: string, problems: string[], warnings: string[]): Buffer {
-  if (raw !== undefined && raw.trim() !== '') {
-    if (raw.length < 32) {
-      problems.push('DISBOX_SESSION_SECRET doit contenir au moins 32 caractères (laissez-le vide pour en générer un).');
-    }
-    return Buffer.from(raw, 'utf8');
-  }
-  const path = join(dataDir, 'session-secret');
-  if (existsSync(path)) {
-    const stored = Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url');
-    if (stored.length >= SESSION_SECRET_BYTES) {
-      return stored;
-    }
-    // Un fichier vide ou tronqué (écriture interrompue, disque plein) donnerait une clé HMAC
-    // triviale, donc des sessions falsifiables : on en génère une nouvelle.
-    warnings.push('Le secret de session enregistré était vide ou tronqué : un nouveau a été généré (reconnexion nécessaire).');
-  }
-  const secret = randomBytes(SESSION_SECRET_BYTES);
-  writeFileSync(path, secret.toString('base64url'), { mode: 0o600 });
-  return secret;
-}
-
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const problems: string[] = [];
   const warnings: string[] = [];
@@ -161,6 +136,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
   }
   const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
+  const sessionIdleDays = readInteger(env.DISBOX_SESSION_IDLE_DAYS, 14, [0, 365], 'DISBOX_SESSION_IDLE_DAYS', problems);
+  if ((env.DISBOX_SESSION_SECRET ?? '').trim() !== '') {
+    warnings.push('DISBOX_SESSION_SECRET ne sert plus (les sessions sont rangées dans la base) : vous pouvez retirer cette variable.');
+  }
   const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
 
   const rawLevel = (env.DISBOX_LOG_LEVEL ?? 'info').trim().toLowerCase();
@@ -174,10 +153,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   mkdirSync(dataDir, { recursive: true });
-  const sessionSecret = readSessionSecret(env.DISBOX_SESSION_SECRET, dataDir, problems, warnings);
-  if (problems.length > 0) {
-    throw new ConfigError(problems);
-  }
 
   return {
     host,
@@ -186,8 +161,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databasePath: join(dataDir, 'disbox.db'),
     webDir,
     password,
-    sessionSecret,
     sessionTtlMs: sessionDays * 86_400_000,
+    sessionIdleMs: sessionIdleDays * 86_400_000,
     trustProxy,
     chunkCeilingMib,
     chunkMode,

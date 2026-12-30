@@ -865,6 +865,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           onIntegrityFinished={() => void reload()}
           onAddDrive={onAddDrive}
           onRemoveDrive={() => setDialog({ kind: 'remove-drive' })}
+          onSignedOut={onLogout}
           onClose={() => setDialog((current) => (current?.kind === 'settings' ? null : current))}
         />
       )}

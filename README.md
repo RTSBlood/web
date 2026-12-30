@@ -148,7 +148,6 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | `DISBOX_PASSWORD` | *(obligatoire)* | Mot de passe de l'interface (12 caractères ou plus recommandés). |
 | `DISBOX_MASTER_KEY` | générée | Clé maîtresse du chiffrement au repos (32 caractères ou plus). Vide : générée dans le dossier de données (avertissement). |
 | `DISBOX_MASTER_KEY_FILE` | — | Fichier contenant la clé maîtresse (secret Docker `/run/secrets/…`). |
-| `DISBOX_SESSION_SECRET` | généré | Secret de signature des sessions (32 caractères minimum). Vide : généré et conservé dans le dossier de données. |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | Adresse et port d'écoute (imposés dans le conteneur Docker). |
 | `DISBOX_DATA_DIR` | `./data` | Dossier de la base, des copies d'avant migration et des fichiers temporaires. |
 | `DISBOX_CHUNK_SIZE_MIB` | `auto` | `auto` (le maximum accepté par Discord) ou un plafond de 1 à 100 Mio. |
@@ -157,7 +156,8 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | `DISBOX_BACKUP_INTERVAL_HOURS` | `24` | Sauvegarde chiffrée de la base sur Discord (si elle a changé) ; `0` = désactivée. |
 | `DISBOX_BACKUP_KEEP` | `7` | Sauvegardes conservées par disque. |
 | `DISBOX_PUBLIC_ORIGIN` | — | Adresse publique (`https://disbox.exemple.fr`) derrière un proxy : identité des clés d'accès. |
-| `DISBOX_SESSION_DAYS` | `30` | Durée d'une session. |
+| `DISBOX_SESSION_DAYS` | `30` | Durée d'une session, en jours. |
+| `DISBOX_SESSION_IDLE_DAYS` | `14` | Jours sans usage au bout desquels une session se ferme ; `0` = pas de limite. |
 | `DISBOX_TRUST_PROXY` | `false` | Nombre de reverse proxys devant Disbox (1 en général), pour HTTPS et les adresses IP. |
 | `DISBOX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error`. Ni clé, ni jeton de webhook, ni nom de fichier dans les journaux. |
 | `DISBOX_BIND` / `DISBOX_PORT` | `127.0.0.1` / `8080` | Docker uniquement : adresse et port publiés sur l'hôte. |

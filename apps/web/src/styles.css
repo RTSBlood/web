@@ -937,7 +937,7 @@
     }
   }
 
-  .passkey-list {
+  .settings-list {
     display: grid;
     gap: 0.75rem;
     justify-self: stretch;

@@ -31,7 +31,7 @@ const MANIFEST_FORMAT = 'disbox-backup';
 const NAME_PREFIX = 'Disbox · ';
 const MAX_CONTENT = 1_900;
 /** Tables qui ne comptent pas pour savoir si la base a changé depuis la dernière sauvegarde. */
-const IGNORED_TABLES = new Set(['backups', 'integrity_reports']);
+const IGNORED_TABLES = new Set(['backups', 'integrity_reports', 'sessions']);
 
 export interface BackupPart {
   readonly m: string;

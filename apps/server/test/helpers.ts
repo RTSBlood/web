@@ -42,8 +42,8 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     databasePath: ':memory:',
     webDir: join(tmpdir(), 'disbox-interface-absente'),
     password: PASSWORD,
-    sessionSecret: Buffer.alloc(32, 7),
     sessionTtlMs: 3_600_000,
+    sessionIdleMs: 0,
     trustProxy: false,
     chunkCeilingMib: 100,
     chunkMode: 'auto',
@@ -59,6 +59,15 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
 }
 
 type TestInit = RequestInit & { json?: unknown };
+
+/** Cookie `nom=valeur` posé par une réponse, prêt à être renvoyé ; `undefined` s'il est absent ou effacé. */
+export function cookieFrom(response: Response, name: string): string | undefined {
+  const pair = response.headers
+    .getSetCookie()
+    .map((header) => header.split(';')[0] ?? '')
+    .find((cookie) => cookie.startsWith(`${name}=`));
+  return pair === `${name}=` ? undefined : pair;
+}
 
 export interface TestServer {
   readonly url: string;
@@ -124,9 +133,8 @@ export async function startServer(
     async login() {
       const response = await request('/api/session', { method: 'POST', json: { password: PASSWORD } });
       assert.equal(response.status, 204);
-      const [setCookie] = response.headers.getSetCookie();
-      assert.ok(setCookie);
-      cookie = setCookie.split(';')[0];
+      cookie = cookieFrom(response, 'disbox_session') ?? cookieFrom(response, '__Host-disbox_session');
+      assert.ok(cookie);
     },
     close() {
       purger.stop();

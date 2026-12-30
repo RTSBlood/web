@@ -1,33 +1,11 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Request, RequestHandler, Response } from 'express';
 import { HttpError } from './errors.ts';
+import type { Session, SessionStore } from './sessions.ts';
 
-const TOKEN_VERSION = 'v1';
 /** Le préfixe `__Host-` impose HTTPS : en HTTP (réseau local), on garde un nom simple. */
 const SECURE_COOKIE = '__Host-disbox_session';
 const PLAIN_COOKIE = 'disbox_session';
-
-/** Jeton sans état : `v1.<expiration>.<aléa>.<HMAC-SHA256>`. */
-export function createSessionToken(secret: Buffer, expiresAt: number): string {
-  const payload = `${TOKEN_VERSION}.${expiresAt}.${randomBytes(16).toString('base64url')}`;
-  const mac = createHmac('sha256', secret).update(payload).digest('base64url');
-  return `${payload}.${mac}`;
-}
-
-export function verifySessionToken(token: string, secret: Buffer, now: number): boolean {
-  const parts = token.split('.');
-  if (parts.length !== 4 || parts[0] !== TOKEN_VERSION) {
-    return false;
-  }
-  const [version, expires, nonce, mac = ''] = parts;
-  const expected = createHmac('sha256', secret).update(`${version}.${expires}.${nonce}`).digest();
-  const given = Buffer.from(mac, 'base64url');
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-    return false;
-  }
-  const expiresAt = Number(expires);
-  return Number.isSafeInteger(expiresAt) && expiresAt > now;
-}
 
 /** Comparaison en temps constant, quelle que soit la longueur des mots de passe. */
 export function passwordMatches(input: unknown, expected: string): boolean {
@@ -73,15 +51,21 @@ export function clearSessionCookies(res: Response): void {
   res.clearCookie(PLAIN_COOKIE, { path: '/', httpOnly: true, sameSite: 'strict' });
 }
 
-export function requireSession(secret: Buffer, now: () => number): RequestHandler {
-  return (req, _res, next) => {
-    const token = sessionTokenOf(req);
-    if (token === undefined || !verifySessionToken(token, secret, now())) {
+export function requireSession(sessions: SessionStore): RequestHandler {
+  return (req, res, next) => {
+    const session = sessions.find(sessionTokenOf(req));
+    if (!session) {
       next(new HttpError('UNAUTHENTICATED', 'Session expirée ou absente : reconnectez-vous.'));
       return;
     }
+    res.locals.session = session;
     next();
   };
+}
+
+/** Session de la requête (routes placées après `requireSession`). */
+export function sessionOf(res: Response): Session {
+  return res.locals.session as Session;
 }
 
 /** Limite les essais de mot de passe par adresse IP sur une fenêtre fixe. */
