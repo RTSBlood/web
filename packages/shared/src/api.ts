@@ -16,6 +16,8 @@ export interface FileEntry {
   readonly status: FileStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** Nom abîmé en base, remplacé ici : l'élément peut seulement être supprimé (un dossier s'ouvre encore). */
+  readonly unreadable?: true;
 }
 
 /** Empreinte du fichier local, pour reprendre un envoi interrompu avec le bon fichier. */
@@ -48,6 +50,8 @@ export interface DriveSummary {
   readonly backupEnabled: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** Nom ou webhook abîmé en base : le disque ne s'ouvre pas, il peut seulement être retiré. */
+  readonly unreadable?: true;
 }
 
 /** D'où vient la clé maîtresse : variable, fichier, ou dossier de données (`generated` : créée à ce démarrage). */
@@ -190,6 +194,8 @@ export interface TrashItem {
   readonly purgeAt: string | null;
   /** Suppression définitive en cours. */
   readonly purging: boolean;
+  /** Nom abîmé en base, remplacé ici : l'élément ne peut pas être restauré. */
+  readonly unreadable?: true;
 }
 
 export interface RestoreResult {

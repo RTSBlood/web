@@ -8,9 +8,9 @@ import {
   type RestoreResult,
   type TrashItem,
 } from '@disbox/shared';
-import type { FieldCipher } from './crypto/envelope.ts';
+import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError } from './errors.ts';
-import { citedMessageIds, type FilesRepo } from './files-repo.ts';
+import { citedMessageIds, unreadableName, type FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
 
 const DAY_MS = 86_400_000;
@@ -52,7 +52,7 @@ export class TrashRepo {
 
   /** Met un élément et tout son contenu à la corbeille, en une transaction. */
   trash(driveId: string, id: number): TrashItem {
-    this.#files.detail(driveId, id);
+    this.#files.requireEntry(driveId, id);
     const now = this.#now();
     this.#db.exec('SAVEPOINT trash');
     try {
@@ -100,7 +100,10 @@ export class TrashRepo {
             .prepare("SELECT id FROM files WHERE user_id = ? AND id = ? AND type = 'directory' AND deleted_at IS NULL")
             .get(driveId, root.original_parent_id) as { id: number } | undefined);
     const destination = parent?.id ?? null;
-    const name = this.#cipher.decrypt('files', 'name', root.id, root.name);
+    const name = this.#nameOf(root);
+    if (name === null) {
+      throw new HttpError('CONFLICT', 'Cet élément est illisible (donnée chiffrée altérée) : il peut seulement être supprimé.');
+    }
     const free = nextAvailableName(name, this.#files.namesIn(driveId, destination));
     this.#db.exec('SAVEPOINT restore');
     try {
@@ -160,6 +163,18 @@ export class TrashRepo {
     return this.#toItem(root, new Map(this.#files.list(driveId).map((entry) => [entry.id, entry])));
   }
 
+  /** Nom de l'élément, ou `null` si la base ne permet plus de le lire. */
+  #nameOf(root: TrashRoot): string | null {
+    try {
+      return this.#cipher.decrypt('files', 'name', root.id, root.name);
+    } catch (error) {
+      if (error instanceof FieldDecryptionError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   #toItem(root: TrashRoot, live: ReadonlyMap<number, { id: number; parentId: number | null; name: string }>): TrashItem {
     let originalPath: string | null = '/';
     if (root.original_parent_id !== null) {
@@ -173,9 +188,11 @@ export class TrashRepo {
       }
       originalPath = names.length === 0 ? null : `/${names.join('/')}`;
     }
+    const name = this.#nameOf(root);
     return {
       id: root.id,
-      name: this.#cipher.decrypt('files', 'name', root.id, root.name),
+      name: name ?? unreadableName(root.type, root.id),
+      ...(name === null ? { unreadable: true } : {}),
       type: root.type,
       size: root.size,
       count: root.count,

@@ -188,6 +188,13 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                             {item.name}
                           </span>
                         </span>
+                        {item.unreadable && (
+                          <span className="badge badge-danger" title="Son nom est abîmé dans la base : il ne peut pas être restauré">
+                            <Icon name="alert" />
+                            Illisible
+                            <span className="visually-hidden"> : ne peut pas être restauré</span>
+                          </span>
+                        )}
                         {item.count > 1 && <span className="badge">{countLabel(item.count - 1, 'élément', 'éléments')} dedans</span>}
                       </div>
                     </th>
@@ -218,7 +225,7 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                           className="icon-button"
                           aria-label={`Restaurer ${quoted}`}
                           title="Restaurer"
-                          disabled={disabled}
+                          disabled={disabled || item.unreadable}
                           onClick={() => restore(item)}
                         >
                           <Icon name="restore" />

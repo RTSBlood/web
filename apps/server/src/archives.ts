@@ -95,7 +95,7 @@ export function selectedRoots(files: readonly FileEntry[], ids: readonly number[
 
 /**
  * Arborescence à mettre dans le ZIP : dossiers (vides compris) et fichiers complets, noms rendus
- * compatibles avec Windows et départagés. Les envois inachevés sont ignorés.
+ * compatibles avec Windows et départagés. Les envois inachevés et les fichiers illisibles sont ignorés.
  */
 export function archiveItems(
   repo: FilesRepo,
@@ -123,7 +123,7 @@ export function archiveItems(
       }
       return;
     }
-    if (entry.status !== 'complete') {
+    if (entry.status !== 'complete' || entry.unreadable) {
       return;
     }
     const detail = repo.detail(driveId, entry.id);

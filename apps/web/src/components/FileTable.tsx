@@ -34,6 +34,11 @@ interface FileTableProps {
   readonly actions: RowActions;
 }
 
+const UNREADABLE_HINT: Record<FileEntry['type'], string> = {
+  file: 'son nom est abîmé dans la base, il peut seulement être supprimé',
+  directory: 'son nom est abîmé dans la base, son contenu reste accessible',
+};
+
 function FileName({ name }: { name: string }) {
   const { base, extension } = splitName(name);
   // L'extension reste visible quand le nom est tronqué ; le nom complet reste le nom accessible.
@@ -68,7 +73,9 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
   const busy = transfer !== undefined && (transfer.status === 'running' || transfer.status === 'queued');
   const isFolder = entry.type === 'directory';
   const quoted = `« ${entry.name} »`;
-  const previewable = !isFolder && entry.status === 'complete' && previewTypeOf(entry.name) !== null;
+  // Illisible : l'élément se supprime, et un dossier s'ouvre encore ; rien d'autre.
+  const usable = entry.status === 'complete' && !entry.unreadable;
+  const previewable = !isFolder && usable && previewTypeOf(entry.name) !== null;
   return (
     <tr
       data-status={entry.status}
@@ -119,6 +126,12 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
           <span className="badge badge-warning">Envoi interrompu</span>
         ) : entry.status === 'deleting' ? (
           <span className="badge badge-warning">Suppression interrompue</span>
+        ) : entry.unreadable ? (
+          <span className="badge badge-danger" title={UNREADABLE_HINT[entry.type]}>
+            <Icon name="alert" />
+            Illisible
+            <span className="visually-hidden"> : {UNREADABLE_HINT[entry.type]}</span>
+          </span>
         ) : damaged ? (
           <span className="badge badge-danger" title="Signalé par la dernière vérification d’intégrité (Paramètres)">
             <Icon name="alert" />
@@ -145,7 +158,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
               <Icon name="eye" />
             </button>
           )}
-          {entry.status === 'complete' && (
+          {usable && (
             <button
               type="button"
               className="icon-button"
@@ -161,7 +174,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
               <Icon name="resume" />
             </button>
           )}
-          {entry.status === 'complete' && (
+          {usable && (
             <>
               <button type="button" className="icon-button" aria-label={`Renommer ${quoted}`} title="Renommer" onClick={() => actions.rename(entry)} disabled={busy}>
                 <Icon name="rename" />

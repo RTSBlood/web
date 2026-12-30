@@ -54,7 +54,19 @@ export class DrivesRepo {
 
   list(): DriveSummary[] {
     const rows = this.#db.prepare('SELECT * FROM drives ORDER BY created_at').all() as unknown as DriveRow[];
-    return rows.map((row) => toSummary(this.#decode(row)));
+    return rows.map((row) => this.#listed(row));
+  }
+
+  /** Un disque illisible reste dans la liste, sous un nom de remplacement : les autres restent utilisables. */
+  #listed(row: DriveRow): DriveSummary {
+    try {
+      return toSummary(this.#decode(row));
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return { ...toSummary({ ...row, name: `Disque illisible (${row.id.slice(0, 8)})` }), unreadable: true };
+      }
+      throw error;
+    }
   }
 
   get(id: string): DriveSummary {
@@ -137,8 +149,10 @@ export class DrivesRepo {
 
   /** Retire le disque de la liste ; ses métadonnées restent pour pouvoir le réajouter plus tard. */
   remove(id: string): void {
-    this.#row(id);
-    this.#db.prepare('DELETE FROM drives WHERE id = ?').run(id);
+    // Sans lire la ligne : un disque illisible se retire aussi.
+    if (Number(this.#db.prepare('DELETE FROM drives WHERE id = ?').run(id).changes) === 0) {
+      throw new HttpError('NOT_FOUND', 'Disque introuvable.');
+    }
   }
 
   #decode(row: DriveRow): DriveRow {

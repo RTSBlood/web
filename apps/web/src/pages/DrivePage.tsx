@@ -675,6 +675,14 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             ) : loadError !== null ? (
               <div className="panel-error" role="alert">
                 <p>{loadError}</p>
+                {drive.unreadable && (
+                  <>
+                    <p>Retirez ce disque, puis ajoutez à nouveau le même webhook : ses dossiers et ses fichiers reviendront.</p>
+                    <button type="button" className="button danger-outline" onClick={() => setDialog({ kind: 'remove-drive' })}>
+                      Retirer ce disque…
+                    </button>
+                  </>
+                )}
                 <button type="button" className="button" onClick={() => void reload()}>
                   Réessayer
                 </button>

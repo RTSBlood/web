@@ -120,7 +120,8 @@ export function App() {
       />
     );
   } else {
-    const drive = phase.drives.find((item) => item.id === driveId) ?? phase.drives[0];
+    // Sans choix précédent, un disque lisible d'abord.
+    const drive = phase.drives.find((item) => item.id === driveId) ?? phase.drives.find((item) => !item.unreadable) ?? phase.drives[0];
     if (drive) {
       content = (
         <DrivePage

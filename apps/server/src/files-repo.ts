@@ -95,6 +95,11 @@ function isIdCollision(error: unknown): boolean {
   return error instanceof Error && error.message.includes('UNIQUE constraint failed: files.id');
 }
 
+/** Nom affiché à la place d'un nom que la base ne permet plus de lire. */
+export function unreadableName(type: FileType, id: number): string {
+  return `${type === 'directory' ? 'Dossier' : 'Fichier'} illisible n° ${id}`;
+}
+
 function notFound(): HttpError {
   return new HttpError('NOT_FOUND', 'Fichier ou dossier introuvable.');
 }
@@ -142,8 +147,27 @@ export class FilesRepo {
       .prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ? AND deleted_at IS NULL`)
       .all(driveId) as unknown as StoredRow[];
     return rows
-      .map((row) => toEntry(this.#decode(row)))
+      .map((row) => this.#listed(row))
       .sort((a, b) => (a.parentId ?? 0) - (b.parentId ?? 0) || collator.compare(a.name, b.name) || a.id - b.id);
+  }
+
+  /** Une ligne illisible garde sa place dans la liste, sous un nom de remplacement. */
+  #listed(row: StoredRow): FileEntry {
+    try {
+      return toEntry(this.#decrypt(row));
+    } catch (error) {
+      if (error instanceof FieldDecryptionError) {
+        return { ...toEntry({ ...row, name: unreadableName(row.type, row.id) }), unreadable: true };
+      }
+      throw error;
+    }
+  }
+
+  /** Vérifie qu'un élément existe hors de la corbeille, même s'il est illisible. */
+  requireEntry(driveId: string, id: number): void {
+    if (this.#db.prepare('SELECT 1 FROM files WHERE user_id = ? AND id = ? AND deleted_at IS NULL').get(driveId, id) === undefined) {
+      throw notFound();
+    }
   }
 
   detail(driveId: string, id: number): FileDetail {
@@ -328,7 +352,7 @@ export class FilesRepo {
     const rows = this.#db
       .prepare(`SELECT ${LIST_COLUMNS} FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ? AND deleted_at IS NULL`)
       .all(driveId, parentId ?? 0) as unknown as StoredRow[];
-    return new Set(rows.map((row) => this.#decode(row).name));
+    return new Set(rows.map((row) => this.#listed(row).name));
   }
 
   /**
@@ -340,14 +364,18 @@ export class FilesRepo {
     return Number(result.changes);
   }
 
+  #decrypt(row: StoredRow): FileRow {
+    return {
+      ...row,
+      name: this.#cipher.decrypt('files', 'name', row.id, row.name),
+      content: this.#cipher.decryptNullable('files', 'content', row.id, row.content),
+      source: this.#cipher.decryptNullable('files', 'source', row.id, row.source),
+    };
+  }
+
   #decode(row: StoredRow): FileRow {
     try {
-      return {
-        ...row,
-        name: this.#cipher.decrypt('files', 'name', row.id, row.name),
-        content: this.#cipher.decryptNullable('files', 'content', row.id, row.content),
-        source: this.#cipher.decryptNullable('files', 'source', row.id, row.source),
-      };
+      return this.#decrypt(row);
     } catch (error) {
       if (error instanceof FieldDecryptionError) {
         throw new HttpError('CONFLICT', 'Les métadonnées de cet élément sont illisibles (donnée chiffrée altérée).', {
