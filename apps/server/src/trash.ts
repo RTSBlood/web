@@ -12,6 +12,7 @@ import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError } from './errors.ts';
 import { citedMessageIds, unreadableName, type FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
+import { PURGE_SUSPENDED_SETTING, SettingsRepo } from './settings.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -218,9 +219,11 @@ export interface PurgerDeps {
  * Suppressions définitives, côté serveur (le navigateur peut être fermé) : messages Discord d'abord,
  * au rythme permis par Discord, puis lignes de la base. Une purge interrompue (redémarrage, Discord
  * injoignable) reprend au passage suivant : les éléments concernés gardent le statut `deleting`.
+ * Après la restauration d'une sauvegarde, rien n'est supprimé avant l'accord de l'utilisateur (`resume`).
  */
 export class TrashPurger {
   readonly #deps: PurgerDeps;
+  readonly #settings: SettingsRepo;
   readonly #now: () => number;
   readonly #controller = new AbortController();
   #running: Promise<void> | null = null;
@@ -229,11 +232,30 @@ export class TrashPurger {
 
   constructor(deps: PurgerDeps) {
     this.#deps = deps;
+    this.#settings = new SettingsRepo(deps.db);
     this.#now = deps.now ?? Date.now;
+  }
+
+  /** Date de la restauration depuis laquelle les suppressions définitives sont suspendues, ou `null`. */
+  get suspendedSince(): string | null {
+    return this.#settings.get<string | null>(PURGE_SUSPENDED_SETTING, null);
+  }
+
+  /** L'utilisateur a vérifié la base restaurée : les suppressions reprennent. */
+  resume(): void {
+    this.#settings.remove(PURGE_SUSPENDED_SETTING);
+    this.schedule();
   }
 
   /** Premier passage tout de suite, puis toutes les heures. */
   start(intervalMs = 3_600_000): void {
+    const since = this.suspendedSince;
+    if (since !== null) {
+      this.#deps.logger.warn(
+        'Suppressions définitives suspendues depuis la restauration de la base : vérifiez vos fichiers, puis reprenez-les dans Paramètres → Sauvegardes',
+        { since },
+      );
+    }
     this.schedule();
     this.#timer ??= setInterval(() => this.schedule(), intervalMs);
     this.#timer.unref();
@@ -275,6 +297,9 @@ export class TrashPurger {
 
   async #run(): Promise<void> {
     const { db, retentionDays } = this.#deps;
+    if (this.suspendedSince !== null) {
+      return;
+    }
     if (retentionDays > 0) {
       const cutoff = new Date(this.#now() - retentionDays * DAY_MS).toISOString();
       db.prepare("UPDATE files SET status = 'deleting' WHERE deleted_at IS NOT NULL AND deleted_at <= ? AND status <> 'deleting'").run(cutoff);

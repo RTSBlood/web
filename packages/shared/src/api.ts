@@ -163,6 +163,11 @@ export interface BackupOverview {
   readonly keep: number;
   readonly renameWebhook: boolean;
   readonly running: boolean;
+  /**
+   * Date de la restauration depuis laquelle plus rien n'est supprimé sur Discord (corbeille, anciennes
+   * sauvegardes), jusqu'à l'accord de l'utilisateur ; `null` en temps normal.
+   */
+  readonly purgeSuspendedSince: string | null;
   readonly drives: readonly {
     readonly driveId: string;
     readonly name: string;

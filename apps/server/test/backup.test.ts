@@ -14,7 +14,7 @@ import {
   type RestoreSummary,
   type SessionInfo,
 } from '@disbox/shared';
-import { downloadBackup, formatManifest, manifestIdFromName, parseManifest, type BackupPart } from '../src/backup.ts';
+import { downloadBackup, expiredBackups, formatManifest, manifestIdFromName, parseManifest, type BackupPart } from '../src/backup.ts';
 import { openDatabase } from '../src/db.ts';
 import { restoreCommand } from '../src/restore-command.ts';
 import { FakeDiscord } from './fake-discord.ts';
@@ -129,15 +129,17 @@ describe('sauvegardes chiffrées sur Discord', () => {
     }
   });
 
-  it('ne garde que les dernières sauvegardes et supprime les anciennes de Discord', async () => {
+  it('ne garde que la dernière sauvegarde de chaque jour et supprime les plus anciennes de Discord', async () => {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
-    const { instance } = await server(discord, { keep: 2 });
+    let clock = Date.parse('2026-12-20T10:00:00Z');
+    const { instance } = await server(discord, { keep: 2, now: () => clock });
     try {
       await addDrive(instance);
       const manifests: string[] = [];
       for (let round = 0; round < 3; round += 1) {
         await backupNow(instance);
         manifests.push((await overview(instance)).drives[0]?.last?.manifestId ?? '');
+        clock += 25 * 3_600_000;
       }
       assert.equal(discord.message(manifests[0] ?? ''), undefined, 'la plus ancienne a disparu de Discord');
       assert.ok(discord.message(manifests[1] ?? ''));
@@ -148,14 +150,80 @@ describe('sauvegardes chiffrées sur Discord', () => {
     }
   });
 
+  it('garde les sauvegardes des jours précédents après plusieurs sauvegardes à la demande', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    let clock = Date.parse('2026-12-20T10:00:00Z');
+    const { instance } = await server(discord, { keep: 2, now: () => clock });
+    try {
+      await addDrive(instance);
+      const manifests: string[] = [];
+      const backup = async (): Promise<void> => {
+        await backupNow(instance);
+        manifests.push((await overview(instance)).drives[0]?.last?.manifestId ?? '');
+      };
+      await backup();
+      clock += 25 * 3_600_000;
+      for (let round = 0; round < 4; round += 1) {
+        await backup();
+        clock += 60_000;
+      }
+      assert.deepEqual(manifests.map((id) => discord.message(id) !== undefined), [true, true, true, true, true]);
+      clock += 25 * 3_600_000;
+      await backup();
+      // Deux périodes : celle d'aujourd'hui, et la dernière sauvegarde de la veille.
+      assert.deepEqual(manifests.map((id) => discord.message(id) !== undefined), [false, false, false, false, true, true]);
+    } finally {
+      await instance.close();
+    }
+  });
+
+  it('choisit les sauvegardes à retirer : dernier jour gardé en entier, puis une par période', () => {
+    const now = Date.parse('2026-12-20T12:00:00Z');
+    const HOUR = 3_600_000;
+    const at = (...hours: number[]) => hours.map((age, id) => ({ id, createdAt: new Date(now - age * HOUR).toISOString() }));
+    const expired = (hours: number[], keep: number, periodHours = 24): number[] =>
+      expiredBackups(at(...hours), { keep, periodMs: periodHours * HOUR, now }).map(({ id }) => id);
+    assert.deepEqual(expired([], 2), []);
+    assert.deepEqual(expired([1, 2, 3, 4, 23], 1), [], 'moins de 24 h');
+    assert.deepEqual(expired([1, 25, 49, 73], 3), [3]);
+    assert.deepEqual(expired([1, 40, 41, 42], 3), [2, 3], 'la plus récente de sa période');
+    assert.deepEqual(expired([1, 500, 2_000, 9_000], 4), [], 'base rarement modifiée : l’âge seul ne compte pas');
+    assert.deepEqual(expired([900], 1), [], 'jamais la dernière');
+    assert.deepEqual(expired([1, 25, 31, 37, 43], 7, 6), [], 'périodes plus courtes');
+    assert.deepEqual(expired([-5, 30], 1), [1], 'horloge reculée');
+  });
+
+  it('relit chaque sauvegarde avant de l’envoyer : celle qui ne se relit pas est signalée, et ne part pas', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const { instance, dir } = await server(discord);
+    try {
+      await addDrive(instance);
+      const { created_at: original } = instance.db.prepare('SELECT created_at FROM keyring').get() as { created_at: string };
+      instance.db.prepare('UPDATE keyring SET created_at = ?').run('2020-01-01T00:00:00.000Z');
+      await backupNow(instance);
+      const failed = (await overview(instance)).drives[0]?.last;
+      assert.equal(failed?.status, 'failed');
+      assert.match(failed?.error ?? '', /ne se relit pas.*Trousseau altéré/);
+      assert.equal(discord.messages.size, 0);
+      assert.deepEqual(readdirSync(join(dir, 'tmp')), [], 'fichiers temporaires effacés');
+      instance.db.prepare('UPDATE keyring SET created_at = ?').run(original);
+      await backupNow(instance);
+      assert.equal((await overview(instance)).drives[0]?.last?.status, 'complete');
+    } finally {
+      await instance.close();
+    }
+  });
+
   it('garde une sauvegarde terminée même si le nettoyage des anciennes échoue', async () => {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
-    const { instance } = await server(discord, { keep: 1 });
+    let clock = Date.parse('2026-12-20T10:00:00Z');
+    const { instance } = await server(discord, { keep: 1, now: () => clock });
     try {
       await addDrive(instance);
       await backupNow(instance);
       // Ancienne sauvegarde à la liste de parties illisible : son nettoyage échoue.
       instance.db.prepare("UPDATE backups SET parts = 'illisible'").run();
+      clock += 25 * 3_600_000;
       await backupNow(instance);
       const last = (await overview(instance)).drives[0]?.last;
       assert.equal(last?.status, 'complete');

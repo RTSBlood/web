@@ -120,7 +120,7 @@ export const api = {
   trashFile: (driveId: string, id: number) =>
     request<{ item: TrashItem; purging: boolean }>('POST', `${filePath(driveId, id)}/trash`),
   trash: (driveId: string, signal?: AbortSignal) =>
-    request<{ items: TrashItem[]; retentionDays: number }>('GET', `${drivePath(driveId)}/trash`, undefined, signal),
+    request<{ items: TrashItem[]; retentionDays: number; suspendedSince: string | null }>('GET', `${drivePath(driveId)}/trash`, undefined, signal),
   restoreTrash: (driveId: string, rootId: number) =>
     request<RestoreResult>('POST', `${drivePath(driveId)}/trash/${rootId}/restore`),
   purgeTrash: (driveId: string, rootId: number) => request<{ purging: boolean }>('DELETE', `${drivePath(driveId)}/trash/${rootId}`),
@@ -134,6 +134,8 @@ export const api = {
   backups: () => request<BackupOverview>('GET', '/backups'),
   backupNow: () => request<{ running: boolean }>('POST', '/backups'),
   setRenameWebhook: (renameWebhook: boolean) => request<{ renameWebhook: boolean }>('PATCH', '/backups', { renameWebhook }),
+  /** Après une restauration : la corbeille et les anciennes sauvegardes peuvent de nouveau être supprimées de Discord. */
+  resumePurges: () => request<void>('POST', '/purges/resume'),
   /** Contenu d'une sauvegarde (la dernière si `manifestId` est `null`), sans rien restaurer. */
   previewRestore: async (webhookUrl: string, manifestId: string | null) =>
     (await request<{ summary: RestoreSummary }>('POST', '/restore/preview', { webhookUrl, ...(manifestId ? { manifestId } : {}) })).summary,

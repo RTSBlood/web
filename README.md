@@ -156,7 +156,7 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | `DISBOX_CHUNK_REPROBE_DAYS` | `30` | Jours avant de retenter un palier plus haut ; `0` = jamais. |
 | `DISBOX_TRASH_DAYS` | `30` | Jours en corbeille avant la suppression définitive ; `0` = immédiate. |
 | `DISBOX_BACKUP_INTERVAL_HOURS` | `24` | Sauvegarde chiffrée de la base sur Discord (si elle a changé) ; `0` = désactivée. |
-| `DISBOX_BACKUP_KEEP` | `7` | Sauvegardes conservées par disque. |
+| `DISBOX_BACKUP_KEEP` | `7` | Périodes dont la dernière sauvegarde est conservée, en plus de celles du dernier jour. |
 | `DISBOX_PUBLIC_ORIGIN` | — | Adresse publique (`https://disbox.exemple.fr`) derrière un proxy : identité des clés d'accès. |
 | `DISBOX_SESSION_DAYS` | `30` | Durée d'une session, en jours. |
 | `DISBOX_SESSION_IDLE_DAYS` | `14` | Jours sans usage au bout desquels une session se ferme ; `0` = pas de limite. |
@@ -257,22 +257,41 @@ Toutes les `DISBOX_BACKUP_INTERVAL_HOURS` heures (si la base a changé), et à l
 Sauvegardes → Sauvegarder maintenant**), Disbox envoie une copie **chiffrée** de la base entière dans le salon de
 chaque disque dont la sauvegarde est activée, puis un petit message « manifeste ». Un webhook ne sait pas
 lister ses messages : l'identifiant du dernier manifeste est rangé dans le **nom du webhook**
-(`Disbox · 1234567890…`) — désactivable — et affiché dans **Paramètres** et les journaux. Les
-`DISBOX_BACKUP_KEEP` dernières sauvegardes sont conservées.
+(`Disbox · 1234567890…`) — désactivable — et affiché dans **Paramètres** et les journaux.
+
+- Chaque sauvegarde est **relue avant l'envoi**, comme pour une restauration. Un échec (sauvegarde qui ne se relit pas,
+  disque plein, Discord injoignable) s'affiche dans **Paramètres → Sauvegardes**.
+- Pour chaque disque, Disbox garde toutes les sauvegardes du dernier jour, puis la plus récente de chacune des
+  `DISBOX_BACKUP_KEEP` dernières périodes (une période dure `DISBOX_BACKUP_INTERVAL_HOURS` heures) : plusieurs
+  sauvegardes à la demande ne chassent pas celles des jours précédents.
 
 **Restaurer** (il faut la clé maîtresse de l'installation d'origine) :
 
-- sur une installation vide, depuis l'écran d'accueil : « Restaurer une sauvegarde depuis Discord » ;
+- sur une installation vide, depuis l'écran d'accueil : « Restaurer une sauvegarde depuis Discord ». Disbox montre
+  d'abord ce que contient la sauvegarde (date, disques, fichiers, clés d'accès), puis attend votre confirmation ;
 - en ligne de commande, serveur arrêté :
 
   ```sh
-  npm run restore -w @disbox/server -- "https://discord.com/api/webhooks/…" [--manifest=<id>] [--force]
+  npm run restore -w @disbox/server -- "https://discord.com/api/webhooks/…"
   ```
 
+  Sans `--confirm`, la commande montre seulement ce que contient la dernière sauvegarde. Options :
+
+  | Option | Effet |
+  |---|---|
+  | `--manifest=<id>` | Prend cette sauvegarde plutôt que la dernière. |
+  | `--confirm` | Restaure la sauvegarde, après l'avoir relue et vérifiée en entier. |
+  | `--with-passkeys` | Reprend aussi ses clés d'accès. Sans cette option, il faudra les enregistrer de nouveau. |
+  | `--force` | Remplace une base qui n'est pas vide, après une copie de sécurité. |
+  | `--allow-old-format` | Accepte une sauvegarde faite par Disbox 3.0. Son origine ne peut pas être vérifiée : relisez bien ce qu'elle contient. |
+
   Avec Docker : `docker compose stop disbox`, puis
-  `docker compose run --rm disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts "<URL>"`,
-  puis `docker compose start disbox`. Une base non vide n'est remplacée qu'avec `--force`, après une copie de
-  sécurité.
+  `docker compose run --rm disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts "<URL>"`
+  (avec les options voulues), puis `docker compose start disbox`.
+
+Après une restauration, **rien n'est supprimé sur Discord** (corbeille, anciennes sauvegardes) avant votre accord :
+la base restaurée est plus ancienne que ce qui se trouve dans le salon. Vérifiez vos fichiers, puis **Paramètres →
+Sauvegardes → Reprendre les suppressions**. Aucune session de la sauvegarde ne revient.
 
 Vous pouvez aussi copier le dossier de données (`./data` ou le volume `disbox-data`) serveur arrêté : la base
 seule ne suffit pas, il faut aussi la clé maîtresse.

@@ -30,9 +30,12 @@ import { encryptBackup, exportKeyring } from './crypto/backup-format.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { schemaVersion } from './db.ts';
 import type { Logger } from './logger.ts';
-import { BACKUP_REQUIRED_SETTING, RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
-import { failureReason, tryWrite } from './storage-errors.ts';
+import { prepareRestore } from './restore.ts';
+import { BACKUP_REQUIRED_SETTING, PURGE_SUSPENDED_SETTING, RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
+import { failureReason, storageProblem, tryWrite } from './storage-errors.ts';
 
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 const INTERRUPTED = 'Interrompue par un arrêt du serveur.';
 const MANIFEST_FORMAT = 'disbox-backup';
 const NAME_PREFIX = 'Disbox · ';
@@ -252,9 +255,30 @@ export async function downloadBackup(
   return { data, manifest, manifestId: id };
 }
 
+/**
+ * Sauvegardes à retirer, parmi une liste triée de la plus récente à la plus ancienne. Restent : la dernière,
+ * toutes celles des dernières 24 heures, puis la plus récente de chaque période, sur `keep` périodes. Une série de
+ * sauvegardes à la demande laisse donc en place celles des jours précédents.
+ */
+export function expiredBackups<T extends { readonly createdAt: string }>(
+  backups: readonly T[],
+  { keep, periodMs, now }: { readonly keep: number; readonly periodMs: number; readonly now: number },
+): T[] {
+  const periods = new Set<number>();
+  return backups.filter(({ createdAt }, index) => {
+    const time = Date.parse(createdAt);
+    const period = Math.floor(time / periodMs);
+    const latest = !periods.has(period);
+    periods.add(period);
+    return index > 0 && now - time >= DAY_MS && !(latest && periods.size <= keep);
+  });
+}
+
 export interface BackupServiceDeps {
   readonly db: DatabaseSync;
   readonly cipher: FieldCipher;
+  /** Clé maîtresse, pour relire chaque sauvegarde avant de l'envoyer ; absente de certains tests. */
+  readonly masterKey?: Buffer | undefined;
   readonly dataDir: string;
   readonly logger: Logger;
   /** Client Discord du disque, ou `null` si son webhook est inutilisable. */
@@ -304,7 +328,7 @@ export class BackupService {
     }
     this.#first ??= setTimeout(() => this.launch({ force: false }), firstDelayMs);
     this.#first.unref();
-    this.#timer ??= setInterval(() => this.launch({ force: false }), 3_600_000);
+    this.#timer ??= setInterval(() => this.launch({ force: false }), HOUR_MS);
     this.#timer.unref();
   }
 
@@ -412,9 +436,9 @@ export class BackupService {
     }
   }
 
-  /** Instantané de la base, chiffré, prêt à partir. */
+  /** Instantané de la base, chiffré, puis relu comme pour une restauration : prêt à partir. */
   #seal(now: Date): Buffer {
-    const { db, cipher, dataDir } = this.#deps;
+    const { db, cipher, dataDir, masterKey } = this.#deps;
     const identity = cipher.backupIdentity;
     if (!identity) {
       throw new Error('trousseau incomplet : redémarrez Disbox');
@@ -423,6 +447,16 @@ export class BackupService {
     const sealed = encryptBackup(takeSnapshot(db, dataDir, now), meta, identity, exportKeyring(db));
     if (sealed.length > MAX_BACKUP_SIZE) {
       throw new Error(`sauvegarde trop grande pour être restaurée (${Math.ceil(sealed.length / MIB)} Mio, ${MAX_BACKUP_SIZE / MIB} au plus)`);
+    }
+    if (masterKey) {
+      try {
+        prepareRestore(sealed, { masterKey, dataDir }).discard();
+      } catch (error) {
+        if (storageProblem(error) !== null) {
+          throw error;
+        }
+        throw new Error(`la sauvegarde ne se relit pas : ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      }
     }
     return sealed;
   }
@@ -436,7 +470,7 @@ export class BackupService {
       return true;
     }
     const age = this.#now() - Date.parse(last.created_at);
-    return age >= this.#deps.intervalHours * 3_600_000 && last.content_sha256 !== fingerprint;
+    return age >= this.#deps.intervalHours * HOUR_MS && last.content_sha256 !== fingerprint;
   }
 
   async #backupDrive(
@@ -546,13 +580,17 @@ export class BackupService {
     return parts;
   }
 
-  /** Ne garde que les dernières sauvegardes ; les plus anciennes sont supprimées de Discord (au mieux). */
+  /** Supprime de Discord (au mieux) les sauvegardes qui ne sont plus à garder ; aucune tant que les suppressions sont suspendues. */
   async #prune(driveId: string, client: DiscordWebhookClient): Promise<void> {
-    const { db, keep } = this.#deps;
-    const old = db
-      .prepare("SELECT id, manifest_id, parts FROM backups WHERE drive_id = ? AND status = 'complete' ORDER BY id DESC LIMIT -1 OFFSET ?")
-      .all(driveId, keep) as { id: number; manifest_id: string | null; parts: string }[];
-    for (const backup of old) {
+    const { db, keep, intervalHours } = this.#deps;
+    if (this.#settings.get<string | null>(PURGE_SUSPENDED_SETTING, null) !== null) {
+      return;
+    }
+    const complete = db
+      .prepare("SELECT id, manifest_id, parts, created_at AS createdAt FROM backups WHERE drive_id = ? AND status = 'complete' ORDER BY id DESC")
+      .all(driveId) as { id: number; manifest_id: string | null; parts: string; createdAt: string }[];
+    const periodMs = (intervalHours > 0 ? intervalHours : 24) * HOUR_MS;
+    for (const backup of expiredBackups(complete, { keep, periodMs, now: this.#now() })) {
       const ids = [...(JSON.parse(backup.parts) as string[]), ...(backup.manifest_id ? [backup.manifest_id] : [])];
       for (const id of ids) {
         await client.deleteMessage(id).catch(() => undefined);

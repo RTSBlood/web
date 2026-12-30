@@ -144,6 +144,10 @@ export async function restoreCommand({ args, env, config, fetch: fetchImpl = glo
   try {
     const drives = (db.prepare('SELECT count(*) AS n FROM drives').get() as { n: number }).n;
     log(`Base restaurée : ${drives} disque(s). Vous pouvez démarrer Disbox.`);
+    log(
+      'Rien ne sera supprimé sur Discord (corbeille, anciennes sauvegardes) avant votre accord : vérifiez vos fichiers, puis ' +
+        'reprenez les suppressions dans Paramètres → Sauvegardes.',
+    );
     return drives;
   } finally {
     db.close();

@@ -118,6 +118,8 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const [trashCount, setTrashCount] = useState(0);
   const [damaged, setDamaged] = useState<ReadonlySet<number>>(new Set());
   const [inTrash, setInTrash] = useState(readTrashFromUrl);
+  /** Change quand la corbeille affichée doit être relue en entier. */
+  const [trashEpoch, setTrashEpoch] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [folderId, setFolderId] = useState<number | null>(readFolderFromUrl);
   const [query, setQuery] = useState('');
@@ -588,7 +590,13 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
                 Corbeille
               </h1>
             </div>
-            <TrashView driveId={drive.id} retentionDays={config.trashDays} onChanged={() => void reload()} onBack={() => navigate(currentFolderId)} />
+            <TrashView
+              key={trashEpoch}
+              driveId={drive.id}
+              retentionDays={config.trashDays}
+              onChanged={() => void reload()}
+              onBack={() => navigate(currentFolderId)}
+            />
           </>
         ) : (
           <>
@@ -871,6 +879,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           driveBytes={(files ?? []).reduce((total, entry) => total + (entry.type === 'file' && entry.status === 'complete' ? entry.size : 0), 0)}
           onOpenFolder={navigate}
           onIntegrityFinished={() => void reload()}
+          onPurgesResumed={() => setTrashEpoch((epoch) => epoch + 1)}
           onAddDrive={onAddDrive}
           onRemoveDrive={() => setDialog({ kind: 'remove-drive' })}
           onSignedOut={onLogout}

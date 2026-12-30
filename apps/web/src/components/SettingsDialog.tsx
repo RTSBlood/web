@@ -43,6 +43,7 @@ interface SettingsDialogProps {
   readonly driveBytes: number;
   readonly onOpenFolder: (folderId: number | null) => void;
   readonly onIntegrityFinished: () => void;
+  readonly onPurgesResumed: () => void;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
   /** Toutes les sessions viennent d'être fermées, celle-ci comprise. */
@@ -293,7 +294,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
             </div>
           </section>
 
-          <BackupSettings drive={drive} onBackupEnabledChange={props.onBackupEnabledChange} onMessage={setMessage} />
+          <BackupSettings
+            drive={drive}
+            onBackupEnabledChange={props.onBackupEnabledChange}
+            onPurgesResumed={props.onPurgesResumed}
+            onMessage={setMessage}
+          />
 
           <IntegritySettings
             driveId={drive.id}

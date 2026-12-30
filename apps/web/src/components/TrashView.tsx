@@ -23,6 +23,8 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   const notify = useNotify();
   const captionId = useId();
   const [items, setItems] = useState<readonly TrashItem[] | null>(null);
+  /** Date de la restauration depuis laquelle rien n'est supprimé définitivement, ou `null`. */
+  const [suspendedSince, setSuspendedSince] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<Pending>(null);
   const [busy, setBusy] = useState<ReadonlySet<number>>(new Set());
@@ -30,7 +32,9 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   const load = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        setItems((await api.trash(driveId, signal)).items);
+        const listing = await api.trash(driveId, signal);
+        setItems(listing.items);
+        setSuspendedSince(listing.suspendedSince);
         setError(null);
       } catch (cause) {
         if (!signal?.aborted) {
@@ -44,8 +48,9 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   useEffect(() => {
     const controller = new AbortController();
     api.trash(driveId, controller.signal).then(
-      ({ items: list }) => {
-        setItems(list);
+      (listing) => {
+        setItems(listing.items);
+        setSuspendedSince(listing.suspendedSince);
         setError(null);
       },
       (cause: unknown) => {
@@ -58,7 +63,8 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   }, [driveId]);
 
   // Pendant une suppression définitive (faite par le serveur), la liste est relue régulièrement.
-  const purging = items?.some((item) => item.purging) ?? false;
+  const suspended = suspendedSince !== null;
+  const purging = !suspended && (items?.some((item) => item.purging) ?? false);
   useEffect(() => {
     if (!purging) {
       return;
@@ -123,12 +129,19 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
         </button>
         <p className="trash-hint">{retention}</p>
         {items !== null && items.length > 0 && (
-          <button type="button" className="button danger-outline" onClick={() => setPending({ kind: 'empty' })} disabled={busy.has(0)}>
+          <button type="button" className="button danger-outline" onClick={() => setPending({ kind: 'empty' })} disabled={busy.has(0) || suspended}>
             <Icon name="trash" />
             <span>Vider la corbeille</span>
           </button>
         )}
       </div>
+
+      {suspendedSince !== null && (
+        <p className="notice trash-notice">
+          Base restaurée le <time dateTime={suspendedSince}>{formatDate(suspendedSince)}</time> : les suppressions définitives sont
+          suspendues. Vérifiez vos fichiers, puis reprenez-les dans <strong>Paramètres → Sauvegardes</strong>.
+        </p>
+      )}
 
       {items === null && error === null ? (
         <Spinner label="Chargement de la corbeille…" />
@@ -210,7 +223,9 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                       <time dateTime={item.deletedAt}>{formatDate(item.deletedAt)}</time>
                     </td>
                     <td className="col-date" data-label="Suppression définitive">
-                      {item.purging ? (
+                      {suspended ? (
+                        'Suspendue'
+                      ) : item.purging ? (
                         <span className="badge badge-progress">En cours</span>
                       ) : item.purgeAt ? (
                         <time dateTime={item.purgeAt}>{formatDate(item.purgeAt)}</time>
@@ -235,7 +250,7 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                           className="icon-button danger"
                           aria-label={`Supprimer définitivement ${quoted}`}
                           title="Supprimer définitivement"
-                          disabled={disabled}
+                          disabled={disabled || suspended}
                           onClick={() => setPending({ kind: 'purge', item })}
                         >
                           <Icon name="trash" />

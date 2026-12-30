@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
-import type { BackupOverview, DriveSummary, PasskeyOverview, RestoreSummary } from '@disbox/shared';
+import type { BackupOverview, DriveSummary, PasskeyOverview, RestoreSummary, TrashItem } from '@disbox/shared';
 import { formatManifest } from '../src/backup.ts';
 import { encryptBackup, exportKeyring, readBackupHeader } from '../src/crypto/backup-format.ts';
 import { SCHEMA_VERSION, openDatabase } from '../src/db.ts';
@@ -75,13 +75,13 @@ describe('restauration d’une sauvegarde', () => {
   }
 
   /** Installation neuve, vide, qui a la clé maîtresse de l'installation d'origine. */
-  async function emptyInstance(discord: FakeDiscord) {
+  async function emptyInstance(discord: FakeDiscord, options: { backupKeep?: number } = {}) {
     const dir = newDir();
     const path = join(dir, 'disbox.db');
     const server = await startServer({
       fetch: discord.fetch,
       store: openDatabase(path, { keys: testKeys() }),
-      config: { ...testConfig({ dataDir: dir, databasePath: path }), backupIntervalHours: 0 },
+      config: { ...testConfig({ dataDir: dir, databasePath: path }), backupIntervalHours: 0, ...options },
       masterKey: KEY,
     });
     await server.login();
@@ -271,6 +271,48 @@ describe('restauration d’une sauvegarde', () => {
     try {
       await server.login();
       await assertFixtureContent(server);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('ne supprime rien sur Discord après une restauration tant que l’utilisateur ne l’a pas accepté', async () => {
+    const [drive] = ENCRYPTED_FIXTURE.drives;
+    const discord = new FakeDiscord('111111111111111111', `faux_jeton_disque_A_${'a'.repeat(48)}`);
+    // Sauvegardes anciennes, listées par la base restaurée.
+    const old = ['ancienne 1', 'ancienne 2'].map((text) => discord.post(text));
+    const data = makeBackup((db) => {
+      const insert = db.prepare("INSERT INTO backups (drive_id, status, manifest_id, created_at) VALUES (?, 'complete', ?, ?)");
+      old.forEach((id, index) => insert.run(drive?.id ?? '', id, `2025-01-0${index + 1}T00:00:00.000Z`));
+    });
+    const manifestId = publish(discord, data);
+    const { server, restore } = await emptyInstance(discord, { backupKeep: 1 });
+    try {
+      await json(restore({ manifestId, sha256: sha256(data), keepPasskeys: false }));
+      const base = `/api/drives/${drive?.id}`;
+      const trash = (): Promise<{ items: TrashItem[]; suspendedSince: string | null }> => json(server.request(`${base}/trash`));
+      const settle = async (): Promise<void> => {
+        server.purger.schedule();
+        await server.purger.idle();
+        await server.backups.run({ force: true });
+      };
+      const kept = drive?.trash.map((item) => item.id);
+      await settle();
+      const before = await trash();
+      assert.deepEqual(before.items.map((item) => item.id), kept, 'élément de 2025 toujours dans la corbeille');
+      assert.ok(before.suspendedSince);
+      assert.deepEqual(discord.deleted, []);
+      for (const path of [`${base}/trash`, `${base}/trash/${kept?.[0]}`]) {
+        assert.match(await errorOf(server.request(path, { method: 'DELETE' }), 409), /suspendues.*Paramètres/);
+      }
+      assert.deepEqual((await trash()).items.map((item) => item.purging), [false]);
+      assert.equal((await json<BackupOverview>(server.request('/api/backups'))).purgeSuspendedSince, before.suspendedSince);
+
+      assert.equal((await server.request('/api/purges/resume', { method: 'POST' })).status, 204);
+      await settle();
+      assert.deepEqual(await trash(), { items: [], retentionDays: 30, suspendedSince: null });
+      assert.deepEqual(discord.deleted.toSorted(), old.toSorted(), 'anciennes sauvegardes retirées');
+      assert.equal((await json<BackupOverview>(server.request('/api/backups'))).purgeSuspendedSince, null);
     } finally {
       await server.close();
     }

@@ -16,7 +16,7 @@ import { DEFAULT_KDF } from './crypto/master-key.ts';
 import { MIGRATIONS, SCHEMA_VERSION, migrate, schemaVersion } from './db.ts';
 import { DrivesRepo } from './drives-repo.ts';
 import { FilesRepo } from './files-repo.ts';
-import { PASSKEY_REVIEW_SETTING, SettingsRepo } from './settings.ts';
+import { PASSKEY_REVIEW_SETTING, PURGE_SUSPENDED_SETTING, SettingsRepo } from './settings.ts';
 
 /** Sauvegarde refusée ; le message, en français, est prêt à être affiché. */
 export class RestoreError extends Error {
@@ -151,6 +151,7 @@ export function prepareRestore(data: Buffer, { masterKey, dataDir, allowOldForma
           restored.exec('DELETE FROM passkeys');
           settings.remove(PASSKEY_REVIEW_SETTING);
         }
+        settings.set(PURGE_SUSPENDED_SETTING, new Date().toISOString());
         restored.close();
         const source = new DatabaseSync(path, { readOnly: true });
         try {

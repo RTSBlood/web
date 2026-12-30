@@ -1019,6 +1019,10 @@
     font-size: 0.9rem;
   }
 
+  .trash-notice {
+    margin-block: 0 1rem;
+  }
+
   /* Largeurs propres à la corbeille, en disposition tableau seulement : la cellule du nom
      garde sa disposition de cellule (le bloc .name-cell à l'intérieur fait la mise en ligne). */
   @container files (inline-size >= 40rem) {

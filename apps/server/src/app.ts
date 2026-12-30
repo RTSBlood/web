@@ -249,6 +249,7 @@ export function createApp({
   const backups = new BackupService({
     db,
     cipher,
+    masterKey,
     dataDir: config.dataDir,
     logger,
     clientFor: safeClientFor,
@@ -671,6 +672,7 @@ export function createApp({
       keep: config.backupKeep,
       renameWebhook: backups.renameWebhook,
       running: backups.running,
+      purgeSuspendedSince: purger.suspendedSince,
       drives: drives.list().map((drive) => ({
         driveId: drive.id,
         name: drive.name,
@@ -693,6 +695,13 @@ export function createApp({
     }
     backups.renameWebhook = value;
     res.json({ renameWebhook: value });
+  });
+
+  /** Accord de l'utilisateur, après une restauration : la corbeille et les anciennes sauvegardes peuvent de nouveau être purgées. */
+  api.post('/purges/resume', (_req, res) => {
+    purger.resume();
+    logger.info('Suppressions définitives reprises');
+    res.status(204).end();
   });
 
   /** Restauration : seulement sur une base vide (aucun disque, aucun fichier). */
@@ -830,11 +839,22 @@ export function createApp({
     return id;
   };
 
+  /** Après une restauration, aucune suppression définitive avant l'accord de l'utilisateur. */
+  const requirePurgeAllowed = (): void => {
+    if (purger.suspendedSince !== null) {
+      throw new HttpError(
+        'CONFLICT',
+        'Les suppressions définitives sont suspendues depuis la restauration de la base. Vérifiez vos fichiers, puis reprenez-les ' +
+          'dans Paramètres → Sauvegardes.',
+      );
+    }
+  };
+
   /** Met un élément (et son contenu) à la corbeille ; sans rétention, la suppression est immédiate. */
   api.post('/drives/:driveId/files/:fileId/trash', (req, res) => {
     const driveId = driveParam(req);
     const item = trash.trash(driveId, fileParam(req));
-    const immediate = config.trashDays === 0;
+    const immediate = config.trashDays === 0 && purger.suspendedSince === null;
     if (immediate) {
       trash.markForPurge(driveId, item.id);
       purger.schedule();
@@ -845,7 +865,7 @@ export function createApp({
   api.get('/drives/:driveId/trash', (req, res) => {
     const driveId = driveParam(req);
     drives.get(driveId);
-    res.json({ items: trash.list(driveId), retentionDays: config.trashDays });
+    res.json({ items: trash.list(driveId), retentionDays: config.trashDays, suspendedSince: purger.suspendedSince });
   });
 
   api.post('/drives/:driveId/trash/:rootId/restore', (req, res) => {
@@ -854,6 +874,7 @@ export function createApp({
 
   /** Suppression définitive (messages Discord compris), faite par le serveur en arrière-plan. */
   api.delete('/drives/:driveId/trash/:rootId', (req, res) => {
+    requirePurgeAllowed();
     trash.markForPurge(driveParam(req), rootParam(req));
     purger.schedule();
     res.status(202).json({ purging: true });
@@ -862,6 +883,7 @@ export function createApp({
   api.delete('/drives/:driveId/trash', (req, res) => {
     const driveId = driveParam(req);
     drives.get(driveId);
+    requirePurgeAllowed();
     const count = trash.markForPurge(driveId, null);
     purger.schedule();
     res.status(202).json({ purging: count > 0 });

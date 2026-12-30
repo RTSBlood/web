@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { DiscordWebhookClient, isSnowflake, parseWebhookUrl, type DriveSummary, type RestoreSummary } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { Logo } from '../components/Icon.tsx';
+import { useNotify } from '../components/Notifications.tsx';
 import { TextField, useField } from '../components/TextField.tsx';
 import { countLabel, formatDate } from '../lib/format.ts';
 
@@ -78,6 +79,7 @@ function RestoreConfirmation({ summary, pending, onConfirm, onCancel }: RestoreC
 
 /** Restaurer une installation vide depuis la sauvegarde chiffrée rangée sur un webhook, en deux temps. */
 function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummary[]) => void }) {
+  const notify = useNotify();
   const [pending, setPending] = useState(false);
   const [status, setStatus] = useState('');
   const [summary, setSummary] = useState<RestoreSummary | null>(null);
@@ -122,7 +124,10 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
             api
               .restore({ webhookUrl: url.value.trim(), manifestId: summary.manifestId, sha256: summary.sha256, keepPasskeys })
               .then((drives) => {
-                setStatus(`Base restaurée : ${countLabel(drives.length, 'disque', 'disques')}.`);
+                notify(
+                  `Base restaurée : ${countLabel(drives.length, 'disque', 'disques')}. Vérifiez vos fichiers, puis reprenez les suppressions définitives dans Paramètres → Sauvegardes.`,
+                  'success',
+                );
                 onRestored(drives);
               })
               .catch((error: unknown) => {

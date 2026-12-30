@@ -38,3 +38,8 @@ export const BACKUP_REQUIRED_SETTING = 'backup.requiredSince';
 export const RENAME_WEBHOOK_SETTING = 'backup.renameWebhook';
 /** La liste des clés d'accès vient d'une mise à jour ou d'une restauration : l'utilisateur doit la relire. */
 export const PASSKEY_REVIEW_SETTING = 'passkeys.reviewNeeded';
+/**
+ * Date (ISO) de la restauration depuis laquelle plus rien n'est supprimé sur Discord (corbeille, anciennes
+ * sauvegardes) : la base restaurée est plus ancienne que ce qui s'y trouve. L'utilisateur reprend les suppressions.
+ */
+export const PURGE_SUSPENDED_SETTING = 'purge.suspendedSince';
