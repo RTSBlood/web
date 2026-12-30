@@ -35,6 +35,7 @@ describe('corbeille', () => {
     const discord = fakeDiscord();
     const server = await startServer({
       fetch: discord.fetchImpl,
+      sleep: () => Promise.resolve(),
       config: { trashDays: options.trashDays ?? 30 },
       ...(options.path ? { store: openDatabase(options.path, { keys: testKeys() }) } : {}),
       ...(options.now ? { now: options.now } : {}),

@@ -11,7 +11,7 @@ export function loadCliConfig(): Config {
   if (existsSync(envFile)) {
     process.loadEnvFile(envFile);
   }
-  return loadConfig();
+  return loadConfig(process.env, { command: true });
 }
 
 /** Ouvre la base existante sans la migrer (commandes d'administration). */

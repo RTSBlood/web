@@ -7,7 +7,7 @@ import { WEBHOOK_ID, WEBHOOK_TOKEN, createDrive, startServer } from './helpers.t
 describe('vérification d’intégrité', () => {
   async function setup() {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
-    const server = await startServer({ fetch: discord.fetch });
+    const server = await startServer({ fetch: discord.fetch, sleep: () => Promise.resolve() });
     await server.login();
     const base = `/api/drives/${await createDrive(server)}`;
     await server.request(base, { method: 'PATCH', json: { encryptContent: false } });

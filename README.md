@@ -145,7 +145,7 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `DISBOX_PASSWORD` | *(obligatoire)* | Mot de passe de l'interface (12 caractères ou plus recommandés). |
+| `DISBOX_PASSWORD` | *(obligatoire)* | Mot de passe de l'interface (12 caractères au moins pour une nouvelle installation). |
 | `DISBOX_MASTER_KEY` | générée | Clé maîtresse du chiffrement au repos (32 caractères ou plus). Vide : générée dans le dossier de données (avertissement). |
 | `DISBOX_MASTER_KEY_FILE` | — | Fichier contenant la clé maîtresse (secret Docker `/run/secrets/…`). |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | Adresse et port d'écoute (imposés dans le conteneur Docker). |
@@ -158,7 +158,7 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | `DISBOX_PUBLIC_ORIGIN` | — | Adresse publique (`https://disbox.exemple.fr`) derrière un proxy : identité des clés d'accès. |
 | `DISBOX_SESSION_DAYS` | `30` | Durée d'une session, en jours. |
 | `DISBOX_SESSION_IDLE_DAYS` | `14` | Jours sans usage au bout desquels une session se ferme ; `0` = pas de limite. |
-| `DISBOX_TRUST_PROXY` | `false` | Nombre de reverse proxys devant Disbox (1 en général), pour HTTPS et les adresses IP. |
+| `DISBOX_TRUST_PROXY` | `false` | Nombre de reverse proxys devant Disbox (`1` en général), pour HTTPS et les adresses IP. Un nombre, pas `true`. |
 | `DISBOX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error`. Ni clé, ni jeton de webhook, ni nom de fichier dans les journaux. |
 | `DISBOX_BIND` / `DISBOX_PORT` | `127.0.0.1` / `8080` | Docker uniquement : adresse et port publiés sur l'hôte. |
 

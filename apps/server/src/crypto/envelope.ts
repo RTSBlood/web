@@ -18,8 +18,8 @@ export function isSealedField(value: string): boolean {
   return value.startsWith(FIELD_PREFIX);
 }
 
-/** Usages des empreintes à clé : sceau d'une session, comparaison du mot de passe d'un démarrage à l'autre. */
-const MAC_PURPOSES = ['session', 'password'] as const;
+/** Usages des empreintes à clé : sceau d'une session, comparaison du mot de passe d'un démarrage à l'autre, appareil connu. */
+const MAC_PURPOSES = ['session', 'password', 'device'] as const;
 export type MacPurpose = (typeof MAC_PURPOSES)[number];
 
 /** Sous-clés de la clé de données, une par usage. */

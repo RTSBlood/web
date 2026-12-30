@@ -6,12 +6,23 @@ import {
   APP_VERSION,
   DiscordError,
   DiscordWebhookClient,
+  abortableSleep,
   parseWebhookUrl,
   previewTypeOf,
   type MigrationBackup,
   type ServerConfig,
 } from '@disbox/shared';
-import { AttemptLimiter, clearSessionCookies, passwordMatches, requireSession, sessionOf, sessionTokenOf, setSessionCookie } from './auth.ts';
+import {
+  AttemptLimiter,
+  clearSessionCookies,
+  passwordMatches,
+  requireSession,
+  sessionOf,
+  sessionTokenOf,
+  setDeviceCookie,
+  setSessionCookie,
+} from './auth.ts';
+import { clientNetwork } from './client-address.ts';
 import type { Config } from './config.ts';
 import type { MasterKeySource } from './crypto/master-key.ts';
 import { BackupService, downloadBackup, restoreInto } from './backup.ts';
@@ -27,6 +38,7 @@ import { DrivesRepo } from './drives-repo.ts';
 import { HttpError } from './errors.ts';
 import { FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
+import { LoginGuard, type LoginAttempt, type Sleep } from './login-guard.ts';
 import {
   buildContentSecurityPolicy,
   fetchMetadataGuard,
@@ -55,6 +67,8 @@ export interface AppDeps {
   /** Injecté par les tests ; `fetch` global sinon. */
   readonly fetch?: typeof fetch;
   readonly now?: () => number;
+  /** Tests : attentes simulées (reprises vers Discord, ralentissement des connexions). */
+  readonly sleep?: Sleep;
   /** Tests : vérification WebAuthn simulée. */
   readonly webauthn?: WebAuthnVerifier;
 }
@@ -145,13 +159,14 @@ export function createApp({
   logger,
   fetch: fetchImpl = globalThis.fetch,
   now = Date.now,
+  sleep = abortableSleep,
   webauthn,
 }: AppDeps): express.Express {
   const files = new FilesRepo(db, cipher);
   const drives = new DrivesRepo(db, files, cipher);
   const sessions = new SessionStore({ db, cipher, ttlMs: config.sessionTtlMs, idleMs: config.sessionIdleMs, now });
   sessions.syncPassword(config.password);
-  const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
+  const guard = new LoginGuard({ cipher, logger, now, sleep });
   // La page de connexion demande un défi à chaque chargement : limite plus large que celle du mot de passe.
   const challengeRequests = new AttemptLimiter(30, 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
@@ -164,6 +179,7 @@ export function createApp({
     if (!client) {
       client = new DiscordWebhookClient(drives.webhookOf(driveId), {
         fetch: fetchImpl,
+        sleep,
         onRetry: (event) => logger.debug('Nouvelle tentative vers Discord', { ...event }),
       });
       clients.set(driveId, client);
@@ -206,13 +222,30 @@ export function createApp({
 
   const integrity = new IntegrityChecker({ db, files, clientFor, fetch: fetchImpl, logger, now });
 
+  /** Vérifie le mot de passe redemandé avant une opération sensible, avec les mêmes limites que la connexion. */
+  const confirmPassword = async (req: Request, res: Response): Promise<void> => {
+    const attempt = guard.attemptOf(req);
+    guard.check(attempt, res);
+    const accepted = passwordMatches((req.body as { password?: unknown } | undefined)?.password, config.password);
+    if (accepted) {
+      guard.succeeded(attempt);
+    } else {
+      guard.failed(attempt);
+    }
+    await guard.pause(attempt, res);
+    if (!accepted) {
+      throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
+    }
+  };
+
   /** Connexion réussie : nouvelle session, à la place de celle que ce navigateur avait peut-être encore. */
-  const openSession = (req: Request, res: Response): void => {
+  const openSession = (req: Request, res: Response, attempt: LoginAttempt): void => {
     const previous = sessions.find(sessionTokenOf(req));
     if (previous) {
       sessions.close(previous.id);
     }
     setSessionCookie(req, res, sessions.create(deviceLabel(req.get('user-agent'))), config.sessionTtlMs);
+    setDeviceCookie(req, res, cipher, attempt.deviceId);
   };
 
   const driveParam = (req: Request): string => {
@@ -261,7 +294,7 @@ export function createApp({
 
   /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
   api.post('/session/passkey/options', async (req, res) => {
-    const key = req.ip ?? 'inconnu';
+    const key = clientNetwork(req.ip);
     const waitMs = challengeRequests.blockedFor(key);
     if (waitMs > 0) {
       res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
@@ -272,42 +305,46 @@ export function createApp({
   });
 
   api.post('/session/passkey', express.json({ limit: '64kb' }), async (req, res) => {
-    const key = req.ip ?? 'inconnu';
-    const waitMs = loginAttempts.blockedFor(key);
-    if (waitMs > 0) {
-      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
-      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
-    }
+    const attempt = guard.attemptOf(req);
+    guard.check(attempt, res);
     const result = await passkeys.authenticate(req, req.body);
+    if (result === 'ok') {
+      guard.succeeded(attempt);
+    } else {
+      guard.failed(attempt);
+      logger.warn('Échec de connexion par passkey', { ip: attempt.network });
+    }
+    if (!(await guard.pause(attempt, res))) {
+      return;
+    }
     if (result !== 'ok') {
-      loginAttempts.fail(key);
-      logger.warn('Échec de connexion par passkey', { ip: key });
       // 404 : le navigateur peut signaler au gestionnaire de mots de passe une clé qui n'existe plus ici.
       throw result === 'unknown'
         ? new HttpError('NOT_FOUND', 'Cette clé d’accès n’est plus enregistrée sur ce Disbox.')
         : new HttpError('BAD_CREDENTIALS', 'Clé d’accès non reconnue.');
     }
-    loginAttempts.reset(key);
-    openSession(req, res);
+    openSession(req, res, attempt);
     res.status(204).end();
   });
 
   // Sans session, seul le petit corps de la connexion est lu.
-  api.post('/session', express.json({ limit: '16kb' }), (req, res) => {
-    const key = req.ip ?? 'inconnu';
-    const waitMs = loginAttempts.blockedFor(key);
-    if (waitMs > 0) {
-      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
-      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
+  api.post('/session', express.json({ limit: '16kb' }), async (req, res) => {
+    const attempt = guard.attemptOf(req);
+    guard.check(attempt, res);
+    const accepted = passwordMatches((req.body as { password?: unknown } | undefined)?.password, config.password);
+    if (accepted) {
+      guard.succeeded(attempt);
+    } else {
+      guard.failed(attempt);
+      logger.warn('Échec de connexion', { ip: attempt.network });
     }
-    const password = (req.body as { password?: unknown } | undefined)?.password;
-    if (!passwordMatches(password, config.password)) {
-      loginAttempts.fail(key);
-      logger.warn('Échec de connexion', { ip: key });
+    if (!(await guard.pause(attempt, res))) {
+      return;
+    }
+    if (!accepted) {
       throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
     }
-    loginAttempts.reset(key);
-    openSession(req, res);
+    openSession(req, res, attempt);
     res.status(204).end();
   });
 
@@ -395,17 +432,7 @@ export function createApp({
 
   /** Ajouter une passkey est une opération sensible : le mot de passe est redemandé. */
   api.post('/passkeys/options', async (req, res) => {
-    const key = req.ip ?? 'inconnu';
-    const waitMs = loginAttempts.blockedFor(key);
-    if (waitMs > 0) {
-      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
-      throw new HttpError('RATE_LIMITED', 'Trop de tentatives : réessayez dans quelques minutes.');
-    }
-    if (!passwordMatches((req.body as { password?: unknown } | undefined)?.password, config.password)) {
-      loginAttempts.fail(key);
-      throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
-    }
-    loginAttempts.reset(key);
+    await confirmPassword(req, res);
     res.json(await passkeys.registrationOptions(req));
   });
 
@@ -612,7 +639,7 @@ export function createApp({
     if (!masterKey || config.databasePath === ':memory:') {
       throw new HttpError('CONFLICT', 'Restauration indisponible sur ce serveur.');
     }
-    const client = new DiscordWebhookClient(webhook, { fetch: fetchImpl });
+    const client = new DiscordWebhookClient(webhook, { fetch: fetchImpl, sleep });
     const { data } = await downloadBackup(client, fetchImpl, manifestId).catch((error: unknown) => {
       if (error instanceof HttpError || error instanceof DiscordError) {
         throw error;

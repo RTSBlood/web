@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
@@ -19,7 +19,8 @@ export interface Config {
   readonly sessionTtlMs: number;
   /** Durée sans usage au-delà de laquelle une session se ferme ; 0 : pas de limite. */
   readonly sessionIdleMs: number;
-  readonly trustProxy: boolean | number;
+  /** Nombre de reverse proxys déclarés devant Disbox, ou `false`. */
+  readonly trustProxy: false | number;
   /** Plafond des morceaux en Mio (100 en mode `auto`). */
   readonly chunkCeilingMib: number;
   /** `auto` : le maximum accepté par Discord ; `fixed` : plafond choisi par l'administrateur. */
@@ -73,29 +74,35 @@ function resolveFromRoot(raw: string | undefined, fallback: string): string {
   return isAbsolute(raw) ? raw : resolve(REPO_ROOT, raw);
 }
 
-function readTrustProxy(raw: string | undefined, problems: string[]): boolean | number {
+function readTrustProxy(raw: string | undefined, problems: string[]): false | number {
   const value = (raw ?? '').trim().toLowerCase();
   if (value === '' || value === 'false' || value === '0') {
     return false;
-  }
-  if (value === 'true') {
-    return true;
   }
   const hops = Number(value);
   if (Number.isInteger(hops) && hops > 0 && hops < 10) {
     return hops;
   }
-  problems.push('DISBOX_TRUST_PROXY doit valoir false, true ou un nombre de proxys (1 en général).');
+  problems.push(
+    'DISBOX_TRUST_PROXY attend le nombre de proxys placés devant Disbox : DISBOX_TRUST_PROXY=1 avec un seul proxy (Caddy, ' +
+      `Traefik, nginx…), le cas habituel, ou false sans proxy (valeur reçue : « ${raw?.trim() ?? ''} »).`,
+  );
   return false;
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export interface LoadOptions {
+  /** Commande d'administration : la longueur du mot de passe se juge au premier démarrage du serveur. */
+  readonly command?: boolean;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, options: LoadOptions = {}): Config {
   const problems: string[] = [];
   const warnings: string[] = [];
 
   const host = env.HOST?.trim() || '127.0.0.1';
   const port = readInteger(env.PORT, 8080, [1, 65_535], 'PORT', problems);
   const dataDir = resolveFromRoot(env.DISBOX_DATA_DIR, join(REPO_ROOT, 'data'));
+  const databasePath = join(dataDir, 'disbox.db');
   const webDir = resolveFromRoot(env.DISBOX_WEB_DIR, join(REPO_ROOT, 'apps', 'web', 'dist'));
 
   const password = env.DISBOX_PASSWORD ?? '';
@@ -104,6 +111,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   } else if (password.length < 8) {
     problems.push('DISBOX_PASSWORD doit contenir au moins 8 caractères.');
   } else if (password.length < 12) {
+    if (options.command !== true && !existsSync(databasePath)) {
+      problems.push('DISBOX_PASSWORD doit contenir au moins 12 caractères pour une nouvelle installation.');
+    }
     warnings.push('DISBOX_PASSWORD est court : 12 caractères ou plus sont recommandés.');
   }
 
@@ -158,7 +168,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     host,
     port,
     dataDir,
-    databasePath: join(dataDir, 'disbox.db'),
+    databasePath,
     webDir,
     password,
     sessionTtlMs: sessionDays * 86_400_000,

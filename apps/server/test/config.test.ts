@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -30,6 +30,29 @@ describe('configuration', () => {
     const config = loadConfig(env(dataDir));
     assert.deepEqual(readdirSync(dataDir), []);
     assert.deepEqual(config.warnings, []);
+  });
+
+  it('demande 12 caractères au mot de passe d’une nouvelle installation, sans arrêter une installation existante', () => {
+    const short = { DISBOX_PASSWORD: '8-signes' };
+    const dataDir = newDataDir();
+    assert.throws(() => loadConfig(env(dataDir, short)), /DISBOX_PASSWORD doit contenir au moins 12 caractères.*nouvelle installation/);
+    assert.doesNotThrow(() => loadConfig(env(dataDir, short), { command: true }), 'commandes d’administration');
+    writeFileSync(join(dataDir, 'disbox.db'), '');
+    const existing = loadConfig(env(dataDir, short));
+    assert.equal(existing.password, '8-signes');
+    assert.ok(existing.warnings.some((warning) => /DISBOX_PASSWORD est court/.test(warning)));
+  });
+
+  it('attend le nombre de proxys, pas « true »', () => {
+    assert.equal(loadConfig(env(newDataDir())).trustProxy, false);
+    assert.equal(loadConfig(env(newDataDir(), { DISBOX_TRUST_PROXY: '1' })).trustProxy, 1);
+    assert.equal(loadConfig(env(newDataDir(), { DISBOX_TRUST_PROXY: 'false' })).trustProxy, false);
+    assert.throws(() => loadConfig(env(newDataDir(), { DISBOX_TRUST_PROXY: 'true' })), (error: unknown) => {
+      assert.ok(error instanceof ConfigError);
+      assert.match(error.message, /nombre de proxys/);
+      assert.match(error.message, /DISBOX_TRUST_PROXY=1/);
+      return true;
+    });
   });
 
   it('accepte encore DISBOX_SESSION_SECRET, en disant qu’il ne sert plus', () => {

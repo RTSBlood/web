@@ -87,6 +87,8 @@ export async function startServer(
     config?: Partial<Config>;
     store?: Store;
     now?: () => number;
+    /** Remplace les attentes (délais de reprise de Discord, ralentissement des connexions). */
+    sleep?: (ms: number) => Promise<void>;
     masterKey?: Buffer;
     webauthn?: WebAuthnVerifier;
   } = {},
@@ -99,6 +101,7 @@ export async function startServer(
     logger: silentLogger,
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.sleep ? { sleep: options.sleep } : {}),
     ...(options.masterKey ? { masterKey: options.masterKey } : {}),
     ...(options.webauthn ? { webauthn: options.webauthn } : {}),
   });
