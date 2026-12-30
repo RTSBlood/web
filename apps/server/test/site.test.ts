@@ -132,3 +132,44 @@ describe('adresse et proxy', () => {
     }
   });
 });
+
+describe('origine des écritures', () => {
+  const login = (server: TestServer, headers: Record<string, string>) => signIn(server, headers).then((response) => response.status);
+
+  it('compare Origin à l’adresse demandée quand le navigateur n’envoie pas Fetch Metadata', async () => {
+    const server = await startServer();
+    try {
+      const host = new URL(server.url).host;
+      assert.equal(await login(server, { origin: server.url }), 204, 'même origine');
+      assert.equal(await login(server, {}), 204, 'outil en ligne de commande : pas d’en-tête Origin');
+      assert.equal(await login(server, { host: 'disbox.exemple.fr', origin: 'https://disbox.exemple.fr' }), 204, 'derrière un proxy HTTPS');
+      for (const origin of ['https://autre.exemple', `http://${host}.autre.exemple`, 'http://127.0.0.1:1', 'null', 'n’importe quoi']) {
+        const response = await signIn(server, { origin: encodeURI(origin) });
+        assert.equal(response.status, 403, origin);
+        assert.match(response.body, /autre site/);
+      }
+      assert.equal((await call(server, '/api/session', { headers: { origin: 'https://autre.exemple' } })).status, 200, 'une lecture ne change rien');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('n’accepte les écritures que par l’adresse publique, quand elle est réglée, ou par la boucle locale', async () => {
+    const server = await startServer({ config: { publicOrigin: PUBLIC_ORIGIN } });
+    try {
+      const { port } = new URL(server.url);
+      const sameOrigin = { 'sec-fetch-site': 'same-origin' };
+      for (const host of ['disbox.exemple.fr', `127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+        assert.equal(await login(server, { ...sameOrigin, host }), 204, host);
+      }
+      for (const host of ['autre.exemple', 'disbox.exemple.fr.autre.exemple', 'disbox.exemple.fr:8443', '192.168.1.10:8080', 'localhost.autre.exemple']) {
+        const response = await signIn(server, { ...sameOrigin, host });
+        assert.equal(response.status, 403, host);
+        assert.match(response.body, /DISBOX_PUBLIC_ORIGIN/);
+      }
+      assert.equal((await call(server, '/api/health', { headers: { host: 'autre.exemple' } })).status, 200, 'contrôle de santé : lecture');
+    } finally {
+      await server.close();
+    }
+  });
+});

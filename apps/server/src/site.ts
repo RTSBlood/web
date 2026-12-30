@@ -6,6 +6,12 @@ import type { Config } from './config.ts';
 const FORWARDED_HEADERS = ['x-forwarded-for', 'x-forwarded-proto'] as const;
 const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?$/i;
 
+/** L'en-tête `Host` désigne l'hôte de cette origine : même écriture des deux côtés, port par défaut retiré. */
+function isHostOf(origin: URL, req: Request): boolean {
+  const requested = `${origin.protocol}//${req.get('host') ?? ''}`;
+  return origin.host !== '' && URL.canParse(requested) && new URL(requested).host === origin.host;
+}
+
 export class Site {
   readonly #publicOrigin: URL | null;
   readonly #proxyDeclared: boolean;
@@ -22,20 +28,29 @@ export class Site {
 
   /** La requête s'adresse à l'hôte de l'adresse publique. */
   isPublicHost(req: Request): boolean {
-    if (!this.#publicOrigin) {
-      return false;
-    }
-    try {
-      // Même écriture des deux côtés : minuscules, port par défaut retiré.
-      return new URL(`${this.#publicOrigin.protocol}//${req.get('host') ?? ''}`).host === this.#publicOrigin.host;
-    } catch {
-      return false;
-    }
+    return this.#publicOrigin !== null && isHostOf(this.#publicOrigin, req);
   }
 
   /** La requête s'adresse à la machine elle-même (maintenance, contrôle de santé du conteneur). */
   isLoopbackHost(req: Request): boolean {
     return LOOPBACK_HOST.test(req.get('host') ?? '');
+  }
+
+  /** Écritures : par l'adresse publique quand elle est réglée, ou depuis la machine elle-même. */
+  allowsWrites(req: Request): boolean {
+    return this.#publicOrigin === null || this.isPublicHost(req) || this.isLoopbackHost(req);
+  }
+
+  /**
+   * L'en-tête `Origin` désigne bien l'hôte demandé. Il est absent hors d'un navigateur : rien à comparer.
+   * Le protocole n'est pas comparé, un proxy non déclaré ne permet pas de le connaître.
+   */
+  isSameOrigin(req: Request): boolean {
+    const origin = req.get('origin');
+    if (origin === undefined) {
+      return true;
+    }
+    return URL.canParse(origin) && isHostOf(new URL(origin), req);
   }
 
   /**

@@ -49,6 +49,7 @@ import {
   previewSecurityHeaders,
   requireJsonBody,
   securityHeaders,
+  writeOriginGuard,
 } from './security.ts';
 import { IntegrityChecker } from './integrity.ts';
 import { PASSKEYS_NEED_ORIGIN, PasskeyService, passkeyRefusal } from './passkeys.ts';
@@ -310,6 +311,7 @@ export function createApp({
     next();
   });
   api.use(fetchMetadataGuard);
+  api.use(writeOriginGuard(site));
   api.use(requireJsonBody);
 
   /** Contrôle de santé (conteneur, supervision) : seulement « ok ». Les détails sont dans `/config`, avec une session. */
