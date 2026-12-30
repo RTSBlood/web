@@ -120,14 +120,14 @@ export async function restoreCommand({ args, env, config, fetch: fetchImpl = glo
     throw error;
   }
   try {
-    if (allowOldFormat) {
+    if (!prepared.originVerified) {
       log('Attention : avec l’ancien format, l’origine de cette sauvegarde ne peut pas être vérifiée. Relisez bien ce qu’elle contient.');
     }
     describe(prepared, manifestId, log);
     if (!confirmed) {
       log(
-        `Rien n’a été modifié. Pour restaurer cette sauvegarde, relancez la commande avec --manifest=${manifestId} --confirm ` +
-          '(et --with-passkeys pour reprendre aussi ses clés d’accès).',
+        `Rien n’a été modifié. Pour restaurer cette sauvegarde, relancez la commande avec --manifest=${manifestId} --confirm` +
+          `${prepared.originVerified ? '' : ' --allow-old-format'} (et --with-passkeys pour reprendre aussi ses clés d’accès).`,
       );
       return null;
     }

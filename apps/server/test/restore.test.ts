@@ -208,6 +208,23 @@ describe('restauration d’une sauvegarde', () => {
     }
   });
 
+  it('ne prévient de l’ancien format que pour une sauvegarde qui l’utilise', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const manifestId = publish(discord, makeBackup());
+    const dir = newDir();
+    const lines: string[] = [];
+    await restoreCommand({
+      args: [discord.url, `--manifest=${manifestId}`, '--allow-old-format'],
+      env: { DISBOX_MASTER_KEY: MASTER_KEY },
+      config: testConfig({ dataDir: dir, databasePath: join(dir, 'disbox.db') }),
+      fetch: discord.fetch,
+      kdf: TEST_KDF,
+      log: (line) => lines.push(line),
+    });
+    assert.match(lines.join('\n'), /Rien n’a été modifié/);
+    assert.doesNotMatch(lines.join('\n'), /ancien format/);
+  });
+
   it('en ligne de commande : résumé, puis confirmation, clés d’accès et ancien format sur option', async () => {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
     const manifestId = publish(discord, oldFormatBackup());

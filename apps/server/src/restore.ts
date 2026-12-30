@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
 import type { RestoreSummary } from '@disbox/shared';
 import { MasterKeyring } from './crypto/at-rest.ts';
-import { decryptBackup } from './crypto/backup-format.ts';
+import { BACKUP_VERSION, decryptBackup } from './crypto/backup-format.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { FIRST_KEYRING_SCHEMA } from './crypto/keyring.ts';
 import { DEFAULT_KDF } from './crypto/master-key.ts';
@@ -37,6 +37,8 @@ export interface PrepareOptions {
 export interface PreparedRestore {
   /** Contenu de la sauvegarde, à montrer avant de confirmer. */
   readonly summary: Omit<RestoreSummary, 'manifestId'>;
+  /** `false` pour une sauvegarde à l'ancien format. */
+  readonly originVerified: boolean;
   /** Chiffreur de la base restaurée. */
   readonly cipher: FieldCipher;
   /** Remplace la base `targetPath` (écriture transactionnelle, visible des connexions déjà ouvertes). */
@@ -139,6 +141,7 @@ export function prepareRestore(data: Buffer, { masterKey, dataDir, allowOldForma
         files,
         passkeys: passkeys.map(({ name, createdAt }) => ({ name, createdAt })),
       },
+      originVerified: header.version === BACKUP_VERSION,
       cipher,
       async apply(targetPath, { keepPasskeys }) {
         const settings = new SettingsRepo(restored);

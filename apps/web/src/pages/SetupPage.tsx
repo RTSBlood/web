@@ -93,6 +93,14 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
     (value) => (value.trim() === '' || /^\d{17,20}$/.test(value.trim()) ? null : 'L’identifiant du manifeste comporte 17 à 20 chiffres.'),
     manifestRef,
   );
+  // Résumé refermé (annulation ou échec) : le formulaire reprend sa place, et le focus avec lui.
+  const summaryShown = useRef(false);
+  useEffect(() => {
+    if (summaryShown.current && !summary) {
+      urlRef.current?.focus();
+    }
+    summaryShown.current = summary !== null;
+  }, [summary]);
   return (
     <details className="restore">
       <summary>Restaurer une sauvegarde depuis Discord</summary>

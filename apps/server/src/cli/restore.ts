@@ -1,7 +1,10 @@
 /**
- * Restaure la base depuis une sauvegarde chiffrée sur Discord (serveur arrêté).
+ * Restaure la base depuis une sauvegarde chiffrée sur Discord (serveur arrêté). Sans --confirm, montre
+ * seulement ce que contient la sauvegarde. --with-passkeys reprend aussi ses clés d'accès, --force remplace
+ * une base qui n'est pas vide, --allow-old-format accepte une sauvegarde de Disbox 3.0.
  *
- * Usage : npm run restore -w @disbox/server -- "<URL du webhook>" [--manifest=<id>] [--force]
+ * Usage : npm run restore -w @disbox/server -- "<URL du webhook>" [--manifest=<id>] [--confirm] [--with-passkeys]
+ *         [--force] [--allow-old-format]
  * Docker : docker compose run --rm disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts "<URL>"
  */
 import { restoreCommand } from '../restore-command.ts';
