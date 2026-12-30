@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef } from 'react';
 import { previewTypeOf, type FileEntry } from '@disbox/shared';
 import { categoryOf } from '../lib/files.ts';
-import { formatBytes, formatDate, formatPercent, quoteName } from '../lib/format.ts';
+import { displayName, formatBytes, formatDate, formatPercent, quoteName } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
 import type { SortDirection, SortKey } from '../lib/tree.ts';
 import type { Transfer } from '../transfers/store.ts';
@@ -85,6 +85,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
         {isFolder ? (
           <a
             className="entry-link"
+            aria-label={displayName(entry.name)}
             href={folderHref(entry.id)}
             onClick={(event) => {
               if (isPlainClick(event)) {
@@ -98,7 +99,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
           </a>
         ) : previewable ? (
           // Entrée, clic ou double-clic sur le nom : aperçu.
-          <button type="button" className="entry-link entry-button" onClick={() => actions.preview(entry)}>
+          <button type="button" className="entry-link entry-button" aria-label={displayName(entry.name)} onClick={() => actions.preview(entry)}>
             <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
             <FileName name={entry.name} />
           </button>
