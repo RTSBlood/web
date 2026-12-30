@@ -2,7 +2,8 @@
  * Vérification d'intégrité d'un disque, côté serveur : pour chaque morceau des fichiers complets,
  * le message existe-t-il encore, porte-t-il sa pièce jointe, sur le CDN attendu, à la bonne taille ?
  * En mode approfondi, la pièce jointe est téléchargée et son SHA-256 comparé (sans clé : c'est
- * l'empreinte de ce qui est sur Discord). Limite : un webhook ne liste pas ses messages, les messages
+ * l'empreinte de ce qui est sur Discord). Un fichier de Disbox d'origine, sans empreinte, est signalé
+ * comme non vérifiable. Limite : un webhook ne liste pas ses messages, les messages
  * orphelins ne peuvent pas être détectés.
  */
 import { createHash } from 'node:crypto';
@@ -26,6 +27,7 @@ export const INTEGRITY_REASONS: Record<IntegrityReason, string> = {
   'size-mismatch': 'Taille différente',
   'hash-mismatch': 'Empreinte différente',
   'unreadable-list': 'Liste des morceaux illisible',
+  unverifiable: 'Contenu non vérifiable (aucune empreinte enregistrée)',
 };
 
 interface StoredProblem {
@@ -169,7 +171,8 @@ export class IntegrityChecker {
     const row = this.#deps.db
       .prepare("SELECT problems FROM integrity_reports WHERE drive_id = ? AND status = 'complete' ORDER BY id DESC LIMIT 1")
       .get(driveId) as { problems: string } | undefined;
-    return row ? [...new Set((JSON.parse(row.problems) as StoredProblem[]).map((problem) => problem.fileId))] : [];
+    const problems = row ? (JSON.parse(row.problems) as StoredProblem[]) : [];
+    return [...new Set(problems.filter((problem) => problem.reason !== 'unverifiable').map((problem) => problem.fileId))];
   }
 
   async #run(driveId: string, reportId: number, fileIds: readonly number[], deep: boolean, signal: AbortSignal): Promise<void> {
@@ -217,6 +220,9 @@ export class IntegrityChecker {
           checkedFiles += 1;
           continue;
         }
+        if (deep && chunks.some((chunk) => chunk.sha256 === undefined)) {
+          problems.push({ fileId, chunk: null, reason: 'unverifiable' });
+        }
         for (const [index, chunk] of chunks.entries()) {
           signal.throwIfAborted();
           const reason = await this.#checkChunk(client, chunk, deep, signal);
@@ -234,7 +240,8 @@ export class IntegrityChecker {
         drive: driveId.slice(0, 12),
         deep,
         chunks: checkedChunks,
-        problems: problems.length,
+        problems: problems.filter((problem) => problem.reason !== 'unverifiable').length,
+        unverifiable: problems.filter((problem) => problem.reason === 'unverifiable').length,
       });
     } catch (error) {
       if (signal.aborted) {

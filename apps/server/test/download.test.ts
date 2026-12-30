@@ -1,14 +1,25 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
-import { decodeBase64Url, encryptChunk, importFileKey, type FileEntry } from '@disbox/shared';
-import { contentDisposition } from '../src/download.ts';
-import { WEBHOOK_ID, WEBHOOK_TOKEN, createDrive, startServer, type TestServer } from './helpers.ts';
+import {
+  DiscordWebhookClient,
+  decodeBase64Url,
+  encryptChunk,
+  importFileKey,
+  parseWebhookUrl,
+  type ByteRange,
+  type FileDetail,
+  type FileEntry,
+} from '@disbox/shared';
+import { contentDisposition, fileReader } from '../src/download.ts';
+import { silentLogger } from '../src/logger.ts';
+import { WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, createDrive, startServer, type TestServer } from './helpers.ts';
 
 const MESSAGES = ['111111111111111111', '222222222222222222', '333333333333333333'];
 const DATA = [randomBytes(10), randomBytes(10), randomBytes(5)];
 const FULL = Buffer.concat(DATA);
 const sha256 = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+
 
 interface FakeState {
   /** Messages dont le prochain flux CDN sera coupé après 3 octets. */
@@ -66,23 +77,47 @@ describe('API : téléchargement en flux', () => {
   let server: TestServer;
   let base: string;
 
-  const addFile = async (name: string, hashes: string[] = DATA.map(sha256), status = 'complete'): Promise<number> => {
+  const register = async (name: string, chunks: object[], size: number, status = 'complete'): Promise<number> => {
     const created = await server.request(`${base}/files`, {
       method: 'POST',
       json: { parentId: null, name, type: 'file', status: 'uploading' },
     });
     const { file } = (await created.json()) as { file: FileEntry };
-    const chunks = MESSAGES.map((messageId, index) => ({ messageId, size: DATA[index]?.length, sha256: hashes[index] }));
-    const updated = await server.request(`${base}/files/${file.id}`, {
-      method: 'PATCH',
-      json: { chunks, size: FULL.length, status },
-    });
-    assert.equal(updated.status, 200);
+    const updated = await server.request(`${base}/files/${file.id}`, { method: 'PATCH', json: { chunks, size, status } });
+    assert.equal(updated.status, 200, await updated.clone().text());
     return file.id;
   };
 
+  const addFile = (name: string, hashes: string[] = DATA.map(sha256), status = 'complete'): Promise<number> =>
+    register(
+      name,
+      MESSAGES.map((messageId, index) => ({ messageId, size: DATA[index]?.length, sha256: hashes[index] })),
+      FULL.length,
+      status,
+    );
+
   const download = (id: number, headers: Record<string, string> = {}): Promise<Response> =>
     server.request(`${base}/files/${id}/download`, { headers });
+
+  /** Octets que le lecteur remet à son destinataire, et l'erreur qui l'arrête (`null` s'il va au bout). */
+  const deliver = async (id: number, range: ByteRange | null): Promise<{ delivered: Buffer; error: unknown }> => {
+    const { file } = (await (await server.request(`${base}/files/${id}`)).json()) as { file: FileDetail };
+    const webhook = parseWebhookUrl(WEBHOOK_URL);
+    assert.ok(webhook);
+    const discord = fakeDiscord(state);
+    const deps = { client: new DiscordWebhookClient(webhook, { fetch: discord }), fetch: discord, logger: silentLogger };
+    const delivered: Uint8Array[] = [];
+    const error = await fileReader(file, range, deps, new AbortController().signal)
+      .pipe((bytes) => {
+        delivered.push(Uint8Array.from(bytes));
+        return Promise.resolve();
+      })
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+    return { delivered: Buffer.concat(delivered), error };
+  };
 
   before(async () => {
     server = await startServer({ fetch: fakeDiscord(state) });
@@ -134,6 +169,46 @@ describe('API : téléchargement en flux', () => {
     const id = await addFile('altéré.bin', [sha256(DATA[0] ?? Buffer.alloc(0)), 'f'.repeat(64), sha256(DATA[2] ?? Buffer.alloc(0))]);
     const response = await download(id);
     await assert.rejects(response.arrayBuffer());
+  });
+
+  it('ne livre aucun octet d’un morceau dont l’empreinte diffère, même le dernier, même par plage', async () => {
+    const id = await addFile('fin-différente.bin', [sha256(DATA[0] ?? Buffer.alloc(0)), sha256(DATA[1] ?? Buffer.alloc(0)), 'f'.repeat(64)]);
+    const cases: { range: ByteRange | null; intact: Buffer }[] = [
+      { range: null, intact: FULL.subarray(0, 20) },
+      { range: { start: 15, end: 22 }, intact: FULL.subarray(15, 20) },
+      { range: { start: 21, end: 23 }, intact: Buffer.alloc(0) },
+    ];
+    for (const { range, intact } of cases) {
+      const { delivered, error } = await deliver(id, range);
+      assert.match(String(error), /Empreinte SHA-256 invalide pour le morceau 3/);
+      assert.deepEqual(delivered, intact, 'morceaux intacts seulement');
+      const response = await download(id, range ? { range: `bytes=${range.start}-${range.end}` } : {});
+      await assert.rejects(response.arrayBuffer(), 'la réponse échoue');
+    }
+    // Une plage qui n'y touche pas reste disponible.
+    assert.deepEqual(Buffer.from(await (await download(id, { range: 'bytes=2-12' })).arrayBuffer()), FULL.subarray(2, 13));
+  });
+
+  it('livre en entier un ancien fichier de taille inconnue, sans annoncer de taille', async () => {
+    for (const declared of [0, 7, 1_000]) {
+      const id = await register(`ancien-${declared}.bin`, MESSAGES.map((messageId) => ({ messageId })), declared);
+      const response = await download(id, { range: 'bytes=0-3' });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('content-length'), null);
+      assert.equal(response.headers.get('accept-ranges'), 'none');
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), FULL, `taille enregistrée : ${declared}`);
+      const head = await server.request(`${base}/files/${id}/download`, { method: 'HEAD' });
+      assert.equal(head.status, 200);
+      assert.equal(head.headers.get('content-length'), null);
+    }
+  });
+
+  it('signale par une coupure un ancien fichier dont un morceau a disparu', async () => {
+    const missing = '444444444444444444';
+    for (const declared of [0, 10, 20]) {
+      const id = await register(`ancien-incomplet-${declared}.bin`, [{ messageId: MESSAGES[0] }, { messageId: missing }], declared);
+      await assert.rejects((await download(id)).arrayBuffer(), `taille enregistrée : ${declared}`);
+    }
   });
 
   it('refuse une plage hors limites', async () => {

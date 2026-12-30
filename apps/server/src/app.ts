@@ -640,6 +640,7 @@ export function createApp({
     res.setHeader('Cache-Control', 'no-store');
     if (size !== null) {
       res.setHeader('Content-Length', String(size));
+      res.strictContentLength = true;
     }
     if (req.method === 'HEAD') {
       res.end();

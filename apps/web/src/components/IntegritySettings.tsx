@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import type { IntegrityReport } from '@disbox/shared';
+import type { IntegrityProblem, IntegrityReport } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { countLabel, formatBytes, formatDate, formatPercent } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
@@ -19,6 +19,41 @@ const STATUS: Record<IntegrityReport['status'], string> = {
   interrupted: 'interrompue par un redémarrage du serveur',
   failed: 'en échec',
 };
+
+interface ProblemListProps {
+  readonly className: string;
+  readonly problems: readonly IntegrityProblem[];
+  readonly onOpenFolder: (folderId: number | null) => void;
+}
+
+/** Fichiers signalés, avec un lien vers leur dossier. */
+function ProblemList({ className, problems, onOpenFolder }: ProblemListProps) {
+  return (
+    <ul className={className}>
+      {problems.map((problem) => (
+        <li key={`${problem.fileId}-${problem.chunk ?? 0}-${problem.reason}`}>
+          {problem.name === null ? (
+            <span>Fichier supprimé depuis</span>
+          ) : (
+            <a
+              href={folderHref(problem.parentId)}
+              onClick={(event) => {
+                if (isPlainClick(event)) {
+                  event.preventDefault();
+                  onOpenFolder(problem.parentId);
+                }
+              }}
+            >
+              {problem.name}
+            </a>
+          )}
+          {problem.chunk !== null && ` (morceau ${problem.chunk})`}
+          {problem.reason !== 'unverifiable' && ` : ${problem.message}`}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /** Paramètres → Intégrité : vérification rapide ou approfondie, suivi, fichiers abîmés. */
 export function IntegritySettings({ driveId, driveBytes, onOpenFolder, onFinished }: IntegritySettingsProps) {
@@ -57,6 +92,9 @@ export function IntegritySettings({ driveId, driveBytes, onOpenFolder, onFinishe
 
   // Interrogation toutes les 2 secondes tant qu'une vérification tourne et que le panneau est ouvert.
   const running = report?.status === 'running';
+  // Sans empreinte à comparer, un fichier n'est ni sain ni abîmé : il est listé à part.
+  const problems = report?.problems.filter((problem) => problem.reason !== 'unverifiable') ?? [];
+  const unverifiable = report?.problems.filter((problem) => problem.reason === 'unverifiable') ?? [];
   useEffect(() => {
     if (!running) {
       return;
@@ -98,7 +136,7 @@ export function IntegritySettings({ driveId, driveBytes, onOpenFolder, onFinishe
           <p>
             Dernière vérification {report.deep ? 'approfondie' : 'rapide'} du{' '}
             <time dateTime={report.startedAt}>{formatDate(report.startedAt)}</time> : {STATUS[report.status]}
-            {report.status !== 'running' && ` — ${countLabel(report.problems.length, 'problème', 'problèmes')}`}.
+            {report.status !== 'running' && ` — ${countLabel(problems.length, 'problème', 'problèmes')}`}.
             {report.error && ` ${report.error}`}
           </p>
           {running && (
@@ -110,29 +148,16 @@ export function IntegritySettings({ driveId, driveBytes, onOpenFolder, onFinishe
               </p>
             </>
           )}
-          {report.problems.length > 0 && (
-            <ul className="integrity-problems">
-              {report.problems.map((problem) => (
-                <li key={`${problem.fileId}-${problem.chunk ?? 0}-${problem.reason}`}>
-                  {problem.name === null ? (
-                    <span>Fichier supprimé depuis</span>
-                  ) : (
-                    <a
-                      href={folderHref(problem.parentId)}
-                      onClick={(event) => {
-                        if (isPlainClick(event)) {
-                          event.preventDefault();
-                          onOpenFolder(problem.parentId);
-                        }
-                      }}
-                    >
-                      {problem.name}
-                    </a>
-                  )}
-                  {problem.chunk !== null && ` (morceau ${problem.chunk})`} : {problem.message}
-                </li>
-              ))}
-            </ul>
+          {problems.length > 0 && <ProblemList className="integrity-problems" problems={problems} onOpenFolder={onOpenFolder} />}
+          {unverifiable.length > 0 && (
+            <details className="integrity-unverifiable">
+              <summary>{countLabel(unverifiable.length, 'fichier non vérifiable', 'fichiers non vérifiables')}</summary>
+              <p className="choice-hint">
+                Envoyés par Disbox d’origine, sans empreinte : leur contenu ne peut pas être comparé. Pour qu’ils le deviennent,
+                téléchargez-les, puis renvoyez-les.
+              </p>
+              <ProblemList className="integrity-files" problems={unverifiable} onOpenFolder={onOpenFolder} />
+            </details>
           )}
         </div>
       )}

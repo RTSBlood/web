@@ -57,8 +57,10 @@ Navigateur ──(mot de passe ou clé d'accès, cookie de session)──▶ Ser
   morceau (si le disque le demande) et l'envoie directement au webhook, plusieurs à la fois. La liste des
   morceaux est enregistrée au fur et à mesure : un envoi interrompu **reprend** ce qui manque.
 - **Téléchargement** : le serveur relit chaque message Discord (URL du CDN fraîchement signée), vérifie taille,
-  empreinte et chiffrement, puis renvoie le fichier en clair **en flux**, avec reprise (`Range`). Sous Chrome ou
-  Edge, Disbox peut aussi lire le CDN directement et écrire le fichier (ou un dossier entier) là où vous voulez.
+  empreinte et chiffrement de chaque morceau **avant** d'en livrer le contenu, puis renvoie le fichier en clair, morceau
+  après morceau, avec reprise (`Range`). Sous Chrome ou Edge, Disbox peut aussi lire le CDN directement et écrire
+  le fichier (ou un dossier entier) là où vous voulez. Seule exception : les fichiers envoyés par Disbox d'origine, sans
+  empreinte enregistrée, ne peuvent pas être vérifiés ; renvoyez-les pour qu'ils le soient.
 - **Interface et API sur la même origine** : le serveur sert l'interface ; pas de CORS, cookie `HttpOnly`,
   politique de sécurité (CSP) stricte.
 
@@ -241,7 +243,8 @@ fichiers. Vous pouvez ajouter plusieurs disques (plusieurs webhooks) et passer d
   messages Discord, même si votre navigateur est fermé.
 - **Vérifier l'intégrité** : **Paramètres → Intégrité des fichiers**. Le mode rapide vérifie que chaque morceau
   existe encore sur Discord avec la bonne taille ; le mode approfondi télécharge tout pour comparer les
-  empreintes. Les fichiers abîmés sont signalés dans la liste.
+  empreintes. Les fichiers abîmés sont signalés dans la liste ; ceux de Disbox d'origine, sans empreinte, sont
+  présentés à part comme non vérifiables.
 - **Clés d'accès** : **Paramètres → Clés d'accès** (le mot de passe est redemandé), puis « Se connecter avec
   une clé d'accès » sur l'écran de connexion. Elles exigent HTTPS (ou `localhost`). Le mot de passe reste
   toujours utilisable.

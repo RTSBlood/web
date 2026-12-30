@@ -73,6 +73,30 @@ describe('vérification d’intégrité', () => {
     }
   });
 
+  it('en mode approfondi, dit quels fichiers ne peuvent pas être vérifiés, sans les déclarer abîmés', async () => {
+    const { discord, server, base, addFile, run } = await setup();
+    try {
+      await addFile('vérifiable.txt', ['contenu']);
+      const created = await server.request(`${base}/files`, { method: 'POST', json: { parentId: null, name: 'ancien.txt', type: 'file', status: 'uploading' } });
+      const { file } = (await created.json()) as { file: FileEntry };
+      const chunks = ['un', 'deux'].map((text) => ({ messageId: discord.attach(new TextEncoder().encode(text)).id }));
+      await server.request(`${base}/files/${file.id}`, { method: 'PATCH', json: { chunks, size: 6, status: 'complete' } });
+
+      assert.deepEqual((await run(false)).problems, [], 'la vérification rapide ne lit pas les empreintes');
+      const deep = await run(true);
+      assert.equal(deep.status, 'complete');
+      assert.deepEqual(
+        deep.problems.map((problem) => [problem.name, problem.chunk, problem.reason]),
+        [['ancien.txt', null, 'unverifiable']],
+        'une seule ligne par fichier',
+      );
+      const listing = (await (await server.request(`${base}/files`)).json()) as { damaged: number[] };
+      assert.deepEqual(listing.damaged, []);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('s’annule, n’en lance qu’une par disque, et échoue proprement si le webhook a disparu', async () => {
     const { discord, server, base, addFile, run } = await setup();
     try {

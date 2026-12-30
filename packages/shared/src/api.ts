@@ -117,7 +117,9 @@ export type IntegrityReason =
   | 'unexpected-host'
   | 'size-mismatch'
   | 'hash-mismatch'
-  | 'unreadable-list';
+  | 'unreadable-list'
+  /** Vérification approfondie : aucune empreinte enregistrée, rien à comparer (le fichier n'est pas déclaré abîmé). */
+  | 'unverifiable';
 
 export interface IntegrityProblem {
   readonly fileId: number;

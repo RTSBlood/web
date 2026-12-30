@@ -887,11 +887,19 @@
     accent-color: var(--accent);
   }
 
-  .integrity-problems {
+  .integrity-problems,
+  .integrity-files {
     display: grid;
     gap: 0.25rem;
     padding-inline-start: 1.2rem;
+  }
+
+  .integrity-problems {
     color: var(--danger);
+  }
+
+  .integrity-unverifiable > summary {
+    cursor: pointer;
   }
 
   .inline-confirm {
