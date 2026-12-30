@@ -4,8 +4,17 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import type { BackupOverview, DriveSummary, FileEntry, RestoreSummary, SessionInfo } from '@disbox/shared';
-import { manifestIdFromName, parseManifest } from '../src/backup.ts';
+import {
+  DiscordWebhookClient,
+  MIB,
+  parseWebhookUrl,
+  type BackupOverview,
+  type DriveSummary,
+  type FileEntry,
+  type RestoreSummary,
+  type SessionInfo,
+} from '@disbox/shared';
+import { downloadBackup, formatManifest, manifestIdFromName, parseManifest, type BackupPart } from '../src/backup.ts';
 import { openDatabase } from '../src/db.ts';
 import { restoreCommand } from '../src/restore-command.ts';
 import { FakeDiscord } from './fake-discord.ts';
@@ -232,6 +241,77 @@ describe('sauvegardes chiffrées sur Discord', () => {
     } finally {
       await target.instance.close();
     }
+  });
+
+  describe('téléchargement borné', () => {
+    /** Client dont on note les adresses demandées ; `cdn` remplace éventuellement les réponses du CDN. */
+    const spyOn = (discord: FakeDiscord, cdn?: () => Response) => {
+      const requested: string[] = [];
+      const spy: typeof fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        requested.push(url);
+        return cdn && url.startsWith('https://cdn.') ? Promise.resolve(cdn()) : discord.fetch(input, init);
+      };
+      const webhook = parseWebhookUrl(discord.url);
+      assert.ok(webhook);
+      return { requested, download: (id: string) => downloadBackup(new DiscordWebhookClient(webhook, { fetch: spy }), spy, id) };
+    };
+    const manifestOf = (parts: BackupPart[]): string =>
+      formatManifest({
+        format: 'disbox-backup',
+        version: 1,
+        createdAt: '2026-12-20T12:00:00.000Z',
+        app: '3.1.0',
+        schema: 9,
+        size: parts.reduce((total, part) => total + part.s, 0),
+        sha256: 'a'.repeat(64),
+        parts,
+        previous: null,
+      });
+
+    it('refuse sur son seul manifeste une sauvegarde trop grande ou en trop de parties', async () => {
+      const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+      const { requested, download } = spyOn(discord);
+      const part = { m: '1900000000000000001', h: 'a'.repeat(64) };
+      const tooMany = discord.post(manifestOf(Array.from({ length: 1_001 }, () => ({ ...part, s: 10 }))));
+      await assert.rejects(download(tooMany), /hors limites/);
+      const tooBig = discord.post(manifestOf(Array.from({ length: 6 }, () => ({ ...part, s: 90 * MIB }))));
+      await assert.rejects(download(tooBig), /hors limites/);
+      assert.deepEqual(requested.map((url) => url.split('/').at(-1)), [tooMany, tooBig], 'aucune partie demandée');
+    });
+
+    it('ne télécharge pas une partie dont la taille annoncée par Discord diffère', async () => {
+      const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+      const { requested, download } = spyOn(discord);
+      const { id, sha256 } = discord.attach(new Uint8Array(2_000));
+      const manifest = discord.post(manifestOf([{ m: id, s: 1_000, h: sha256 }]));
+      await assert.rejects(download(manifest), /Partie 1 de la sauvegarde altérée ou incomplète/);
+      assert.deepEqual(requested.filter((url) => url.startsWith('https://cdn.')), []);
+    });
+
+    it('cesse de lire une réponse plus longue qu’annoncé', async () => {
+      const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+      let pulled = 0;
+      const { download } = spyOn(
+        discord,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                pulled += 1;
+                controller.enqueue(new Uint8Array(1_000));
+                if (pulled === 500) {
+                  controller.close();
+                }
+              },
+            }),
+          ),
+      );
+      const { id, sha256 } = discord.attach(new Uint8Array(2_000));
+      const manifest = discord.post(manifestOf([{ m: id, s: 2_000, h: sha256 }]));
+      await assert.rejects(download(manifest), /Partie 1 de la sauvegarde altérée ou incomplète/);
+      assert.ok(pulled < 20, `${pulled} blocs lus`);
+    });
   });
 
   it('restaure en ligne de commande, sans écraser une base non vide sauf avec --force', async () => {

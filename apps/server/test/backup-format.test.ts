@@ -150,6 +150,45 @@ describe('format de sauvegarde DBXB', () => {
     assert.throws(() => decryptBackup(rewritten, KEY), BackupFormatError);
   });
 
+  /** La même sauvegarde, avec un en-tête réécrit. */
+  const withHeader = (change: object): Buffer => {
+    const { header, payload } = readBackupHeader(sealed);
+    const bytes = Buffer.from(JSON.stringify({ ...header, ...change }), 'utf8');
+    const prefix = Buffer.from(sealed.subarray(0, 9));
+    prefix.writeUInt32LE(bytes.length, 5);
+    return Buffer.concat([prefix, bytes, payload]);
+  };
+
+  it('refuse sans rien calculer un en-tête incomplet ou hors limites', () => {
+    const [row] = snapshot.keyring;
+    const kdf = JSON.parse(row?.kdf ?? '') as object;
+    const cases: Record<string, object> = {
+      'segments d’une autre taille': { segmentSize: 1 },
+      'taille de segment en texte': { segmentSize: String(SEGMENT_SIZE) },
+      'date illisible': { createdAt: 'hier' },
+      'version de l’application': { app: 42 },
+      'schéma en texte': { schema: '9' },
+      'compression inconnue': { compression: 'gzip' },
+      'préfixe de nonce absent': { noncePrefix: '' },
+      'clé éphémère tronquée': { ephemeral: 'AAAA' },
+      'chiffré ML-KEM tronqué': { mlkemCiphertext: 'AAAA' },
+      'trousseau vide': { keyring: [] },
+      'ligne de trousseau incomplète': { keyring: [{ id: 'k1' }] },
+    };
+    for (const [label, change] of Object.entries(cases)) {
+      assert.throws(() => readBackupHeader(withHeader(change)), /En-tête de sauvegarde incomplet ou incohérent/, label);
+    }
+    assert.throws(() => readBackupHeader(withHeader({ app: 'x'.repeat(1_100_000) })), /En-tête de sauvegarde trop grand/);
+    const costly = { ...row, kdf: JSON.stringify({ ...kdf, passes: 11 }) };
+    assert.throws(() => decryptBackup(withHeader({ keyring: [costly] }), KEY), /paramètres de dérivation/);
+    assert.equal(decryptBackup(withHeader({}), KEY).database.length, snapshot.bytes.length, 'en-tête d’origine accepté');
+  });
+
+  it('refuse une base décompressée plus grande que le plafond', () => {
+    assert.throws(() => decryptBackup(sealed, KEY, { maxDatabaseSize: SEGMENT_SIZE }), /dépasse la taille maximale/);
+    assert.equal(decryptBackup(sealed, KEY, { maxDatabaseSize: snapshot.bytes.length }).database.length, snapshot.bytes.length);
+  });
+
   it('refuse ce qui n’est pas une sauvegarde', () => {
     assert.throws(() => readBackupHeader(Buffer.from('pas une sauvegarde')), /signature DBXB/);
   });

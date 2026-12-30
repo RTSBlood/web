@@ -21,7 +21,7 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BackupIdentity } from './envelope.ts';
-import { hybridDecapsulate, hybridEncapsulate } from './hybrid-kem.ts';
+import { ENCAPSULATION_LENGTH, hybridDecapsulate, hybridEncapsulate } from './hybrid-kem.ts';
 import { unlockExportedKey, type KeyringRow, type UnlockedKey } from './keyring.ts';
 import { MasterKeyError, WrongMasterKeyError } from './master-key.ts';
 
@@ -30,6 +30,10 @@ const OLD_VERSION = 1;
 export const BACKUP_VERSION = 2;
 export const SEGMENT_SIZE = 1024 * 1024;
 const TAG_LENGTH = 16;
+/** Plafonds de lecture, largement au-dessus d'une vraie sauvegarde. */
+const MAX_HEADER_SIZE = 1024 * 1024;
+const MAX_KEYRING_LENGTH = 100;
+const MAX_DATABASE_SIZE = 1024 * 1024 * 1024;
 
 export interface BackupHeader {
   readonly format: 'DBXB';
@@ -132,6 +136,42 @@ export function encryptBackup(database: Buffer, meta: BackupMeta, identity: Back
   return Buffer.concat(parts);
 }
 
+const isText = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 256;
+const decodedLength = (value: unknown): number => (typeof value === 'string' ? Buffer.from(value, 'base64url').length : -1);
+
+const KEYRING_FIELDS = ['id', 'status', 'kem', 'kdf', 'public_key', 'private_key_enc', 'dek_wrapped', 'created_at'] as const satisfies (keyof KeyringRow)[];
+
+function isKeyringRow(value: unknown): value is KeyringRow {
+  const row = value as Partial<KeyringRow> | null;
+  return typeof row === 'object' && row !== null && KEYRING_FIELDS.every((field) => typeof row[field] === 'string');
+}
+
+/** L'en-tête est lu avant d'être authentifié : chaque champ est contrôlé avant de servir à quoi que ce soit. */
+function isBackupHeader(value: unknown, version: number): value is BackupHeader {
+  const header = value as Partial<BackupHeader> | null;
+  return (
+    typeof header === 'object' &&
+    header !== null &&
+    header.format === 'DBXB' &&
+    header.version === version &&
+    isText(header.app) &&
+    Number.isSafeInteger(header.schema) &&
+    isText(header.createdAt) &&
+    !Number.isNaN(Date.parse(header.createdAt)) &&
+    isText(header.keyId) &&
+    isText(header.kem) &&
+    decodedLength(header.ephemeral) === 32 &&
+    decodedLength(header.mlkemCiphertext) === ENCAPSULATION_LENGTH - 32 &&
+    header.compression === 'zstd' &&
+    header.segmentSize === SEGMENT_SIZE &&
+    decodedLength(header.noncePrefix) === 8 &&
+    Array.isArray(header.keyring) &&
+    header.keyring.length > 0 &&
+    header.keyring.length <= MAX_KEYRING_LENGTH &&
+    (header.keyring as unknown[]).every(isKeyringRow)
+  );
+}
+
 /** Lit l'en-tête sans rien déchiffrer (affichage, choix de la clé). */
 export function readBackupHeader(data: Buffer): { header: BackupHeader; headerBytes: Buffer; payload: Buffer } {
   if (data.length < 9 || !data.subarray(0, 4).equals(MAGIC)) {
@@ -142,17 +182,20 @@ export function readBackupHeader(data: Buffer): { header: BackupHeader; headerBy
     throw new BackupFormatError(`Version de sauvegarde ${version} non prise en charge par cette version de Disbox.`);
   }
   const length = data.readUInt32LE(5);
+  if (length > MAX_HEADER_SIZE) {
+    throw new BackupFormatError('En-tête de sauvegarde trop grand : restauration refusée.');
+  }
   if (9 + length > data.length) {
     throw new BackupFormatError('Sauvegarde tronquée (en-tête incomplet).');
   }
   const headerBytes = data.subarray(9, 9 + length);
-  let header: BackupHeader;
+  let header: unknown;
   try {
-    header = JSON.parse(headerBytes.toString('utf8')) as BackupHeader;
+    header = JSON.parse(headerBytes.toString('utf8'));
   } catch (error) {
     throw new BackupFormatError('En-tête de sauvegarde illisible.', { cause: error });
   }
-  if (header.format !== 'DBXB' || header.version !== version || !Array.isArray(header.keyring)) {
+  if (!isBackupHeader(header, version)) {
     throw new BackupFormatError('En-tête de sauvegarde incomplet ou incohérent.');
   }
   return { header, headerBytes, payload: data.subarray(9 + length) };
@@ -161,6 +204,8 @@ export function readBackupHeader(data: Buffer): { header: BackupHeader; headerBy
 export interface DecryptOptions {
   /** Lire aussi le format 1, dont l'origine ne peut pas être vérifiée. */
   readonly allowOldFormat?: boolean;
+  /** Taille maximale de la base décompressée, en octets. */
+  readonly maxDatabaseSize?: number;
 }
 
 /** Clé de la charge utile, retrouvée avec la clé maîtresse. */
@@ -197,7 +242,7 @@ export function decryptBackup(data: Buffer, secret: Buffer, options: DecryptOpti
   const key = openBackupKey(header, secret);
   const headerHash = createHash('sha256').update(headerBytes).digest();
   const noncePrefix = Buffer.from(header.noncePrefix, 'base64url');
-  const segmentBytes = header.segmentSize + TAG_LENGTH;
+  const segmentBytes = SEGMENT_SIZE + TAG_LENGTH;
   const plain: Buffer[] = [];
   let offset = 0;
   for (let index = 0; offset < payload.length; index += 1) {
@@ -219,10 +264,15 @@ export function decryptBackup(data: Buffer, secret: Buffer, options: DecryptOpti
   if (plain.length === 0) {
     throw new BackupFormatError('Sauvegarde vide.');
   }
+  const maxOutputLength = options.maxDatabaseSize ?? MAX_DATABASE_SIZE;
   let database: Buffer;
   try {
-    database = zstdDecompressSync(Buffer.concat(plain));
+    database = zstdDecompressSync(Buffer.concat(plain), { maxOutputLength });
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') {
+      const limit = Math.round(maxOutputLength / (1024 * 1024));
+      throw new BackupFormatError(`La base de cette sauvegarde dépasse la taille maximale acceptée (${limit} Mio).`, { cause: error });
+    }
     throw new BackupFormatError('Décompression de la sauvegarde impossible.', { cause: error });
   }
   return { database, header };

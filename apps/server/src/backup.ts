@@ -15,6 +15,8 @@ import {
   APP_VERSION,
   DISCORD_CDN_HOSTS,
   DiscordError,
+  MAX_CHUNK_SIZE,
+  MIB,
   chunkPayloadSize,
   initialTierState,
   nextTier,
@@ -32,6 +34,10 @@ import { BACKUP_REQUIRED_SETTING, RENAME_WEBHOOK_SETTING, SettingsRepo } from '.
 const MANIFEST_FORMAT = 'disbox-backup';
 const NAME_PREFIX = 'Disbox · ';
 const MAX_CONTENT = 1_900;
+/** Plafonds d'une sauvegarde, largement au-dessus de ce que Disbox envoie. */
+const MAX_PARTS = 1_000;
+const MAX_BACKUP_SIZE = 512 * MIB;
+const MAX_MANIFEST_SIZE = MIB;
 /** Tables qui ne comptent pas pour savoir si la base a changé depuis la dernière sauvegarde. */
 const IGNORED_TABLES = new Set(['backups', 'integrity_reports', 'sessions']);
 
@@ -105,7 +111,15 @@ export function formatManifest(manifest: BackupManifest): string {
 
 function isPart(value: unknown): value is BackupPart {
   const part = value as Partial<BackupPart> | null;
-  return typeof part === 'object' && part !== null && typeof part.m === 'string' && Number.isSafeInteger(part.s) && typeof part.h === 'string';
+  return (
+    typeof part === 'object' &&
+    part !== null &&
+    typeof part.m === 'string' &&
+    Number.isSafeInteger(part.s) &&
+    (part.s ?? 0) > 0 &&
+    (part.s ?? 0) <= MAX_CHUNK_SIZE &&
+    typeof part.h === 'string'
+  );
 }
 
 function isManifest(value: unknown): value is BackupManifest {
@@ -114,7 +128,9 @@ function isManifest(value: unknown): value is BackupManifest {
     typeof manifest === 'object' &&
     manifest !== null &&
     manifest.format === MANIFEST_FORMAT &&
+    manifest.version === 1 &&
     Array.isArray(manifest.parts) &&
+    manifest.parts.length > 0 &&
     (manifest.parts as unknown[]).every(isPart) &&
     typeof manifest.sha256 === 'string'
   );
@@ -139,26 +155,58 @@ export function manifestIdFromName(name: string | null | undefined): string | nu
   return /Disbox · (\d{17,20})/.exec(name ?? '')?.[1] ?? null;
 }
 
-async function downloadAttachment(message: DiscordMessage, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<Buffer> {
+/**
+ * Télécharge la pièce jointe d'un message en mémoire ; `null` si sa taille, annoncée par Discord ou constatée
+ * pendant la lecture, sort des bornes.
+ */
+async function downloadAttachment(
+  message: DiscordMessage,
+  fetchImpl: typeof fetch,
+  size: { readonly min: number; readonly max: number },
+  signal?: AbortSignal,
+): Promise<Buffer | null> {
   const attachment = message.attachments[0];
   if (!attachment || !DISCORD_CDN_HOSTS.includes(new URL(attachment.url).hostname)) {
     throw new Error('Pièce jointe de sauvegarde introuvable sur Discord.');
   }
+  if (attachment.size < size.min || attachment.size > size.max) {
+    return null;
+  }
   const response = await fetchImpl(attachment.url, signal ? { signal } : {});
-  if (!response.ok) {
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
     throw new Error(`Le CDN Discord a répondu ${response.status}.`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  const pieces: Uint8Array[] = [];
+  let length = 0;
+  for await (const piece of response.body as unknown as AsyncIterable<Uint8Array>) {
+    length += piece.length;
+    if (length > size.max) {
+      return null;
+    }
+    pieces.push(piece);
+  }
+  return length < size.min ? null : Buffer.concat(pieces);
 }
+
+const totalSize = (manifest: BackupManifest): number => manifest.parts.reduce((total, part) => total + part.s, 0);
 
 /** Lit un manifeste : contenu du message, ou pièce jointe s'il était trop long pour un message. */
 async function readManifest(client: DiscordWebhookClient, fetchImpl: typeof fetch, id: string, signal?: AbortSignal): Promise<BackupManifest> {
   const message = await client.getMessage(id, signal);
   const manifest =
     parseManifest(message.content ?? '') ??
-    (message.attachments.length > 0 ? parseManifest((await downloadAttachment(message, fetchImpl, signal)).toString('utf8')) : null);
+    (message.attachments.length > 0
+      ? parseManifest((await downloadAttachment(message, fetchImpl, { min: 1, max: MAX_MANIFEST_SIZE }, signal))?.toString('utf8') ?? '')
+      : null);
   if (!manifest) {
     throw new Error(`Le message ${id} n’est pas un manifeste de sauvegarde Disbox.`);
+  }
+  const size = totalSize(manifest);
+  if (manifest.parts.length > MAX_PARTS || size > MAX_BACKUP_SIZE) {
+    throw new Error(
+      `Cette sauvegarde annonce une taille hors limites (${manifest.parts.length} parties, ${Math.ceil(size / MIB)} Mio) : restauration refusée.`,
+    );
   }
   return manifest;
 }
@@ -184,15 +232,16 @@ export async function downloadBackup(
     }
   }
   const manifest = await readManifest(client, fetchImpl, id, signal);
-  const parts: Buffer[] = [];
+  const data = Buffer.allocUnsafe(totalSize(manifest));
+  let offset = 0;
   for (const [index, part] of manifest.parts.entries()) {
-    const bytes = await downloadAttachment(await client.getMessage(part.m, signal), fetchImpl, signal);
-    if (bytes.length !== part.s || sha256(bytes) !== part.h) {
+    const bytes = await downloadAttachment(await client.getMessage(part.m, signal), fetchImpl, { min: part.s, max: part.s }, signal);
+    if (!bytes || sha256(bytes) !== part.h) {
       throw new Error(`Partie ${index + 1} de la sauvegarde altérée ou incomplète.`);
     }
-    parts.push(bytes);
+    bytes.copy(data, offset);
+    offset += bytes.length;
   }
-  const data = Buffer.concat(parts);
   if (sha256(data) !== manifest.sha256) {
     throw new Error('Sauvegarde incomplète ou altérée (empreinte globale différente).');
   }

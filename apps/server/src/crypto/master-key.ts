@@ -171,6 +171,10 @@ export interface KdfParams {
 /** 64 Mio, 3 passes : environ 80 ms par dérivation, une seule fois au démarrage. */
 export const DEFAULT_KDF: Omit<KdfParams, 'salt'> = { alg: 'argon2id', memory: 65_536, passes: 3, parallelism: 1 };
 
+/** Plafonds des paramètres lus dans un trousseau : de la marge pour les renforcer, sans bloquer le serveur. */
+const MAX_KDF = { memory: 1_048_576, passes: 10, parallelism: 4 } as const;
+const MAX_SALT_LENGTH = 128;
+
 export function newKdfParams(base: Omit<KdfParams, 'salt'> = DEFAULT_KDF): KdfParams {
   return { ...base, salt: randomBytes(16).toString('base64url') };
 }
@@ -182,10 +186,12 @@ export function isKdfParams(value: unknown): value is KdfParams {
   const params = value as Record<string, unknown>;
   return (
     params.alg === 'argon2id' &&
-    Number.isSafeInteger(params.memory) &&
-    Number.isSafeInteger(params.passes) &&
-    Number.isSafeInteger(params.parallelism) &&
+    (['memory', 'passes', 'parallelism'] as const).every((name) => {
+      const number = params[name];
+      return Number.isSafeInteger(number) && (number as number) >= 1 && (number as number) <= MAX_KDF[name];
+    }) &&
     typeof params.salt === 'string' &&
+    params.salt.length <= MAX_SALT_LENGTH &&
     Buffer.from(params.salt, 'base64url').length >= 16
   );
 }
