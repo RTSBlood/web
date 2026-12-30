@@ -139,9 +139,10 @@ export class SessionStore {
       }));
   }
 
-  /** Ferme une session ; `false` si elle n'existe pas ou plus. */
-  close(id: string): boolean {
-    return Number(this.#db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes) > 0;
+  /** Ferme une session et la renvoie ; `null` si elle n'existe pas ou plus. */
+  close(id: string): Session | null {
+    const row = this.#db.prepare('DELETE FROM sessions WHERE id = ? RETURNING *').get(id) as SessionRow | undefined;
+    return row ? toSession(row) : null;
   }
 
   /** Ferme toutes les sessions ; renvoie leur nombre. */

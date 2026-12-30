@@ -175,7 +175,10 @@ export function createApp({
   const files = new FilesRepo(db, cipher);
   const drives = new DrivesRepo(db, files, cipher);
   const sessions = new SessionStore({ db, cipher, ttlMs: config.sessionTtlMs, idleMs: config.sessionIdleMs, now });
-  sessions.syncPassword(config.password);
+  const closedByNewPassword = sessions.syncPassword(config.password);
+  if (closedByNewPassword !== null) {
+    logger.info('Mot de passe changé depuis le dernier démarrage : toutes les sessions sont fermées', { sessions: closedByNewPassword });
+  }
   const site = new Site(config);
   const warnings = [...config.warnings, ...storeWarnings];
   if (config.trustProxy !== false && config.publicOrigin === null) {
@@ -255,14 +258,16 @@ export function createApp({
   };
 
   /** Connexion réussie : nouvelle session, à la place de celle que ce navigateur avait peut-être encore. */
-  const openSession = (req: Request, res: Response, attempt: LoginAttempt): void => {
+  const openSession = (req: Request, res: Response, attempt: LoginAttempt, method: 'mot de passe' | 'clé d’accès'): void => {
     const secure = site.isSecure(req);
     const previous = sessions.find(sessionTokenOf(req, secure));
     if (previous) {
       sessions.close(previous.id);
     }
-    setSessionCookie(res, sessions.create(deviceLabel(req.get('user-agent'))), secure, config.sessionTtlMs);
+    const device = deviceLabel(req.get('user-agent'));
+    setSessionCookie(res, sessions.create(device), secure, config.sessionTtlMs);
     setDeviceCookie(res, cipher, attempt.deviceId, secure);
+    logger.info('Connexion réussie', { method, device, ip: attempt.network });
   };
 
   const driveParam = (req: Request): string => {
@@ -344,7 +349,7 @@ export function createApp({
     if (result !== 'ok') {
       throw passkeyRefusal(result);
     }
-    openSession(req, res, attempt);
+    openSession(req, res, attempt, 'clé d’accès');
     res.status(204).end();
   });
 
@@ -365,7 +370,7 @@ export function createApp({
     if (!accepted) {
       throw new HttpError('BAD_CREDENTIALS', 'Mot de passe incorrect.');
     }
-    openSession(req, res, attempt);
+    openSession(req, res, attempt, 'mot de passe');
     res.status(204).end();
   });
 
@@ -374,6 +379,7 @@ export function createApp({
     const session = sessions.find(sessionTokenOf(req, site.isSecure(req)));
     if (session) {
       sessions.close(session.id);
+      logger.info('Session fermée', { device: session.label });
     }
     clearSessionCookies(res);
     res.status(204).end();
@@ -406,9 +412,11 @@ export function createApp({
 
   api.delete('/sessions/:sessionId', (req, res) => {
     const id = String(req.params.sessionId);
-    if (!sessions.close(id)) {
+    const closed = sessions.close(id);
+    if (!closed) {
       throw new HttpError('NOT_FOUND', 'Cette session est déjà fermée.');
     }
+    logger.info('Session fermée', { device: closed.label });
     if (id === sessionOf(res).id) {
       clearSessionCookies(res);
     }
@@ -416,7 +424,7 @@ export function createApp({
   });
 
   api.delete('/sessions', (_req, res) => {
-    sessions.closeAll();
+    logger.info('Toutes les sessions fermées', { sessions: sessions.closeAll() });
     clearSessionCookies(res);
     res.status(204).end();
   });
@@ -468,7 +476,9 @@ export function createApp({
   });
 
   api.post('/passkeys', async (req, res) => {
-    res.status(201).json({ passkey: await passkeys.register(req, req.body, ceremonyBrowserOf(req, site.isSecure(req))) });
+    const passkey = await passkeys.register(req, req.body, ceremonyBrowserOf(req, site.isSecure(req)));
+    logger.info('Clé d’accès ajoutée', { passkey: passkey.id.slice(0, 8) });
+    res.status(201).json({ passkey });
   });
 
   api.patch('/passkeys/:passkeyId', (req, res) => {
@@ -479,7 +489,9 @@ export function createApp({
   /** Supprimer une passkey redemande aussi le mot de passe. */
   api.delete('/passkeys/:passkeyId', async (req, res) => {
     await confirmPassword(req, res);
-    passkeys.remove(String(req.params.passkeyId));
+    const id = String(req.params.passkeyId);
+    passkeys.remove(id);
+    logger.info('Clé d’accès supprimée', { passkey: id.slice(0, 8) });
     res.status(204).end();
   });
 
@@ -503,6 +515,7 @@ export function createApp({
     const id = driveParam(req);
     drives.remove(id);
     clients.delete(id);
+    logger.info('Disque retiré', { drive: id.slice(0, 12) });
     res.status(204).end();
   });
 
