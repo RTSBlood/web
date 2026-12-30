@@ -56,7 +56,13 @@ export function setSessionCookie(res: Response, token: string, secure: boolean, 
   setCookie(res, SESSION_COOKIE, token, secure, maxAgeMs);
 }
 
-export function clearSessionCookies(res: Response): void {
+/**
+ * Déconnexion : le navigateur oublie la session, tous les cookies du site et son cache. Les préférences
+ * (thème, réglages de téléchargement), rangées dans le stockage local, restent.
+ */
+export function signOutBrowser(res: Response): void {
+  res.setHeader('Clear-Site-Data', '"cookies", "cache"');
+  // Navigateurs sans Clear-Site-Data, et accès en HTTP simple où il est ignoré.
   for (const secure of [true, false]) {
     res.clearCookie(cookieName(SESSION_COOKIE, secure), { path: '/', secure, httpOnly: true, sameSite: 'strict' });
   }

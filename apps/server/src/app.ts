@@ -16,13 +16,13 @@ import {
 import {
   AttemptLimiter,
   ceremonyBrowserOf,
-  clearSessionCookies,
   passwordMatches,
   requireSession,
   sessionOf,
   sessionTokenOf,
   setDeviceCookie,
   setSessionCookie,
+  signOutBrowser,
   startCeremony,
 } from './auth.ts';
 import { clientNetwork } from './client-address.ts';
@@ -383,7 +383,7 @@ export function createApp({
       sessions.close(session.id);
       logger.info('Session fermée', { device: session.label });
     }
-    clearSessionCookies(res);
+    signOutBrowser(res);
     res.status(204).end();
   });
 
@@ -420,14 +420,14 @@ export function createApp({
     }
     logger.info('Session fermée', { device: closed.label });
     if (id === sessionOf(res).id) {
-      clearSessionCookies(res);
+      signOutBrowser(res);
     }
     res.status(204).end();
   });
 
   api.delete('/sessions', (_req, res) => {
     logger.info('Toutes les sessions fermées', { sessions: sessions.closeAll() });
-    clearSessionCookies(res);
+    signOutBrowser(res);
     res.status(204).end();
   });
 

@@ -93,6 +93,29 @@ describe('sessions', () => {
     }
   });
 
+  it('fait oublier cookies et cache au navigateur à la déconnexion, et garde ses préférences', async () => {
+    const server = await startServer();
+    try {
+      const clearing = async (path: string): Promise<string | null> => {
+        const cookie = await signIn(server, CHROME_WINDOWS);
+        const response = await fetch(`${server.url}${path}`, { method: 'DELETE', headers: { cookie } });
+        assert.equal(response.status, 204);
+        return response.headers.get('clear-site-data');
+      };
+      assert.equal(await clearing('/api/session'), '"cookies", "cache"');
+      assert.equal(await clearing('/api/sessions'), '"cookies", "cache"');
+
+      const mine = await signIn(server, CHROME_WINDOWS);
+      const other = await signIn(server, FIREFOX_LINUX);
+      const target = (await listOf(server, mine)).find((session) => !session.current)?.id ?? '';
+      const closed = await fetch(`${server.url}/api/sessions/${target}`, { method: 'DELETE', headers: { cookie: mine } });
+      assert.equal(closed.headers.get('clear-site-data'), null, 'autre appareil : ce navigateur garde tout');
+      assert.equal(await statusOf(server, other), 401);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('garde les sessions au redémarrage, et les ferme si le mot de passe a changé', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disbox-sessions-'));
     dirs.push(dir);
