@@ -1,6 +1,6 @@
 # Audit technique — Disbox (web · extension · server)
 
-*29 novembre 2026 — Phases 1 et 2 du brief `PROMPT.md`, rédigées avant toute modification du code. Le suivi des corrections de la Phase 3 est au [§ 8](#8-suivi-des-corrections-phase-3), la relecture du 3 décembre 2026 au [§ 9](#9-relecture-du-3-décembre-2026).*
+*29 novembre 2026 — Phases 1 et 2 du brief `PROMPT.md`, rédigées avant toute modification du code. Le suivi des corrections de la Phase 3 est au [§ 8](#8-suivi-des-corrections-phase-3), la relecture du 3 décembre 2026 au [§ 9](#9-relecture-du-3-décembre-2026), la version 3 au [§ 10](#10-version-3-décembre-2026) et les durcissements de la 3.1 au [§ 11](#11-version-31--durcissements-décembre-2026).*
 
 | Dépôt | Commit audité | Langage | Licence | Dernière activité |
 |---|---|---|---|---|
@@ -374,7 +374,7 @@ Chaque constat est corrigé dans le monorepo ; les chemins indiqués sont les pr
 | C2 | Repli allOrigins supprimé. Le téléchargement passe en flux par ton serveur, limité au CDN Discord, ou se fait directement depuis le CDN. | `apps/server/src/download.ts`, `apps/web/src/transfers/download.ts` |
 | C3 | Plus aucune adresse du SaaS : API relative `/api`, configuration par `.env`. Seul l'outil d'import facultatif contacte `disbox-server.fly.dev`, et uniquement à ta demande. | `apps/web/src/api.ts`, `.env.example`, `apps/server/src/cli/import-upstream.ts` |
 | C4 | Morceaux de 8 Mio par défaut, réglables de 1 à 100 Mio (`DISBOX_CHUNK_SIZE_MIB`). Sur un refus 413, la taille est divisée par deux et retenue pour le disque. | `apps/web/src/transfers/upload.ts`, `apps/server/src/drives-repo.ts` |
-| C5 | Pour chaque morceau : statut HTTP contrôlé, taille et SHA-256 vérifiées, 5 tentatives avec reprise à l'octet près (`Range`), URL signée renouvelée sur 403, 404 ou 410. En cas d'échec, le flux est interrompu : un fichier tronqué n'est jamais présenté comme complet. | `apps/server/src/download.ts`, `apps/server/test/download.test.ts` |
+| C5 | Pour chaque morceau : statut HTTP contrôlé, taille et SHA-256 vérifiées, 5 tentatives avec reprise à l'octet près (`Range`), URL signée renouvelée sur 403, 404 ou 410. En cas d'échec, le flux est interrompu : un fichier tronqué n'est jamais présenté comme complet. Depuis la 3.1, chaque morceau est vérifié avant d'être livré (§ 11). | `apps/server/src/download.ts`, `apps/server/test/download.test.ts` |
 | C6 | Aucun script tiers. CSP stricte par empreintes et Trusted Types. L'URL du webhook reste sur le serveur : elle n'est remise qu'à une session authentifiée et n'est gardée qu'en mémoire. | `apps/server/src/security.ts`, `apps/web/index.html` |
 
 ### Majeurs
@@ -479,11 +479,11 @@ Relecture complète du monorepo (serveur, interface, extension, paquet partagé,
 | Clé de données | 32 octets aléatoires ; sous-clés HKDF-SHA-256 distinctes (`disbox/v3/field`, `…/name-hmac`, `…/file-key`) | Une clé par usage : une fuite ou une erreur sur un usage n'entraîne pas les autres. |
 | Protection de la clé de données | KEM hybride **X25519 + ML-KEM-768**, secrets combinés comme X-Wing (draft-connolly-cfrg-xwing-kem-11, § 5.3) : `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ "\.//^\")` | Sûr tant que l'un des deux tient (X25519 face aux attaques actuelles, ML-KEM-768 face à un futur ordinateur quantique) ; c'est la recommandation des agences (ANSSI, BSI) pour la transition. L'étiquette est **à la fin** depuis la révision 04 du draft (la spécification interne la plaçait au début : on suit le draft). Les deux paires sont générées séparément par OpenSSL (pas de graine X-Wing commune), d'où l'identifiant propre `X25519MLKEM768`. |
 | Clé de chiffrement de clés | Argon2id (64 Mio, 3 passes, parallélisme 1, sel de 16 octets), paramètres rangés avec le trousseau | Résiste à la force brute d'une phrase de passe ; ~80 ms une fois au démarrage. |
-| Enveloppe des champs | `dbx3.<id de clé>.<base64url(nonce ‖ chiffré ‖ tag)>`, donnée associée `disbox/v3/<table>/<colonne>/<id>` | Une valeur copiée sur une autre ligne ou colonne est rejetée. Le préfixe distingue une ancienne valeur en clair (convertie au démarrage). |
+| Enveloppe des champs | `dbx3.<id de clé>.<base64url(nonce ‖ chiffré ‖ tag)>`, donnée associée `disbox/v3/<table>/<colonne>/<id>` | Une valeur copiée sur une autre ligne ou colonne est rejetée. Une valeur sans préfixe n'a pas été écrite par Disbox : elle est signalée, jamais lue (3.1, § 11). |
 | Unicité des noms | HMAC-SHA-256 du nom normalisé, index unique sur l'empreinte | Garde la règle « pas deux noms identiques dans un dossier » sans révéler le nom. |
 | Morceaux chiffrés (DBX1) | `'DBX1' ‖ version ‖ nonce ‖ chiffré ‖ tag`, donnée associée `disbox/v3/chunk/<fichier>/<position>/<taille>` | Empêche de réordonner, déplacer ou substituer des morceaux ; nonce toujours aléatoire (un même index peut porter un autre contenu après un changement de palier). |
-| Sauvegardes (DBXB) | zstd, segments de 1 Mio AES-256-GCM (nonce = préfixe ‖ compteur, donnée associée = SHA-256(en-tête) ‖ « dernier ») vers la clé publique du trousseau | Aucune clé maîtresse n'est nécessaire pour sauvegarder ; troncature, permutation et altération détectées ; restauration avec la seule clé maîtresse (le trousseau est dans l'en-tête). |
-| Agilité | Identifiant de KEM et de clé dans chaque valeur et dans le trousseau | Ajouter `X25519MLKEM1024` (CNSA 2.0) ou une nouvelle clé active sans rechiffrer l'existant. Une nouvelle clé active imposera de recalculer les empreintes de noms. |
+| Sauvegardes (DBXB) | zstd, segments de 1 Mio AES-256-GCM (nonce = préfixe ‖ compteur, donnée associée = SHA-256(en-tête) ‖ « dernier ») vers la clé publique du trousseau | Troncature, permutation et altération détectées ; restauration avec la seule clé maîtresse (le trousseau est dans l'en-tête). Depuis la 3.1, format 2 : la clé dépend aussi d'un secret scellé dans le trousseau, qui prouve l'origine de la sauvegarde (§ 11). |
+| Agilité | Identifiant de KEM et de clé dans chaque valeur et dans le trousseau | Ajouter `X25519MLKEM1024` (CNSA 2.0) ou une nouvelle clé active sans rechiffrer l'existant. Pour tout rechiffrer avec une clé neuve : rotation complète (3.1, § 11). |
 
 **Menace couverte** : copie volée de la base, du volume Docker sans la clé, ou d'une sauvegarde sur Discord ;
 Discord lui-même pour le contenu des fichiers chiffrés. **Non couverte** : une session ouverte dans le
@@ -541,6 +541,78 @@ Tout le reste est natif : `node:crypto` (ML-KEM, X25519, Argon2id, AES-GCM, SHA3
 - envois réels vers Discord (paliers 50/100 Mio, refus réel) : aucun webhook de test fourni ;
 - cérémonie WebAuthn réelle (création et connexion avec une vraie clé d'accès) ;
 - mode « Recréer les dossiers » dans un vrai Chrome (sélecteur de dossier natif).
+
+---
+
+## 11. Version 3.1 : durcissements (décembre 2026)
+
+Passe de défense en profondeur sur toute l'application, sans nouvelle dépendance. Chaque mesure est couverte par des
+tests du comportement voulu (`apps/server/test`, `packages/shared/test`, `apps/web/test`).
+
+### Ce qui change
+
+| Domaine | Mesures | Fichiers principaux |
+|---|---|---|
+| **Sessions** | Rangées dans la base : jeton aléatoire de 256 bits dont seule l'empreinte est gardée, ligne scellée par une sous-clé de la clé de données. Liste des appareils connectés, fermeture un par un ou tous ensemble, limite d'inactivité, fermeture générale quand le mot de passe change. Aucun secret de session sur le disque. À la déconnexion, `Clear-Site-Data` (cookies et cache). | `sessions.ts`, `auth.ts`, `SessionSettings.tsx` |
+| **Connexion** | Essais comptés par appareil déjà connu ou par réseau (IPv4, `/64` IPv6), réponses ralenties quand les échecs se multiplient. Demandes de clé d'accès limitées, liées au navigateur qui les fait. Vérification de l'utilisateur exigée ; mot de passe redemandé pour supprimer une clé. Journal des connexions et des actions sensibles. | `login-guard.ts`, `client-address.ts`, `passkeys.ts` |
+| **Adresse publique et proxy** | Cookies `__Host-` et HSTS dès que l'adresse publique est en HTTPS ; un proxy non déclaré est signalé au journal et dans Paramètres ; origine des écritures contrôlée, en plus de Fetch Metadata. `/api/health` ne dit que « ok ». | `site.ts`, `security.ts` |
+| **Base authentifiée** | Trousseau, valeurs chiffrées, clés d'accès et sessions portent une preuve que seule la clé maîtresse permet de produire ; un webhook n'est utilisé que s'il est celui de son disque. Une valeur non chiffrée est signalée, jamais lue (`db:repair` pour l'examiner). Une ligne illisible n'empêche pas d'utiliser le reste. Après une migration, le fichier est réécrit : il ne contient plus que les données actuelles (`VACUUM`, `secure_delete`). | `crypto/keyring.ts`, `crypto/envelope.ts`, `db.ts`, `repair-command.ts` |
+| **Sauvegardes et restauration** | Format DBXB 2, dont l'origine est vérifiable. Restauration en deux temps : résumé, puis confirmation ; tout est préparé et contrôlé dans un fichier à part, au schéma comparé à celui de Disbox. En-tête, tailles et paramètres bornés. Chaque sauvegarde est relue avant l'envoi ; conservation par période ; après une restauration, aucune suppression sur Discord sans accord. | `crypto/backup-format.ts`, `restore.ts`, `backup.ts`, `SetupPage.tsx` |
+| **Fichiers** | Chaque morceau dont l'empreinte est connue est vérifié **avant** d'être livré, chiffré ou non, y compris pour une plage. Une taille inconnue n'est plus annoncée ; un écart interrompt la réponse. La vérification approfondie présente à part ce qui ne peut pas être vérifié. Requêtes vers le CDN limitées aux hôtes prévus, redirections comprises ; identifiants de messages contrôlés dans le client Discord. | `download.ts`, `integrity.ts`, `cdn.ts`, `packages/shared/src/discord.ts` |
+| **Pannes de stockage** | Tâches de fond et démarrage tolérants à un disque plein ; l'échec d'une sauvegarde s'affiche même si la base refuse l'écriture. | `storage-errors.ts` |
+| **Noms** | Marques d'écriture bidirectionnelle refusées dans un nouveau nom et rendues visibles ; noms isolés du texte voisin (`<bdi>`). | `packages/shared/src/names.ts`, `FileName.tsx` |
+| **Clés** | Rotation complète (`key:rotate --full`) : clé de données neuve, tout est rechiffré dans une seule transaction vérifiée. | `full-rotation.ts`, `crypto/key-admin.ts` |
+| **Système et dépôt** | Secrets par fichier ou entrée standard, `umask 077`, dossier de données en 0700. Image de base fixée par empreinte, sans script d'installation, mémoire et processus limités. Vérifications automatiques et Dependabot. | `secret-input.ts`, `config.ts`, `Dockerfile`, `.github/` |
+
+### Choix techniques
+
+- **Trousseau** : l'empreinte de tous les champs d'une ligne est scellée **avec** ses clés privées, sous la clé dérivée de
+  la clé maîtresse. Pas de colonne en plus ; la preuve suit la ligne au changement de clé et dans les sauvegardes.
+- **Sauvegardes (DBXB 2)** : clé de la charge utile = HKDF-SHA-256(secret hybride ‖ secret d'origine). Ce second secret,
+  propre au trousseau, est scellé avec ses clés privées : une sauvegarde lisible vient donc d'une installation qui a la clé
+  maîtresse. Le format 1 (3.0) n'est accepté qu'en ligne de commande, sur demande explicite.
+- **Sceaux** : sessions, appareils connus et empreinte du mot de passe utilisent des sous-clés HKDF distinctes de la clé de
+  données. Aucun secret nouveau n'est écrit sur le disque.
+- **Mémoire** : un seul morceau est gardé en mémoire par téléchargement, 100 Mio au plus (le double pendant son
+  déchiffrement). La limite du conteneur en tient compte.
+- **Identifiant de clé** : une valeur porte celui de sa clé, et une rotation complète n'en réutilise jamais un ancien.
+
+### Migration 8 → 9
+
+Une seule étape : preuve et secret d'origine ajoutés au trousseau, table `sessions`, clés publiques des clés d'accès
+scellées. Même cadre que les précédentes : copie de sécurité (chiffrée comme la base), transaction unique, relecture avant
+validation ; puis réécriture du fichier, retentée au démarrage suivant si elle échoue. Une base mise à jour n'est plus lisible
+par la 3.0 : la copie d'avant migration sert à revenir en arrière.
+
+### Guides modern-web-guidance appliqués (v3.1)
+
+`security` (Fetch Metadata, cookies `__Host-`, HSTS, `Clear-Site-Data`), `accessibility` (focus rendu après chaque
+changement d'écran, noms accessibles, messages annoncés), `passkeys`, `passkey-authentication`, `passkey-management`,
+`search-hidden-content` (`<details>` pour les listes secondaires).
+
+**Écarts assumés** :
+
+- `Clear-Site-Data` sans `"storage"` : les préférences du navigateur (thème, réglages de téléchargement) restent ;
+- vérification de l'utilisateur **exigée** (`required`) là où le guide propose `preferred` : la clé remplace le mot de
+  passe. Une clé sans code ni biométrie ne convient donc pas.
+
+**Verrou** : le guide `restrict-outbound-connections` est verrouillé (fonction « volatile », un seul moteur). Il n'a pas été
+déverrouillé ; `connect-src` borne déjà les connexions de l'interface à Disbox, à l'API de Discord et à son CDN.
+
+### Vérifications
+
+- `npm run check` vert à chaque étape ; tests avec la vraie bibliothèque WebAuthn et un authentificateur logiciel, base de
+  référence créée par la 3.0.0, panne injectée à chaque écriture des migrations et de la rotation ;
+- répétition de la mise à jour depuis la 3.0.0, sans Docker, avec et sans réglages de proxy : mêmes données par l'API,
+  redémarrage, mauvaise clé refusée, retour en arrière ;
+- navigateur intégré (Chromium), thèmes clair et sombre, largeur de téléphone.
+
+### Non testé ici
+
+- envois réels vers Discord, et cérémonie réelle avec une vraie clé d'accès ;
+- Firefox et Safari ;
+- image Docker sur la machine de développement (Docker arrêté) : la construction et le démarrage sont vérifiés par
+  l'intégration continue.
 
 ---
 

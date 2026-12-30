@@ -26,10 +26,22 @@ morceaux). Cette version est pensée pour un usage personnel : interface en fran
 - **Aperçu** des images, vidéos, sons, PDF et textes dans le navigateur.
 - **Clés d'accès (passkeys)** pour se connecter sans mot de passe.
 
+### Version 3.1 : durcissements
+
+- **Appareils connectés** : liste des sessions ouvertes, à fermer une par une ou toutes ensemble.
+- **Base authentifiée** : Disbox n'utilise que ce qu'il a lui-même écrit ; un élément abîmé est signalé sans bloquer le
+  reste.
+- **Sauvegardes** à l'origine vérifiable, relues avant l'envoi ; restauration en deux temps, avec un résumé à confirmer.
+- **Téléchargements** vérifiés morceau par morceau avant d'être livrés, que le fichier soit chiffré ou non.
+- **Rotation complète** des clés, secrets par fichier, conteneur limité, vérifications automatiques.
+
+Le détail est dans [`docs/AUDIT.md`](docs/AUDIT.md), § 11.
+
 ## Sommaire
 
 - [Fonctionnement](#fonctionnement)
 - [Démarrage rapide avec Docker](#démarrage-rapide-avec-docker)
+- [Mettre à jour depuis la 3.0 (Docker)](#mettre-à-jour-depuis-la-30-docker)
 - [Mettre à jour depuis la v2 (Docker)](#mettre-à-jour-depuis-la-v2-docker)
 - [Revenir en arrière](#revenir-en-arrière)
 - [Démarrage sans Docker](#démarrage-sans-docker)
@@ -96,6 +108,30 @@ journal et dans **Paramètres → Configuration à revoir**, et désactive les c
 circulent en clair, et les navigateurs ne permettent pas le chiffrement avant l'envoi hors de HTTPS ou de `localhost`
 (les envois échouent). À réserver à un essai.
 
+## Mettre à jour depuis la 3.0 (Docker)
+
+Une simple reconstruction suffit : `.env` reste tel quel, **aucune variable nouvelle n'est obligatoire**.
+
+1. Dans **Paramètres → Sauvegardes**, vérifiez que la dernière sauvegarde a réussi.
+2. Récupérez la nouvelle version et reconstruisez :
+
+   ```sh
+   git pull
+   docker compose up -d --build
+   ```
+
+3. Vérifiez les journaux (`docker compose logs disbox`) : « Migration v8 → v9 réussie », puis « Disbox 3.1.0 prêt ».
+   La **copie d'avant migration** (`/data/backups/disbox-avant-v9-….db`) est chiffrée comme la base.
+4. **Reconnectez-vous** : les sessions sont maintenant gardées par le serveur, celles d'avant ne valent plus. Une
+   sauvegarde au nouveau format part au bout d'une minute.
+5. Derrière un proxy HTTPS, réglez `DISBOX_TRUST_PROXY` et `DISBOX_PUBLIC_ORIGIN` si ce n'est pas déjà fait (voir
+   ci-dessus) : Disbox signale un proxy non déclaré.
+6. Une fois que tout fonctionne, supprimez la copie d'avant migration (**Paramètres → Copies d'avant migration**).
+
+À savoir : `DISBOX_SESSION_SECRET` ne sert plus, vous pouvez la retirer. `DISBOX_TRUST_PROXY=true` n'est plus accepté :
+indiquez le nombre de proxys. Les sauvegardes faites par la 3.0 ne se restaurent plus depuis l'écran d'accueil, seulement avec
+la commande et `--allow-old-format` (voir [Sauvegardes et restauration](#sauvegardes-et-restauration)).
+
 ## Mettre à jour depuis la v2 (Docker)
 
 La mise à jour se fait par une simple reconstruction : la base est convertie automatiquement au démarrage,
@@ -112,8 +148,8 @@ La mise à jour se fait par une simple reconstruction : la base est convertie au
    docker compose up -d --build
    ```
 
-4. Vérifiez les journaux (`docker compose logs disbox`) : « Migration v2 → v8 réussie (… éléments chiffrés) »,
-   suivi du chemin de la **copie d'avant migration** (`/data/backups/disbox-avant-v8-….db`). Cette copie n'est
+4. Vérifiez les journaux (`docker compose logs disbox`) : « Migration v2 → v9 réussie (… éléments chiffrés) »,
+   suivi du chemin de la **copie d'avant migration** (`/data/backups/disbox-avant-v9-….db`). Cette copie n'est
    **pas chiffrée** : une fois que tout fonctionne, supprimez-la depuis **Paramètres → Copies d'avant migration**.
 
 Sans `DISBOX_MASTER_KEY`, Disbox génère une clé et la range dans le volume de données (`/data/master-key`), avec un
@@ -126,16 +162,21 @@ un message en français, et la base reste dans son état d'origine.
 
 ## Revenir en arrière
 
+Une version précédente refuse d'ouvrir une base mise à jour (la 3.0 s'arrête à son schéma), et la 3.0 ne lit pas les
+sauvegardes au format de la 3.1. Il faut donc remettre la copie faite avant la migration ; gardez-la tant que vous n'êtes
+pas sûr de la nouvelle version.
+
 1. Arrêtez Disbox : `docker compose down`.
 2. Remettez la copie d'avant migration à la place de la base :
 
    ```sh
    docker run --rm -v disbox_disbox-data:/data alpine sh -c \
-     'cp /data/disbox.db /data/disbox-v3.db && cp /data/backups/disbox-avant-v8-AAAAMMJJ-HHMMSS.db /data/disbox.db && rm -f /data/disbox.db-wal /data/disbox.db-shm'
+     'cp /data/disbox.db /data/disbox-recente.db && cp /data/backups/disbox-avant-v9-AAAAMMJJ-HHMMSS.db /data/disbox.db && rm -f /data/disbox.db-wal /data/disbox.db-shm'
    ```
 
    (Le nom du volume dépend du dossier du projet : `docker volume ls` le donne.)
-3. Revenez à l'ancienne version (`git checkout <version v2>`), puis `docker compose up -d --build`.
+3. Revenez à l'ancienne version (`git checkout <commit de cette version>`), puis `docker compose up -d --build`. La
+   clé maîtresse reste la même.
 
 Les fichiers envoyés **après** la mise à jour ne seront pas visibles dans l'ancienne version.
 
