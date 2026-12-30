@@ -332,6 +332,7 @@ describe('préparation des envois', () => {
   it('nettoie les noms de fichiers locaux', () => {
     assert.equal(safeName('  rapport.pdf '), 'rapport.pdf');
     assert.equal(safeName('a\u0007b.txt'), 'a_b.txt');
+    assert.equal(safeName('a\u202eb\u2066c.txt'), 'a_b_c.txt');
     assert.equal(safeName('..'), 'fichier');
   });
 

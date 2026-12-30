@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { countLabel, formatBytes, formatDate, formatDuration, formatPercent } from '../src/lib/format.ts';
+import { countLabel, displayName, formatBytes, formatDate, formatDuration, formatPercent, quoteName } from '../src/lib/format.ts';
 
 /** Intl emploie des espaces insécables (fines) : on les normalise pour comparer. */
 const SPACES = new RegExp(`[${String.fromCodePoint(0xa0, 0x202f)}]`, 'g');
 const plain = (text: string): string => text.replace(SPACES, ' ');
+
+describe('affichage des noms', () => {
+  it('montre un nom dans l’ordre de ses caractères', () => {
+    assert.equal(displayName('a\u202ecba.txt'), 'a_cba.txt');
+    assert.equal(quoteName('a\u2067b\u2069.txt'), '« a_b_.txt »');
+    assert.equal(quoteName('דוח 2026.pdf'), '« דוח 2026.pdf »');
+  });
+});
 
 describe('formats français', () => {
   it('affiche les tailles en octets, Ko, Mo, Go', () => {

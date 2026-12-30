@@ -218,6 +218,20 @@ describe('API : téléchargement en flux', () => {
     assert.equal(response.headers.get('content-range'), `bytes */${FULL.length}`);
   });
 
+  it('sert encore un fichier dont le nom, enregistré par une version précédente, ne serait plus accepté', async () => {
+    const id = await addFile('nom.bin');
+    const name = 'ancien\u202enom.bin';
+    server.db.prepare('UPDATE files SET name = ?, name_hmac = ? WHERE id = ?').run(server.cipher.encrypt('files', 'name', id, name), server.cipher.nameHmac(name), id);
+    const list = (await (await server.request(`${base}/files`)).json()) as { files: FileEntry[] };
+    assert.equal(list.files.find((file) => file.id === id)?.name, name);
+    const response = await download(id);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), FULL);
+    assert.equal(response.headers.get('content-disposition'), contentDisposition('ancien_nom.bin'));
+    const rename = (value: string): Promise<Response> => server.request(`${base}/files/${id}`, { method: 'PATCH', json: { name: value } });
+    assert.equal((await rename(name)).status, 400);
+    assert.equal((await rename('ancien_nom.bin')).status, 200);
+  });
+
   it('refuse un fichier dont l’envoi est incomplet', async () => {
     const id = await addFile('incomplet.bin', undefined, 'uploading');
     const response = await download(id);
@@ -231,6 +245,10 @@ describe('contentDisposition', () => {
       contentDisposition('Été "test" (1).txt'),
       `attachment; filename="_t_ _test_ (1).txt"; filename*=UTF-8''%C3%89t%C3%A9%20%22test%22%20%281%29.txt`,
     );
+  });
+
+  it('remplace les marques d’écriture bidirectionnelle', () => {
+    assert.equal(contentDisposition('a\u202eb.txt'), `attachment; filename="a_b.txt"; filename*=UTF-8''a_b.txt`);
   });
 });
 

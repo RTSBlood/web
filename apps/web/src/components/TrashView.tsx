@@ -2,8 +2,9 @@ import { useCallback, useEffect, useId, useState } from 'react';
 import type { TrashItem } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { categoryOf } from '../lib/files.ts';
-import { countLabel, formatBytes, formatDate } from '../lib/format.ts';
+import { countLabel, displayName, formatBytes, formatDate, quoteName } from '../lib/format.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
+import { FileName } from './FileName.tsx';
 import { Icon } from './Icon.tsx';
 import { useNotify } from './Notifications.tsx';
 import { Spinner } from './Spinner.tsx';
@@ -96,15 +97,15 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
     void withBusy(item.id, async () => {
       const result = await api.restoreTrash(driveId, item.id);
       const where = result.movedToRoot ? ' à la racine (son dossier d’origine n’existe plus)' : '';
-      const renamed = result.renamedTo ? ` sous le nom « ${result.renamedTo} »` : '';
-      notify(`« ${item.name} » a été restauré${where}${renamed}.`, 'success');
+      const renamed = result.renamedTo ? ` sous le nom ${quoteName(result.renamedTo)}` : '';
+      notify(`${quoteName(item.name)} a été restauré${where}${renamed}.`, 'success');
     });
   };
 
   const purge = (item: TrashItem): void => {
     void withBusy(item.id, async () => {
       await api.purgeTrash(driveId, item.id);
-      notify(`Suppression définitive de « ${item.name} » en cours sur Discord.`);
+      notify(`Suppression définitive de ${quoteName(item.name)} en cours sur Discord.`);
     });
   };
 
@@ -185,7 +186,7 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
             </thead>
             <tbody>
               {items?.map((item) => {
-                const quoted = `« ${item.name} »`;
+                const quoted = quoteName(item.name);
                 const disabled = busy.has(item.id) || item.purging;
                 return (
                   <tr key={item.id} aria-busy={busy.has(item.id) || undefined}>
@@ -197,9 +198,7 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                             name={item.type === 'directory' ? 'folder' : 'file'}
                             className={item.type === 'directory' ? 'entry-icon folder' : `entry-icon file-${categoryOf(item.name)}`}
                           />
-                          <span className="truncate" title={item.name}>
-                            {item.name}
-                          </span>
+                          <FileName name={item.name} />
                         </span>
                         {item.unreadable && (
                           <span className="badge badge-danger" title="Son nom est abîmé dans la base : il ne peut pas être restauré">
@@ -212,8 +211,8 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
                       </div>
                     </th>
                     <td className="col-location" data-label="Emplacement d’origine">
-                      <span className="truncate" title={item.originalPath ?? undefined}>
-                        {item.originalPath ?? 'Dossier supprimé (restauration à la racine)'}
+                      <span className="truncate" title={item.originalPath === null ? undefined : displayName(item.originalPath)}>
+                        {item.originalPath === null ? 'Dossier supprimé (restauration à la racine)' : displayName(item.originalPath)}
                       </span>
                     </td>
                     <td className="col-size" data-label="Taille">
@@ -267,7 +266,7 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
 
       {pending?.kind === 'purge' && (
         <ConfirmDialog
-          title={`Supprimer définitivement « ${pending.item.name} » ?`}
+          title={`Supprimer définitivement ${quoteName(pending.item.name)} ?`}
           confirmLabel="Supprimer définitivement"
           danger
           onConfirm={() => purge(pending.item)}
@@ -275,8 +274,8 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
         >
           <p>
             {pending.item.count > 1
-              ? `« ${pending.item.name} » et ${countLabel(pending.item.count - 1, 'élément qu’il contient', 'éléments qu’il contient')} seront supprimés de Discord.`
-              : `« ${pending.item.name} » sera supprimé de Discord.`}{' '}
+              ? `${quoteName(pending.item.name)} et ${countLabel(pending.item.count - 1, 'élément qu’il contient', 'éléments qu’il contient')} seront supprimés de Discord.`
+              : `${quoteName(pending.item.name)} sera supprimé de Discord.`}{' '}
             Cette action est irréversible.
           </p>
         </ConfirmDialog>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { normalizeName, validateName } from '@disbox/shared';
+import { normalizeName, replaceBidiControls, validateName } from '@disbox/shared';
 import { errorMessage } from '../api.ts';
 import { splitName } from '../lib/files.ts';
 import { Modal } from './Modal.tsx';
@@ -21,8 +21,10 @@ interface NameDialogProps {
 export function NameDialog({ title, label, submitLabel, initialName, siblings, selectBaseName = false, onSubmit, onClose }: NameDialogProps) {
   const [pending, setPending] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  // Un ancien nom peut contenir des marques d'écriture que les nouveaux n'acceptent plus.
+  const suggestedName = replaceBidiControls(initialName);
   const field = useField(
-    initialName,
+    suggestedName,
     (value) => {
       const name = normalizeName(value);
       const problem = validateName(name);
@@ -41,11 +43,11 @@ export function NameDialog({ title, label, submitLabel, initialName, siblings, s
     }
     input.focus();
     if (selectBaseName) {
-      input.setSelectionRange(0, splitName(initialName).base.length);
+      input.setSelectionRange(0, splitName(suggestedName).base.length);
     } else {
       input.select();
     }
-  }, [initialName, inputRef, selectBaseName]);
+  }, [suggestedName, inputRef, selectBaseName]);
 
   return (
     <Modal title={title} onClose={onClose}>

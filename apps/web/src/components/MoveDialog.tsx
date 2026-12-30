@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import type { FileEntry } from '@disbox/shared';
 import { errorMessage } from '../api.ts';
-import { countLabel } from '../lib/format.ts';
+import { countLabel, displayName, quoteName } from '../lib/format.ts';
 import { folderOptions, type DriveTree } from '../lib/tree.ts';
 import { Modal } from './Modal.tsx';
 
@@ -24,7 +24,7 @@ export function MoveDialog({ tree, moving, onSubmit, onClose }: MoveDialogProps)
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const title =
-    moving.length === 1 && moving[0] ? `Déplacer « ${moving[0].name} »` : `Déplacer ${countLabel(moving.length, 'élément', 'éléments')}`;
+    moving.length === 1 && moving[0] ? `Déplacer ${quoteName(moving[0].name)}` : `Déplacer ${countLabel(moving.length, 'élément', 'éléments')}`;
 
   return (
     <Modal title={title} onClose={onClose}>
@@ -56,7 +56,7 @@ export function MoveDialog({ tree, moving, onSubmit, onClose }: MoveDialogProps)
               >
                 {options.map((option) => (
                   <option key={option.id ?? 'root'} value={option.id ?? 'root'}>
-                    {`${INDENT.repeat(option.depth)}${option.label}`}
+                    {`${INDENT.repeat(option.depth)}${displayName(option.label)}`}
                   </option>
                 ))}
               </select>

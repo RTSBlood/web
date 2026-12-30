@@ -1,4 +1,5 @@
 import type { FileEntry } from '@disbox/shared';
+import { displayName } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
 
 interface BreadcrumbsProps {
@@ -20,7 +21,7 @@ export function Breadcrumbs({ trail, current, onNavigate }: BreadcrumbsProps) {
         }
       }}
     >
-      {label}
+      <bdi>{displayName(label)}</bdi>
     </a>
   );
   return (

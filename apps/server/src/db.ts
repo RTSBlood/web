@@ -1,7 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
+import { nextAvailableName, normalizeName, parseChunks, validateStoredName, type FileType } from '@disbox/shared';
 import type { KeyProvider } from './crypto/at-rest.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
@@ -91,7 +91,7 @@ function usableContent(content: unknown): string | null {
 
 function usableName(raw: unknown, id: number): string {
   const name = typeof raw === 'string' ? normalizeName(raw).replaceAll('/', '_').slice(0, 255) : '';
-  return validateName(name) === null ? name : `sans-nom-${id}`;
+  return validateStoredName(name) === null ? name : `sans-nom-${id}`;
 }
 
 /**

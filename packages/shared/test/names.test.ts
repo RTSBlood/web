@@ -1,7 +1,21 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { MAX_NAME_LENGTH } from '../src/constants.ts';
-import { localFileName, nextAvailableName, normalizeName, uniqueLocalName, validateName } from '../src/names.ts';
+import {
+  localFileName,
+  nextAvailableName,
+  normalizeName,
+  replaceBidiControls,
+  uniqueLocalName,
+  validateName,
+  validateStoredName,
+} from '../src/names.ts';
+import { previewTypeOf } from '../src/preview.ts';
+
+/** Marques d'écriture bidirectionnelle d'Unicode (propriété Bidi_Control). */
+const BIDI_CONTROLS = [0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069].map((code) =>
+  String.fromCodePoint(code),
+);
 
 describe('validateName', () => {
   it('accepte les noms usuels, accents et espaces compris', () => {
@@ -15,6 +29,19 @@ describe('validateName', () => {
       const message = validateName(name);
       assert.ok(message, name);
       assert.match(message, /nom|valides|caractères/);
+    }
+  });
+
+  it('refuse dans un nouveau nom les marques d’écriture bidirectionnelle, pas dans un nom déjà enregistré', () => {
+    for (const mark of BIDI_CONTROLS) {
+      const name = `rapport${mark}.pdf`;
+      assert.match(validateName(name) ?? '', /marques d’écriture/);
+      assert.equal(validateStoredName(name), null);
+      assert.equal(replaceBidiControls(name), 'rapport_.pdf');
+    }
+    for (const name of ['تقرير.pdf', 'דוח.pdf', 'Été 🎒.png']) {
+      assert.equal(validateName(name), null, 'écritures de droite à gauche acceptées');
+      assert.equal(replaceBidiControls(name), name);
     }
   });
 
@@ -46,6 +73,16 @@ describe('nextAvailableName', () => {
   });
 });
 
+describe('previewTypeOf', () => {
+  it('ne connaît que les extensions de sa liste', () => {
+    assert.equal(previewTypeOf('photo.JPG')?.contentType, 'image/jpeg');
+    assert.equal(previewTypeOf('notes.md')?.kind, 'text');
+    for (const name of ['rapport.constructor', 'rapport.__proto__', 'rapport.valueOf', 'rapport.', 'rapport']) {
+      assert.equal(previewTypeOf(name), null, name);
+    }
+  });
+});
+
 describe('noms de fichiers locaux (Windows)', () => {
   it('remplace les caractères interdits et retire points et espaces finaux', () => {
     assert.equal(localFileName('a<b>c:d"e/f\\g|h?i*j.txt'), 'a_b_c_d_e_f_g_h_i_j.txt');
@@ -53,6 +90,12 @@ describe('noms de fichiers locaux (Windows)', () => {
     assert.equal(localFileName('tab\tnul\u0000.txt'), 'tab_nul_.txt');
     assert.equal(localFileName('...'), '_');
     assert.equal(localFileName('Été 🎒.png'), 'Été 🎒.png');
+  });
+
+  it('ne laisse passer aucune marque d’écriture bidirectionnelle', () => {
+    for (const mark of BIDI_CONTROLS) {
+      assert.equal(localFileName(`${mark}a${mark}b.txt${mark}`), '_a_b.txt_');
+    }
   });
 
   it('suffixe les noms réservés, avec ou sans extension', () => {

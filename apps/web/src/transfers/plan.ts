@@ -1,5 +1,6 @@
-import { nextAvailableName, normalizeName, validateName } from '@disbox/shared';
+import { nextAvailableName, normalizeName, replaceBidiControls, validateName } from '@disbox/shared';
 import { ApiError, type Api } from '../api.ts';
+import { quoteName } from '../lib/format.ts';
 import { childrenOf, type DriveTree } from '../lib/tree.ts';
 
 /** Fichier choisi ou déposé, avec ses dossiers relatifs (envoi de dossier). */
@@ -63,7 +64,7 @@ export async function fromDataTransfer(items: DataTransferItemList): Promise<Pic
 /** Rend un nom de fichier local acceptable par le serveur sans le dénaturer. */
 export function safeName(raw: string): string {
   // eslint-disable-next-line no-control-regex -- on remplace les caractères de contrôle
-  const name = normalizeName(raw).replace(/[\u0000-\u001f\u007f/]/g, '_').slice(0, 255);
+  const name = replaceBidiControls(normalizeName(raw)).replace(/[\u0000-\u001f\u007f/]/g, '_').slice(0, 255);
   return validateName(name) === null ? name : 'fichier';
 }
 
@@ -104,7 +105,7 @@ export async function planUploads(api: Api, driveId: string, tree: DriveTree, fo
         try {
           id = (await api.createFile(driveId, { parentId, name: free, type: 'directory' })).id;
         } catch (error) {
-          throw error instanceof ApiError ? new Error(`Création du dossier « ${free} » impossible : ${error.message}`) : error;
+          throw error instanceof ApiError ? new Error(`Création du dossier ${quoteName(free)} impossible : ${error.message}`) : error;
         }
         names.add(free);
         created.set(`${parentId}/${name}`, id);

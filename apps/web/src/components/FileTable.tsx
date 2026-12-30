@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef } from 'react';
 import { previewTypeOf, type FileEntry } from '@disbox/shared';
-import { categoryOf, splitName } from '../lib/files.ts';
-import { formatBytes, formatDate, formatPercent } from '../lib/format.ts';
+import { categoryOf } from '../lib/files.ts';
+import { formatBytes, formatDate, formatPercent, quoteName } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
 import type { SortDirection, SortKey } from '../lib/tree.ts';
 import type { Transfer } from '../transfers/store.ts';
+import { FileName } from './FileName.tsx';
 import { Icon } from './Icon.tsx';
 
 export interface RowActions {
@@ -39,17 +40,6 @@ const UNREADABLE_HINT: Record<FileEntry['type'], string> = {
   directory: 'son nom est abîmé dans la base, son contenu reste accessible',
 };
 
-function FileName({ name }: { name: string }) {
-  const { base, extension } = splitName(name);
-  // L'extension reste visible quand le nom est tronqué ; le nom complet reste le nom accessible.
-  return (
-    <span className="filename" title={name}>
-      <span className="filename-base">{base}</span>
-      {extension}
-    </span>
-  );
-}
-
 function SortHeader({ label, column, sort, onSort }: { label: string; column: SortKey; sort: FileTableProps['sort']; onSort: (key: SortKey) => void }) {
   return (
     <th scope="col" aria-sort={sort.key === column ? sort.direction : undefined}>
@@ -72,7 +62,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
 }) {
   const busy = transfer !== undefined && (transfer.status === 'running' || transfer.status === 'queued');
   const isFolder = entry.type === 'directory';
-  const quoted = `« ${entry.name} »`;
+  const quoted = quoteName(entry.name);
   // Illisible : l'élément se supprime, et un dossier s'ouvre encore ; rien d'autre.
   const usable = entry.status === 'complete' && !entry.unreadable;
   const previewable = !isFolder && usable && previewTypeOf(entry.name) !== null;

@@ -1,3 +1,13 @@
+import { replaceBidiControls } from '@disbox/shared';
+
+/** Nom d'un élément tel qu'il s'affiche : dans l'ordre de ses caractères, marques invisibles comprises. */
+export const displayName = replaceBidiControls;
+
+/** Nom d'un élément dans une phrase : « rapport.pdf ». */
+export function quoteName(name: string): string {
+  return `« ${displayName(name)} »`;
+}
+
 const UNITS = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte', 'petabyte'] as const;
 
 const byteFormats = new Map<string, Intl.NumberFormat>();

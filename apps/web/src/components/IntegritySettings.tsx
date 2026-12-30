@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { IntegrityProblem, IntegrityReport } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
-import { countLabel, formatBytes, formatDate, formatPercent } from '../lib/format.ts';
+import { countLabel, displayName, formatBytes, formatDate, formatPercent } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
 
 interface IntegritySettingsProps {
@@ -44,7 +44,7 @@ function ProblemList({ className, problems, onOpenFolder }: ProblemListProps) {
                 }
               }}
             >
-              {problem.name}
+              <bdi>{displayName(problem.name)}</bdi>
             </a>
           )}
           {problem.chunk !== null && ` (morceau ${problem.chunk})`}

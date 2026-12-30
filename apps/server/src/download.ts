@@ -11,6 +11,7 @@ import {
   isValidChunkSize,
   parseRangeHeader,
   planRange,
+  replaceBidiControls,
   type ByteRange,
   type ChunkRef,
   type DiscordAttachment,
@@ -33,8 +34,9 @@ export type ByteSink = (bytes: Uint8Array) => Promise<void>;
 
 const MAX_CDN_ATTEMPTS = 5;
 
-/** `Content-Disposition` avec repli ASCII et nom exact en UTF-8 (RFC 6266 / 8187). */
-export function contentDisposition(name: string, type: 'attachment' | 'inline' = 'attachment'): string {
+/** `Content-Disposition` avec repli ASCII et nom exact en UTF-8 (RFC 6266 / 8187), sans marque d'écriture bidirectionnelle. */
+export function contentDisposition(rawName: string, type: 'attachment' | 'inline' = 'attachment'): string {
+  const name = replaceBidiControls(rawName);
   const fallback = name.replace(/[^\x20-\x7e]|["\\]/g, '_');
   const encoded = encodeURIComponent(name).replace(
     /['()*]/g,
