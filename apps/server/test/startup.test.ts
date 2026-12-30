@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,6 +74,20 @@ describe('démarrage du serveur', () => {
     return mkdtempSync(join(root, 'data-'));
   };
   after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })));
+
+  it('n’écrit que des fichiers réservés à son compte', { skip: process.platform === 'win32' && 'droits POSIX absents sous Windows' }, async () => {
+    const dataDir = newDataDir();
+    const server = await startProcess(dataDir);
+    try {
+      const files = readdirSync(dataDir, { recursive: true, encoding: 'utf8' });
+      assert.ok(files.includes('disbox.db'));
+      for (const file of files) {
+        assert.equal(statSync(join(dataDir, file)).mode & 0o077, 0, file);
+      }
+    } finally {
+      await server.stop();
+    }
+  });
 
   it('journalise l’erreur d’une tâche de fond et continue de répondre', async () => {
     // Module chargé avant le serveur : une promesse sans suivi échoue peu après le démarrage.

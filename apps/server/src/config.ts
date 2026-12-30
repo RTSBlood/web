@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
+import { readSecretFile } from './secret-input.ts';
 
 /** Racine du dépôt : les chemins relatifs de la configuration sont résolus depuis ici. */
 export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -90,6 +91,38 @@ function readTrustProxy(raw: string | undefined, problems: string[]): false | nu
   return false;
 }
 
+/** Mot de passe : DISBOX_PASSWORD, ou le fichier DISBOX_PASSWORD_FILE ; `null` si le fichier est illisible (déjà signalé). */
+function readPassword(env: NodeJS.ProcessEnv, problems: string[], warnings: string[]): string | null {
+  const direct = env.DISBOX_PASSWORD ?? '';
+  const file = resolveFromRoot(env.DISBOX_PASSWORD_FILE, '');
+  if (file === '') {
+    return direct;
+  }
+  if (direct !== '') {
+    warnings.push('DISBOX_PASSWORD et DISBOX_PASSWORD_FILE sont définies toutes les deux : la variable est utilisée, le fichier est ignoré. Gardez-en une seule.');
+    return direct;
+  }
+  try {
+    return readSecretFile(file, 'DISBOX_PASSWORD_FILE');
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+    return null;
+  }
+}
+
+/** Crée le dossier de données, réservé au compte qui exécute Disbox (droits sans effet sous Windows). */
+function prepareDataDir(path: string, warnings: string[]): void {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (process.platform === 'win32' || (statSync(path).mode & 0o077) === 0) {
+    return;
+  }
+  try {
+    chmodSync(path, 0o700);
+  } catch {
+    warnings.push(`Le dossier de données (${path}) est ouvert à d’autres comptes de la machine, et Disbox ne peut pas en changer les droits : chmod 700.`);
+  }
+}
+
 export interface LoadOptions {
   /** Commande d'administration : la longueur du mot de passe se juge au premier démarrage du serveur. */
   readonly command?: boolean;
@@ -105,9 +138,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, options: LoadOp
   const databasePath = join(dataDir, 'disbox.db');
   const webDir = resolveFromRoot(env.DISBOX_WEB_DIR, join(REPO_ROOT, 'apps', 'web', 'dist'));
 
-  const password = env.DISBOX_PASSWORD ?? '';
+  const password = readPassword(env, problems, warnings);
   if (password === '') {
-    problems.push("DISBOX_PASSWORD est obligatoire : c'est le mot de passe de l'interface.");
+    problems.push("DISBOX_PASSWORD est obligatoire (ou DISBOX_PASSWORD_FILE) : c'est le mot de passe de l'interface.");
+  } else if (password === null) {
+    // Fichier illisible : déjà signalé.
   } else if (password.length < 8) {
     problems.push('DISBOX_PASSWORD doit contenir au moins 8 caractères.');
   } else if (password.length < 12) {
@@ -158,11 +193,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, options: LoadOp
   }
   const logLevel = (LOG_LEVELS.includes(rawLevel) ? rawLevel : 'info') as LogLevel;
 
-  if (problems.length > 0) {
+  if (problems.length > 0 || password === null) {
     throw new ConfigError(problems);
   }
 
-  mkdirSync(dataDir, { recursive: true });
+  prepareDataDir(dataDir, warnings);
 
   return {
     host,

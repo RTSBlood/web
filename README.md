@@ -148,10 +148,11 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `DISBOX_PASSWORD` | *(obligatoire)* | Mot de passe de l'interface (12 caractères au moins pour une nouvelle installation). |
+| `DISBOX_PASSWORD_FILE` | — | Fichier d'une ligne contenant ce mot de passe (secret Docker `/run/secrets/…`), à la place de `DISBOX_PASSWORD`. |
 | `DISBOX_MASTER_KEY` | générée | Clé maîtresse du chiffrement au repos (32 caractères ou plus). Vide : générée dans le dossier de données (avertissement). |
 | `DISBOX_MASTER_KEY_FILE` | — | Fichier contenant la clé maîtresse (secret Docker `/run/secrets/…`). |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | Adresse et port d'écoute (imposés dans le conteneur Docker). |
-| `DISBOX_DATA_DIR` | `./data` | Dossier de la base, des copies d'avant migration et des fichiers temporaires. |
+| `DISBOX_DATA_DIR` | `./data` | Dossier de la base, des copies d'avant migration et des fichiers temporaires. Disbox le réserve à son compte (droits `700`). |
 | `DISBOX_CHUNK_SIZE_MIB` | `auto` | `auto` (le maximum accepté par Discord) ou un plafond de 1 à 100 Mio. |
 | `DISBOX_CHUNK_REPROBE_DAYS` | `30` | Jours avant de retenter un palier plus haut ; `0` = jamais. |
 | `DISBOX_TRASH_DAYS` | `30` | Jours en corbeille avant la suppression définitive ; `0` = immédiate. |
@@ -163,6 +164,9 @@ Toutes les variables se règlent dans `.env` (voir [`.env.example`](.env.example
 | `DISBOX_TRUST_PROXY` | `false` | Nombre de reverse proxys devant Disbox (`1` en général), pour HTTPS et les adresses IP. Un nombre, pas `true`. |
 | `DISBOX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error`. Ni clé, ni jeton de webhook, ni nom de fichier dans les journaux. |
 | `DISBOX_BIND` / `DISBOX_PORT` | `127.0.0.1` / `8080` | Docker uniquement : adresse et port publiés sur l'hôte. |
+
+Si une variable et son équivalent `…_FILE` sont remplis tous les deux, la variable l'emporte et un avertissement
+le signale.
 
 **Taille des morceaux.** Discord accepte au moins 20 Mio par fichier, plus sur un serveur boosté, sans
 l'annoncer à un webhook. Disbox commence donc à 20 Mio, essaie 50 puis 100 Mio sur les morceaux suivants, et
@@ -206,12 +210,18 @@ côté dans `backups/` et recréée avec la nouvelle clé (pratique avant une re
 
 ```sh
 npm run key:status -w @disbox/server      # origine de la clé, clé active, algorithme (jamais la clé)
-DISBOX_NEW_MASTER_KEY=… npm run key:rotate -w @disbox/server   # changer de clé maîtresse
+npm run key:rotate -w @disbox/server -- --new-key-file=nouvelle-cle.txt   # changer de clé maîtresse
 ```
 
-Avec Docker : `docker compose exec disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/key-status.ts`
-(et `-e DISBOX_NEW_MASTER_KEY=…` pour `key-rotate.ts`). Le changement de clé ne rechiffre aucune donnée : il
-ré-enveloppe les clés privées, puis il suffit de remplacer la variable et de redémarrer.
+Avec Docker : `docker compose exec disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/key-status.ts` ;
+pour changer de clé, `docker compose exec -T disbox node … apps/server/src/cli/key-rotate.ts --new-key-file=- < nouvelle-cle.txt`
+(« `-` » lit l'entrée standard). La variable `DISBOX_NEW_MASTER_KEY` fonctionne aussi, mais elle reste dans l'historique
+du terminal.
+
+**Ce que change une nouvelle clé.** Le changement ne rechiffre aucune donnée : il ré-enveloppe les clés privées, puis il
+suffit de remplacer la valeur et de redémarrer. L'ancienne clé n'ouvre plus la base, ni les sauvegardes faites ensuite. Mais
+une copie de la base ou une sauvegarde **d'avant** s'ouvre toujours avec elle, et la clé de données qu'elle contient sert
+encore. Si l'ancienne clé a pu être vue par quelqu'un d'autre, supprimez aussi ces copies et ces sauvegardes.
 
 ## Créer le webhook Discord
 
@@ -223,6 +233,13 @@ ré-enveloppe les clés privées, puis il suffit de remplacer la variable et de 
 L'URL du webhook donne un accès complet à vos fichiers : elle est enregistrée (chiffrée) sur votre serveur
 Disbox et ne doit être partagée avec personne. Ne supprimez ni le webhook ni le salon : ils contiennent vos
 fichiers. Vous pouvez ajouter plusieurs disques (plusieurs webhooks) et passer de l'un à l'autre.
+
+**Si cette URL fuit.** Qui la connaît peut lire, remplacer et supprimer les messages dont il a l'identifiant, et en
+envoyer d'autres. Le contenu des fichiers chiffrés reste illisible sans leur clé, et Disbox refuse un morceau qui ne
+correspond plus à son empreinte (tous les fichiers en ont une, sauf ceux de Disbox d'origine). Mais Discord ne permet pas de
+changer l'URL d'un webhook : le supprimer arrête la fuite **et** rend inaccessibles, pour Disbox aussi, les fichiers déjà
+envoyés. Dans ce cas : téléchargez vos fichiers, ajoutez un disque avec un nouveau webhook, renvoyez-les, puis supprimez
+l'ancien webhook et son salon.
 
 ## Utilisation
 
@@ -272,10 +289,12 @@ lister ses messages : l'identifiant du dernier manifeste est rangé dans le **no
 - en ligne de commande, serveur arrêté :
 
   ```sh
-  npm run restore -w @disbox/server -- "https://discord.com/api/webhooks/…"
+  npm run restore -w @disbox/server -- --webhook-file=webhook.txt
   ```
 
-  Sans `--confirm`, la commande montre seulement ce que contient la dernière sauvegarde. Options :
+  `webhook.txt` contient l'URL du webhook, sur une ligne ; `--webhook-file=-` la lit sur l'entrée standard. Vous pouvez
+  aussi donner l'URL en argument, mais elle reste alors dans l'historique du terminal. Sans `--confirm`, la commande
+  montre seulement ce que contient la dernière sauvegarde. Options :
 
   | Option | Effet |
   |---|---|
@@ -286,7 +305,7 @@ lister ses messages : l'identifiant du dernier manifeste est rangé dans le **no
   | `--allow-old-format` | Accepte une sauvegarde faite par Disbox 3.0. Son origine ne peut pas être vérifiée : relisez bien ce qu'elle contient. |
 
   Avec Docker : `docker compose stop disbox`, puis
-  `docker compose run --rm disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts "<URL>"`
+  `docker compose run --rm -T disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts --webhook-file=- < webhook.txt`
   (avec les options voulues), puis `docker compose start disbox`.
 
 Après une restauration, **rien n'est supprimé sur Discord** (corbeille, anciennes sauvegardes) avant votre accord :
@@ -298,7 +317,7 @@ seule ne suffit pas, il faut aussi la clé maîtresse.
 
 **Depuis Disbox d'origine** : une base de l'ancien serveur (`disbox.db`) copiée dans le dossier de données est
 convertie automatiquement. Depuis l'instance publique (`disbox-server.fly.dev`) :
-`npm run import:upstream -w @disbox/server -- "https://discord.com/api/webhooks/…"`. Relancée, la commande
+`npm run import:upstream -w @disbox/server -- --webhook-file=webhook.txt`. Relancée, la commande
 n'importe que les fichiers qui ne sont pas déjà dans Disbox.
 
 ## Extension de navigateur (facultative)

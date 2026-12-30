@@ -10,6 +10,9 @@ import { createLogger } from './logger.ts';
 import { removeLegacySessionSecret } from './sessions.ts';
 import { openStore, type OpenedStore } from './store.ts';
 
+// Base, copies et fichiers temporaires : réservés au compte qui exécute Disbox.
+process.umask(0o077);
+
 const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
 if (existsSync(envFile)) {
   process.loadEnvFile(envFile);

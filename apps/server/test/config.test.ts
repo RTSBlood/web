@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -30,6 +30,17 @@ describe('configuration', () => {
     const config = loadConfig(env(dataDir));
     assert.deepEqual(readdirSync(dataDir), []);
     assert.deepEqual(config.warnings, []);
+  });
+
+  it('réserve le dossier de données au compte qui exécute Disbox', { skip: process.platform === 'win32' && 'droits POSIX absents sous Windows' }, () => {
+    const modeOf = (path: string): number => statSync(path).mode & 0o777;
+    const created = join(newDataDir(), 'nouveau', 'data');
+    loadConfig(env(created));
+    assert.equal(modeOf(created), 0o700, 'dossier créé');
+    const existing = newDataDir();
+    chmodSync(existing, 0o755);
+    loadConfig(env(existing));
+    assert.equal(modeOf(existing), 0o700, 'dossier existant');
   });
 
   it('demande 12 caractères au mot de passe d’une nouvelle installation, sans arrêter une installation existante', () => {

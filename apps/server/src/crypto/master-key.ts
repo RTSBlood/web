@@ -93,8 +93,12 @@ export function resolveMasterKey({ env, dataDir, keyringExists }: ResolveOptions
   const warnings: string[] = [];
   const dataDirFile = join(dataDir, DATA_DIR_KEY_FILE);
   const fromEnv = env.DISBOX_MASTER_KEY;
+  const keyFile = (env.DISBOX_MASTER_KEY_FILE ?? '').trim();
   if (fromEnv !== undefined && fromEnv.trim() !== '') {
     const secret = readMasterKeyText(fromEnv, 'DISBOX_MASTER_KEY');
+    if (keyFile !== '') {
+      warnings.push('DISBOX_MASTER_KEY et DISBOX_MASTER_KEY_FILE sont définies toutes les deux : la variable est utilisée, le fichier est ignoré. Gardez-en une seule.');
+    }
     if (existsSync(dataDirFile)) {
       const same = (() => {
         try {
@@ -112,9 +116,8 @@ export function resolveMasterKey({ env, dataDir, keyringExists }: ResolveOptions
     return { secret, source: 'env', path: null, warnings };
   }
 
-  const keyFile = env.DISBOX_MASTER_KEY_FILE;
-  if (keyFile !== undefined && keyFile.trim() !== '') {
-    return { secret: readKeyFile(keyFile.trim(), 'DISBOX_MASTER_KEY_FILE'), source: 'file', path: keyFile.trim(), warnings };
+  if (keyFile !== '') {
+    return { secret: readKeyFile(keyFile, 'DISBOX_MASTER_KEY_FILE'), source: 'file', path: keyFile, warnings };
   }
 
   const dataDirWarning =

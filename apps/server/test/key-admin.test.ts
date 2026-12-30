@@ -54,20 +54,20 @@ describe('commandes de clé', () => {
 
   it('change la clé maîtresse et explique la suite', () => {
     const { dir, db } = setup();
-    assert.throws(() => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir, TEST_KDF), /DISBOX_NEW_MASTER_KEY/);
     assert.throws(
-      () => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY, DISBOX_NEW_MASTER_KEY: MASTER_KEY }, dir, TEST_KDF),
+      () => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir, { newKey: MASTER_KEY, kdf: TEST_KDF }),
       /identique/,
     );
     assert.throws(
-      () => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY, DISBOX_NEW_MASTER_KEY: 'trop-courte' }, dir, TEST_KDF),
+      () => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir, { newKey: 'trop-courte', kdf: TEST_KDF }),
       /au moins 32/,
     );
-    const result = rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY, DISBOX_NEW_MASTER_KEY: NEW_KEY }, dir, TEST_KDF);
+    const result = rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir, { newKey: NEW_KEY, kdf: TEST_KDF });
     assert.equal(result.keys, 1);
     assert.equal(keyStatus(db, { DISBOX_MASTER_KEY: NEW_KEY }, dir).unlocks, true);
     assert.equal(keyStatus(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir).unlocks, false);
     assert.match(rotateInstructions(result), /3\. redémarrez/);
+    assert.match(rotateInstructions(result), /ne protège pas[\s\S]*sauvegarde d’avant s’ouvre toujours avec l’ancienne clé/);
     db.close();
     // La base se rouvre avec la nouvelle clé.
     openDatabase(join(dir, 'disbox.db'), { keys: testKeys(NEW_KEY) }).db.close();
@@ -76,7 +76,7 @@ describe('commandes de clé', () => {
   it('rappelle de supprimer le fichier de clé du dossier de données', () => {
     const { dir, db } = setup();
     writeFileSync(join(dir, 'master-key'), MASTER_KEY);
-    const result = rotateMasterKey(db, { DISBOX_NEW_MASTER_KEY: NEW_KEY }, dir, TEST_KDF);
+    const result = rotateMasterKey(db, {}, dir, { newKey: NEW_KEY, kdf: TEST_KDF });
     assert.equal(result.previousSource, 'data-dir');
     assert.match(rotateInstructions(result), /supprimez le fichier master-key[\s\S]*4\. redémarrez/);
     db.close();
@@ -84,7 +84,7 @@ describe('commandes de clé', () => {
 
   it('refuse de tourner une base sans trousseau', () => {
     const db = new DatabaseSync(':memory:');
-    assert.throws(() => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY, DISBOX_NEW_MASTER_KEY: NEW_KEY }, tmpdir()), MasterKeyError);
+    assert.throws(() => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY }, tmpdir(), { newKey: NEW_KEY }), MasterKeyError);
     db.close();
   });
 });

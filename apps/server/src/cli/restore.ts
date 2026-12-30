@@ -3,8 +3,9 @@
  * seulement ce que contient la sauvegarde. --with-passkeys reprend aussi ses clés d'accès, --force remplace
  * une base qui n'est pas vide, --allow-old-format accepte une sauvegarde de Disbox 3.0.
  *
- * Usage : npm run restore -w @disbox/server -- "<URL du webhook>" [--manifest=<id>] [--confirm] [--with-passkeys]
- *         [--force] [--allow-old-format]
+ * Usage : npm run restore -w @disbox/server -- --webhook-file=<fichier ou -> [--manifest=<id>] [--confirm]
+ *         [--with-passkeys] [--force] [--allow-old-format]
+ *         (ou l'URL du webhook en argument, qui reste alors dans l'historique du terminal)
  * Docker : docker compose run --rm disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/restore.ts "<URL>"
  */
 import { restoreCommand } from '../restore-command.ts';

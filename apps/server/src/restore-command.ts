@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { Readable } from 'node:stream';
 import { DiscordWebhookClient, isSnowflake, parseWebhookUrl } from '@disbox/shared';
 import { downloadBackup } from './backup.ts';
 import type { Config } from './config.ts';
@@ -9,20 +10,23 @@ import { OldBackupFormatError } from './crypto/backup-format.ts';
 import { MasterKeyError, findMasterKey, type KdfParams } from './crypto/master-key.ts';
 import { copyNotice, openDatabase, schemaVersion } from './db.ts';
 import { prepareRestore, type PreparedRestore } from './restore.ts';
+import { optionOf, readWebhookArgument } from './secret-input.ts';
 
 export interface RestoreOptions {
   readonly args: readonly string[];
   readonly env: NodeJS.ProcessEnv;
   readonly config: Config;
   readonly fetch?: typeof fetch;
+  /** Entrée standard, pour `--webhook-file=-`. */
+  readonly stdin?: Readable;
   readonly log: (line: string) => void;
   /** Tests : paramètres Argon2id allégés. */
   readonly kdf?: Omit<KdfParams, 'salt'>;
 }
 
 export const RESTORE_USAGE =
-  'Usage : npm run restore -w @disbox/server -- "<URL du webhook>" [--manifest=<identifiant>] [--confirm] [--with-passkeys] ' +
-  '[--force] [--allow-old-format]';
+  'Usage : npm run restore -w @disbox/server -- "<URL du webhook>" | --webhook-file=<fichier ou -> [--manifest=<identifiant>] ' +
+  '[--confirm] [--with-passkeys] [--force] [--allow-old-format]';
 
 /** Nombre de disques et de fichiers d'une base existante (0 si elle est vide ou absente). */
 function usedRows(path: string): number {
@@ -79,12 +83,12 @@ function describe({ summary }: PreparedRestore, manifestId: string, log: (line: 
  * qu'elle contient. Une base non vide n'est remplacée qu'avec --force, après une copie de sécurité.
  * Renvoie le nombre de disques restaurés, ou `null` si rien n'a été restauré.
  */
-export async function restoreCommand({ args, env, config, fetch: fetchImpl = globalThis.fetch, log, kdf }: RestoreOptions): Promise<number | null> {
-  const webhook = parseWebhookUrl(args.find((arg) => !arg.startsWith('--')) ?? '');
+export async function restoreCommand({ args, env, config, fetch: fetchImpl = globalThis.fetch, stdin, log, kdf }: RestoreOptions): Promise<number | null> {
+  const webhook = parseWebhookUrl(await readWebhookArgument(args, stdin));
   if (!webhook) {
     throw new MasterKeyError(RESTORE_USAGE);
   }
-  const requested = args.find((arg) => arg.startsWith('--manifest='))?.slice('--manifest='.length).trim() || null;
+  const requested = optionOf(args, 'manifest')?.trim() || null;
   if (requested !== null && !isSnowflake(requested)) {
     throw new MasterKeyError('Identifiant de manifeste invalide (17 à 20 chiffres).');
   }
