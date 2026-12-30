@@ -80,9 +80,21 @@ de passe.
 Ouvrez <http://localhost:8080>, connectez-vous, puis ajoutez votre webhook (ou restaurez une sauvegarde). Les
 données sont conservées dans le volume Docker `disbox-data`.
 
-Par défaut, Disbox n'écoute que sur `127.0.0.1`. Pour y accéder depuis votre réseau local, mettez
-`DISBOX_BIND=0.0.0.0` dans `.env` ; pour un accès depuis Internet, placez-le derrière un reverse proxy HTTPS
-(Caddy, Traefik, nginx) et réglez `DISBOX_TRUST_PROXY=1` et `DISBOX_PUBLIC_ORIGIN`.
+Par défaut, Disbox n'écoute que sur `127.0.0.1`. Pour y accéder d'ailleurs (Internet ou réseau local), placez-le
+derrière un reverse proxy HTTPS (Caddy, Traefik, nginx), puis réglez dans `.env` :
+
+```sh
+DISBOX_TRUST_PROXY=1                              # nombre de proxys placés devant Disbox
+DISBOX_PUBLIC_ORIGIN=https://disbox.exemple.fr    # adresse que vous tapez dans le navigateur
+```
+
+Le proxy doit transmettre l'en-tête `Host` d'origine : Traefik et Caddy le font d'office ; avec nginx, ajoutez
+`proxy_set_header Host $host;`. Si un proxy est présent sans ces réglages, Disbox fonctionne, mais le signale au
+journal et dans **Paramètres → Configuration à revoir**, et désactive les clés d'accès.
+
+`DISBOX_BIND=0.0.0.0` ouvre directement le port au réseau local, mais en HTTP : le mot de passe et les fichiers y
+circulent en clair, et les navigateurs ne permettent pas le chiffrement avant l'envoi hors de HTTPS ou de `localhost`
+(les envois échouent). À réserver à un essai.
 
 ## Mettre à jour depuis la v2 (Docker)
 
@@ -337,11 +349,19 @@ L'extension ne collecte ni ne transmet aucune donnée.
 
 ## Sécurité et confidentialité
 
-- Accès protégé par mot de passe (comparaison en temps constant) ou par clé d'accès, 5 essais par tranche de 5
-  minutes et par IP, session dans un cookie `HttpOnly`, `SameSite=Strict`, signé (HMAC-SHA256).
-- Base chiffrée au repos (voir plus haut) ; contenu des nouveaux fichiers chiffré avant Discord.
-- API refusée aux autres sites (Fetch Metadata, JSON obligatoire), CSP stricte sans aucun script tiers, Trusted
-  Types, `frame-ancestors 'none'` ; les aperçus ont leur propre CSP, en bac à sable.
+- Accès par mot de passe (comparaison en temps constant) ou par clé d'accès, avec vérification de l'utilisateur (code,
+  empreinte ou visage). Cinq essais par tranche de 5 minutes, comptés par appareil déjà connu ou, à défaut, par réseau
+  (adresse IPv4, bloc `/64` en IPv6) ; les réponses ralentissent quand les échecs se multiplient.
+- **Sessions** gardées par le serveur : **Paramètres → Appareils connectés** les liste et les ferme, une par une ou
+  toutes. Changer `DISBOX_PASSWORD` les ferme toutes au démarrage suivant. Le cookie ne contient qu'un jeton aléatoire
+  (`HttpOnly`, `SameSite=Strict`, préfixe `__Host-` en HTTPS). La déconnexion efface aussi les cookies et le cache.
+- Base chiffrée et authentifiée (voir plus haut) ; contenu des nouveaux fichiers chiffré avant Discord ; morceaux vérifiés
+  avant d'être livrés ; sauvegardes dont l'origine est vérifiée avant toute restauration.
+- API refusée aux autres sites (Fetch Metadata, origine des écritures, JSON obligatoire), CSP stricte sans aucun script
+  tiers, Trusted Types, `frame-ancestors 'none'`. Les aperçus ont leur propre CSP, en bac à sable ; Chromium ne
+  l'applique pas à sa visionneuse de PDF, qui n'exécute aucun script de Disbox.
+- **Journal** : une ligne par connexion, échec, session fermée, clé d'accès ajoutée ou supprimée, disque retiré et
+  restauration ; jamais de secret ni de nom de fichier.
 - Aucune télémétrie, aucune police ni bibliothèque chargée depuis un CDN, aucun proxy tiers.
 - Les fichiers envoyés en clair (avant la v3, ou si vous désactivez le chiffrement) restent lisibles par
   Discord, comme toute pièce jointe.
