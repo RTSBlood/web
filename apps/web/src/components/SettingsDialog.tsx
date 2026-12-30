@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import type { DriveSummary, ServerConfig } from '@disbox/shared';
+import type { DriveSummary, MasterKeySource, ServerConfig } from '@disbox/shared';
 import { errorMessage } from '../api.ts';
 import { formatBytes, formatDate } from '../lib/format.ts';
 import {
@@ -23,6 +23,13 @@ import { PasskeySettings } from './PasskeySettings.tsx';
 import { SessionSettings } from './SessionSettings.tsx';
 import { Modal } from './Modal.tsx';
 import { TextField, useField } from './TextField.tsx';
+
+const KEY_SOURCES: Record<MasterKeySource, string> = {
+  env: 'variable DISBOX_MASTER_KEY',
+  file: 'fichier DISBOX_MASTER_KEY_FILE',
+  'data-dir': 'fichier master-key du dossier de données',
+  generated: 'fichier master-key du dossier de données',
+};
 
 interface SettingsDialogProps {
   readonly drive: DriveSummary;
@@ -313,6 +320,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
             <p>
               Disbox {props.version}, version auto-hébergée. Vos fichiers sont stockés en morceaux dans un salon Discord ;
               seules leurs métadonnées restent sur votre serveur.
+            </p>
+            <p>
+              Base chiffrée, schéma {config.schema}, clé {config.encryption.keyId}
+              {config.encryption.keySource && ` (clé maîtresse : ${KEY_SOURCES[config.encryption.keySource]})`}.
             </p>
           </section>
 

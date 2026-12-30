@@ -50,8 +50,15 @@ export interface DriveSummary {
   readonly updatedAt: string;
 }
 
+/** D'où vient la clé maîtresse : variable, fichier, ou dossier de données (`generated` : créée à ce démarrage). */
+export type MasterKeySource = 'env' | 'file' | 'data-dir' | 'generated';
+
 export interface ServerConfig {
   readonly version: string;
+  /** Schéma de la base. */
+  readonly schema: number;
+  /** Chiffrement au repos : clé active et origine de la clé maîtresse (jamais la clé). */
+  readonly encryption: { readonly keyId: string; readonly keySource: MasterKeySource | null };
   /** Plafond des morceaux en Mio (`DISBOX_CHUNK_SIZE_MIB`, 100 en mode `auto`). */
   readonly chunkCeilingMib: number;
   readonly chunkMode: 'auto' | 'fixed';

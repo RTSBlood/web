@@ -60,7 +60,7 @@ export interface AppDeps {
   readonly db: DatabaseSync;
   /** Chiffreur des colonnes sensibles (trousseau déverrouillé). */
   readonly cipher: Cipher;
-  /** Origine de la clé maîtresse, affichée par `/api/health` (jamais la clé). */
+  /** Origine de la clé maîtresse, affichée dans Paramètres (jamais la clé). */
   readonly keySource?: MasterKeySource;
   /** Clé maîtresse : seulement pour restaurer une sauvegarde depuis l'écran d'accueil. */
   readonly masterKey?: Buffer;
@@ -302,13 +302,9 @@ export function createApp({
   api.use(fetchMetadataGuard);
   api.use(requireJsonBody);
 
+  /** Contrôle de santé (conteneur, supervision) : seulement « ok ». Les détails sont dans `/config`, avec une session. */
   api.get('/health', (_req, res) => {
-    res.json({
-      status: 'ok',
-      version: APP_VERSION,
-      schema: schemaVersion(db),
-      encryption: { atRest: true, keySource: keySource ?? null, keyId: cipher.activeKeyId },
-    });
+    res.json({ status: 'ok' });
   });
 
   api.get('/session', (req, res) => {
@@ -389,6 +385,8 @@ export function createApp({
   api.get('/config', (_req, res) => {
     const body: ServerConfig = {
       version: APP_VERSION,
+      schema: schemaVersion(db),
+      encryption: { keyId: cipher.activeKeyId, keySource: keySource ?? null },
       chunkCeilingMib: config.chunkCeilingMib,
       chunkMode: config.chunkMode,
       chunkReprobeDays: config.chunkReprobeDays,

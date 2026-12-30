@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { APP_VERSION, type ServerConfig } from '@disbox/shared';
 import { AttemptLimiter, passwordMatches } from '../src/auth.ts';
+import { SCHEMA_VERSION } from '../src/db.ts';
 import { PASSWORD, startServer, type TestServer } from './helpers.ts';
 
 describe('mot de passe et limite d’essais', () => {
@@ -29,10 +31,22 @@ describe('API : authentification et en-têtes', () => {
   });
   after(() => server.close());
 
-  it('expose un état de santé sans authentification', async () => {
-    const response = await server.request('/api/health');
-    assert.equal(response.status, 200);
-    assert.equal(((await response.json()) as { status: string }).status, 'ok');
+  it('limite l’état de santé public à « ok », et réserve les détails aux sessions ouvertes', async () => {
+    const isolated = await startServer();
+    try {
+      const health = await isolated.request('/api/health');
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { status: 'ok' });
+      assert.equal((await isolated.request('/api/config')).status, 401);
+      await isolated.login();
+      assert.deepEqual(await (await isolated.request('/api/health')).json(), { status: 'ok' });
+      const config = (await (await isolated.request('/api/config')).json()) as ServerConfig;
+      assert.equal(config.version, APP_VERSION);
+      assert.equal(config.schema, SCHEMA_VERSION);
+      assert.deepEqual(config.encryption, { keyId: 'k1', keySource: null });
+    } finally {
+      await isolated.close();
+    }
   });
 
   it('pose des en-têtes de sécurité stricts', async () => {

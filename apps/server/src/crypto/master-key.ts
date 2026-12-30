@@ -1,9 +1,9 @@
 import { argon2Sync, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { MasterKeySource } from '@disbox/shared';
 
-/** D'où vient la clé maîtresse ; jamais la clé elle-même. */
-export type MasterKeySource = 'env' | 'file' | 'data-dir' | 'generated';
+export type { MasterKeySource };
 
 export const MASTER_KEY_SOURCES: Record<MasterKeySource, string> = {
   env: 'variable DISBOX_MASTER_KEY',
