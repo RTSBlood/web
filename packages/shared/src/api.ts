@@ -169,6 +169,30 @@ export interface BackupOverview {
   }[];
 }
 
+/** Contenu d'une sauvegarde, à vérifier avant de la restaurer. */
+export interface RestoreSummary {
+  readonly manifestId: string;
+  /** Empreinte de la sauvegarde : la confirmation ne vaut que pour elle. */
+  readonly sha256: string;
+  /** Date de la sauvegarde, authentifiée par la clé maîtresse (sauf ancien format). */
+  readonly createdAt: string;
+  /** Version de Disbox et schéma de la base au moment de la sauvegarde. */
+  readonly app: string;
+  readonly schema: number;
+  readonly drives: readonly { readonly id: string; readonly name: string }[];
+  /** Nombre de fichiers, hors corbeille. */
+  readonly files: number;
+  /** Clés d'accès qu'elle contient : reprises seulement avec un accord explicite. */
+  readonly passkeys: readonly { readonly name: string; readonly createdAt: string }[];
+}
+
+export interface RestoreBody {
+  readonly webhookUrl: string;
+  readonly manifestId: string;
+  readonly sha256: string;
+  readonly keepPasskeys: boolean;
+}
+
 /** Copie de la base faite avant une migration, une restauration ou un changement de clé. */
 export interface MigrationBackup {
   readonly name: string;

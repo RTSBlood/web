@@ -9,7 +9,9 @@ import type {
   MigrationBackup,
   PasskeyInfo,
   PasskeyOverview,
+  RestoreBody,
   RestoreResult,
+  RestoreSummary,
   ServerConfig,
   SessionInfo,
   TrashItem,
@@ -132,9 +134,11 @@ export const api = {
   backups: () => request<BackupOverview>('GET', '/backups'),
   backupNow: () => request<{ running: boolean }>('POST', '/backups'),
   setRenameWebhook: (renameWebhook: boolean) => request<{ renameWebhook: boolean }>('PATCH', '/backups', { renameWebhook }),
-  /** Restaure une installation vide depuis la sauvegarde rangée sur ce webhook. */
-  restore: async (webhookUrl: string, manifestId: string | null) =>
-    (await request<{ drives: DriveSummary[] }>('POST', '/restore', { webhookUrl, ...(manifestId ? { manifestId } : {}) })).drives,
+  /** Contenu d'une sauvegarde (la dernière si `manifestId` est `null`), sans rien restaurer. */
+  previewRestore: async (webhookUrl: string, manifestId: string | null) =>
+    (await request<{ summary: RestoreSummary }>('POST', '/restore/preview', { webhookUrl, ...(manifestId ? { manifestId } : {}) })).summary,
+  /** Restaure, sur une installation vide, la sauvegarde dont le résumé a été confirmé. */
+  restore: async (body: RestoreBody) => (await request<{ drives: DriveSummary[] }>('POST', '/restore', body)).drives,
   /** Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes). */
   createArchive: (driveId: string, ids: readonly number[]) =>
     request<{ name: string; url: string }>('POST', `${drivePath(driveId)}/archives`, { ids }),

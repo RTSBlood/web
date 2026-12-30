@@ -937,6 +937,35 @@
     }
   }
 
+  .restore-summary {
+    display: grid;
+    gap: 0.75rem;
+    padding: 1rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-small);
+    background: var(--surface-2);
+
+    & h2 {
+      font-size: 1.05rem;
+    }
+
+    & dl {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 0.25rem 1rem;
+      margin: 0;
+    }
+
+    & dt {
+      color: var(--text-muted);
+    }
+
+    & dd {
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+  }
+
   .settings-list {
     display: grid;
     gap: 0.75rem;

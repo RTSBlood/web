@@ -11,6 +11,7 @@ import {
   previewTypeOf,
   type MigrationBackup,
   type PasskeyOverview,
+  type RestoreSummary,
   type ServerConfig,
 } from '@disbox/shared';
 import {
@@ -28,12 +29,11 @@ import {
 import { clientNetwork } from './client-address.ts';
 import type { Config } from './config.ts';
 import type { MasterKeySource } from './crypto/master-key.ts';
-import { BackupService, downloadBackup, restoreInto } from './backup.ts';
-import { MasterKeyring } from './crypto/at-rest.ts';
-import { FieldCipher as Cipher } from './crypto/envelope.ts';
-import { unlockKeyring } from './crypto/keyring.ts';
-import { MasterKeyError } from './crypto/master-key.ts';
-import { SCHEMA_VERSION, fileSchemaVersion, isEncryptedSchema, migrate, schemaVersion } from './db.ts';
+import { BackupService, downloadBackup } from './backup.ts';
+import { OldBackupFormatError } from './crypto/backup-format.ts';
+import type { FieldCipher } from './crypto/envelope.ts';
+import { WrongMasterKeyError } from './crypto/master-key.ts';
+import { fileSchemaVersion, isEncryptedSchema, schemaVersion } from './db.ts';
 import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
 import { deviceLabel } from './device-label.ts';
 import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
@@ -53,6 +53,7 @@ import {
 } from './security.ts';
 import { IntegrityChecker } from './integrity.ts';
 import { PASSKEYS_NEED_ORIGIN, PasskeyService, passkeyRefusal } from './passkeys.ts';
+import { prepareRestore, type PreparedRestore } from './restore.ts';
 import { SessionStore } from './sessions.ts';
 import { Site } from './site.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
@@ -63,7 +64,7 @@ export interface AppDeps {
   readonly config: Config;
   readonly db: DatabaseSync;
   /** Chiffreur des colonnes sensibles (trousseau déverrouillé). */
-  readonly cipher: Cipher;
+  readonly cipher: FieldCipher;
   /** Origine de la clé maîtresse, affichée dans Paramètres (jamais la clé). */
   readonly keySource?: MasterKeySource;
   /** Clé maîtresse : seulement pour restaurer une sauvegarde depuis l'écran d'accueil. */
@@ -691,54 +692,109 @@ export function createApp({
     res.json({ renameWebhook: value });
   });
 
-  /**
-   * Restauration depuis l'écran d'accueil : seulement sur une base vide (aucun disque, aucun fichier),
-   * avec la clé maîtresse du serveur, qui doit être celle de l'installation sauvegardée.
-   */
-  api.post('/restore', async (req, res) => {
-    const body = (req.body ?? {}) as { webhookUrl?: unknown; manifestId?: unknown };
+  /** Restauration : seulement sur une base vide (aucun disque, aucun fichier). */
+  const requireEmptyInstallation = (): void => {
+    const used = db.prepare('SELECT (SELECT count(*) FROM drives) + (SELECT count(*) FROM files) AS total').get() as { total: number };
+    if (used.total > 0) {
+      throw new HttpError('CONFLICT', 'La restauration n’est possible que sur une installation vide (aucun disque, aucun fichier).');
+    }
+  };
+
+  const restoreRefusal = (error: unknown): HttpError => {
+    const message = error instanceof Error ? error.message : 'Restauration impossible.';
+    if (error instanceof OldBackupFormatError) {
+      return new HttpError(
+        'CONFLICT',
+        `${message} Si vous êtes sûr qu’elle vient de vous, restaurez-la avec la commande : npm run restore -w @disbox/server -- ` +
+          '"<URL du webhook>" --allow-old-format (README, « Sauvegardes et restauration »).',
+        { cause: error },
+      );
+    }
+    if (error instanceof Error && error.cause instanceof WrongMasterKeyError) {
+      return new HttpError(
+        'CONFLICT',
+        'Cette sauvegarde a été chiffrée avec une autre clé maîtresse : mettez dans DISBOX_MASTER_KEY celle de ' +
+          'l’installation d’origine, redémarrez (cette installation vide est alors recréée avec cette clé), puis recommencez.',
+        { cause: error },
+      );
+    }
+    return new HttpError('CONFLICT', message, { cause: error });
+  };
+
+  let restoring = false;
+  /** Télécharge et prépare une sauvegarde, une à la fois, puis efface le fichier temporaire. */
+  const withBackup = async <T>(
+    body: { webhookUrl?: unknown; manifestId?: unknown },
+    use: (prepared: PreparedRestore, manifestId: string) => Promise<T> | T,
+  ): Promise<T> => {
     const webhook = typeof body.webhookUrl === 'string' ? parseWebhookUrl(body.webhookUrl) : null;
     if (!webhook) {
       throw new HttpError('VALIDATION', 'URL de webhook Discord invalide.');
     }
     const manifestId = typeof body.manifestId === 'string' && /^\d{17,20}$/.test(body.manifestId.trim()) ? body.manifestId.trim() : null;
-    const used = db.prepare('SELECT (SELECT count(*) FROM drives) + (SELECT count(*) FROM files) AS total').get() as { total: number };
-    if (used.total > 0) {
-      throw new HttpError('CONFLICT', 'La restauration n’est possible que sur une installation vide (aucun disque, aucun fichier).');
-    }
+    requireEmptyInstallation();
     if (!masterKey || config.databasePath === ':memory:') {
       throw new HttpError('CONFLICT', 'Restauration indisponible sur ce serveur.');
     }
-    const client = new DiscordWebhookClient(webhook, { fetch: fetchImpl, sleep });
-    const { data } = await downloadBackup(client, fetchImpl, manifestId).catch((error: unknown) => {
-      if (error instanceof HttpError || error instanceof DiscordError) {
-        throw error;
-      }
-      throw new HttpError('UPSTREAM', error instanceof Error ? error.message : 'Sauvegarde illisible.', { cause: error });
-    });
-    try {
-      await restoreInto(data, masterKey, config.databasePath, config.dataDir, SCHEMA_VERSION);
-    } catch (error) {
-      if (error instanceof MasterKeyError) {
-        throw new HttpError(
-          'CONFLICT',
-          'Cette sauvegarde a été chiffrée avec une autre clé maîtresse : mettez dans DISBOX_MASTER_KEY celle de ' +
-            'l’installation d’origine, redémarrez (cette installation vide est alors recréée avec cette clé), puis recommencez.',
-          { cause: error },
-        );
-      }
-      throw new HttpError('CONFLICT', error instanceof Error ? error.message : 'Restauration impossible.', { cause: error });
+    if (restoring) {
+      throw new HttpError('CONFLICT', 'Une restauration est déjà en cours : patientez quelques instants.');
     }
-    // La base vient d'être remplacée : schéma à jour, puis trousseau restauré pour tous les dépôts.
-    migrate(db, { keys: new MasterKeyring(masterKey) });
-    cipher.adopt(Cipher.fromKeyring(unlockKeyring(db, masterKey)));
-    // Aucune session de la sauvegarde ne revient ; celle qui a lancé la restauration reste ouverte.
-    sessions.closeAll();
+    restoring = true;
+    try {
+      const client = new DiscordWebhookClient(webhook, { fetch: fetchImpl, sleep });
+      const found = await downloadBackup(client, fetchImpl, manifestId).catch((error: unknown) => {
+        if (error instanceof HttpError || error instanceof DiscordError) {
+          throw error;
+        }
+        throw new HttpError('UPSTREAM', error instanceof Error ? error.message : 'Sauvegarde illisible.', { cause: error });
+      });
+      let prepared: PreparedRestore;
+      try {
+        prepared = prepareRestore(found.data, { masterKey, dataDir: config.dataDir });
+      } catch (error) {
+        throw restoreRefusal(error);
+      }
+      try {
+        return await use(prepared, found.manifestId);
+      } finally {
+        prepared.discard();
+      }
+    } finally {
+      restoring = false;
+    }
+  };
+
+  /** Premier temps : ce que contient la sauvegarde, sans rien modifier. */
+  api.post('/restore/preview', async (req, res) => {
+    const summary = await withBackup((req.body ?? {}) as { webhookUrl?: unknown }, (prepared, manifestId): RestoreSummary => ({ ...prepared.summary, manifestId }));
+    res.json({ summary });
+  });
+
+  /**
+   * Second temps : restaure la sauvegarde dont l'utilisateur a confirmé le résumé (même empreinte). Les clés
+   * d'accès qu'elle contient ne reviennent qu'avec son accord ; la session en cours reste ouverte.
+   */
+  api.post('/restore', async (req, res) => {
+    const body = (req.body ?? {}) as { webhookUrl?: unknown; manifestId?: unknown; sha256?: unknown; keepPasskeys?: unknown };
+    const { sha256, keepPasskeys } = body;
+    if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) || typeof keepPasskeys !== 'boolean') {
+      throw new HttpError('VALIDATION', 'Relisez et confirmez d’abord le résumé de la sauvegarde.');
+    }
+    await withBackup(body, async (prepared) => {
+      if (prepared.summary.sha256 !== sha256) {
+        throw new HttpError('CONFLICT', 'La sauvegarde a changé depuis son résumé : relisez-le avant de la restaurer.');
+      }
+      // De nouveau : un disque a pu être ajouté pendant le téléchargement.
+      requireEmptyInstallation();
+      await prepared.apply(config.databasePath, { keepPasskeys });
+      cipher.adopt(prepared.cipher);
+    });
     sessions.syncPassword(config.password);
     sessions.reopen(sessionOf(res));
     clients.clear();
-    logger.info('Base restaurée depuis une sauvegarde Discord', { drives: drives.list().length });
-    res.json({ drives: drives.list() });
+    const restored = drives.list();
+    logger.info('Base restaurée depuis une sauvegarde Discord', { drives: restored.length, passkeys: keepPasskeys });
+    res.json({ drives: restored });
   });
 
   /** Vérification d'intégrité : rapide (messages, pièces jointes, tailles) ou approfondie (empreintes). */

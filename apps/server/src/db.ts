@@ -7,7 +7,7 @@ import type { FieldCipher } from './crypto/envelope.ts';
 import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
 import { WrongMasterKeyError } from './crypto/master-key.ts';
 import { findPlainValues, sealPlainValues } from './encrypt-database.ts';
-import { PASSKEY_REVIEW_SETTING, REWRITE_SETTING, SettingsRepo } from './settings.ts';
+import { BACKUP_REQUIRED_SETTING, PASSKEY_REVIEW_SETTING, REWRITE_SETTING, SettingsRepo } from './settings.ts';
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -440,6 +440,10 @@ export const MIGRATIONS: readonly MigrationStep[] = [
       context.row();
       context.db.exec(CREATE_SESSIONS);
       sealPasskeys(context, cipher);
+      if (!isEmptyInstallation(context.db)) {
+        // Le format des sauvegardes change avec ce schéma : la prochaine part dès la première vérification.
+        new SettingsRepo(context.db).set(BACKUP_REQUIRED_SETTING, context.now);
+      }
     },
   },
 ];

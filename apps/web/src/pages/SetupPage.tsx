@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react';
-import { DiscordWebhookClient, parseWebhookUrl, type DriveSummary } from '@disbox/shared';
+import { useEffect, useId, useRef, useState } from 'react';
+import { DiscordWebhookClient, parseWebhookUrl, type DriveSummary, type RestoreSummary } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { Logo } from '../components/Icon.tsx';
 import { TextField, useField } from '../components/TextField.tsx';
+import { countLabel, formatDate } from '../lib/format.ts';
 
 const DEFAULT_NAME = 'Mon Disbox';
 
@@ -14,10 +15,72 @@ interface SetupPageProps {
   readonly onRestored?: (drives: readonly DriveSummary[]) => void;
 }
 
-/** Restaurer une installation vide depuis la sauvegarde chiffrée rangée sur un webhook. */
+interface RestoreConfirmationProps {
+  readonly summary: RestoreSummary;
+  readonly pending: boolean;
+  readonly onConfirm: (keepPasskeys: boolean) => void;
+  readonly onCancel: () => void;
+}
+
+/** Second temps de la restauration : contenu de la sauvegarde, à relire avant de confirmer. */
+function RestoreConfirmation({ summary, pending, onConfirm, onCancel }: RestoreConfirmationProps) {
+  const [keepPasskeys, setKeepPasskeys] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const titleId = useId();
+  const hintId = useId();
+  // Le formulaire laisse place au résumé : le focus le suit.
+  useEffect(() => headingRef.current?.focus(), []);
+  return (
+    <section className="restore-summary" aria-labelledby={titleId}>
+      <h2 id={titleId} ref={headingRef} tabIndex={-1}>
+        Sauvegarde du {formatDate(summary.createdAt)}
+      </h2>
+      <p>Vérifiez que c’est bien la vôtre avant de la restaurer.</p>
+      <dl>
+        <dt>Disques</dt>
+        <dd>{summary.drives.length === 0 ? 'Aucun' : summary.drives.map((drive) => drive.name).join(', ')}</dd>
+        <dt>Fichiers</dt>
+        <dd>{countLabel(summary.files, 'fichier', 'fichiers')}</dd>
+        <dt>Faite par</dt>
+        <dd>
+          Disbox {summary.app}, schéma {summary.schema}
+        </dd>
+      </dl>
+      {summary.passkeys.length > 0 && (
+        <label className="choice">
+          <input
+            type="checkbox"
+            checked={keepPasskeys}
+            disabled={pending}
+            aria-describedby={hintId}
+            onChange={(event) => setKeepPasskeys(event.target.checked)}
+          />
+          <span>
+            Reprendre aussi {summary.passkeys.length > 1 ? 'ses clés d’accès' : 'sa clé d’accès'} :{' '}
+            {summary.passkeys.map((passkey) => `${passkey.name} (${formatDate(passkey.createdAt)})`).join(', ')}
+            <span id={hintId} className="choice-hint">
+              Une clé d’accès permet de se connecter sans mot de passe : ne cochez cette case que si vous les reconnaissez toutes.
+            </span>
+          </span>
+        </label>
+      )}
+      <div className="form-actions">
+        <button type="button" className="button" disabled={pending} onClick={onCancel}>
+          Annuler
+        </button>
+        <button type="button" className="button primary" disabled={pending} onClick={() => onConfirm(keepPasskeys)}>
+          {pending ? 'Restauration…' : 'Restaurer cette sauvegarde'}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** Restaurer une installation vide depuis la sauvegarde chiffrée rangée sur un webhook, en deux temps. */
 function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummary[]) => void }) {
   const [pending, setPending] = useState(false);
   const [status, setStatus] = useState('');
+  const [summary, setSummary] = useState<RestoreSummary | null>(null);
   const urlRef = useRef<HTMLInputElement>(null);
   const manifestRef = useRef<HTMLInputElement>(null);
   const url = useField(
@@ -37,7 +100,34 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
         Reprend la base sauvegardée sur un webhook (disques, dossiers, noms, clés des fichiers). Il faut la même clé maîtresse
         (<code>DISBOX_MASTER_KEY</code>) que l’installation d’origine.
       </p>
+      {summary && (
+        <RestoreConfirmation
+          summary={summary}
+          pending={pending}
+          onCancel={() => {
+            setSummary(null);
+            setStatus('Restauration annulée : rien n’a été modifié.');
+          }}
+          onConfirm={(keepPasskeys) => {
+            setPending(true);
+            setStatus('Restauration de la base…');
+            api
+              .restore({ webhookUrl: url.value.trim(), manifestId: summary.manifestId, sha256: summary.sha256, keepPasskeys })
+              .then((drives) => {
+                setStatus(`Base restaurée : ${countLabel(drives.length, 'disque', 'disques')}.`);
+                onRestored(drives);
+              })
+              .catch((error: unknown) => {
+                setStatus('');
+                setSummary(null);
+                url.setError(errorMessage(error));
+                setPending(false);
+              });
+          }}
+        />
+      )}
       <form
+        hidden={summary !== null}
         noValidate
         onSubmit={(event) => {
           event.preventDefault();
@@ -56,17 +146,17 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
           setPending(true);
           setStatus('Téléchargement et déchiffrement de la sauvegarde…');
           api
-            .restore(url.value.trim(), manifest.value.trim() || null)
-            .then((drives) => {
-              setStatus(`Base restaurée : ${drives.length} disque(s).`);
-              onRestored(drives);
+            .previewRestore(url.value.trim(), manifest.value.trim() || null)
+            .then((found) => {
+              setStatus('');
+              setSummary(found);
             })
             .catch((error: unknown) => {
               setStatus('');
               url.setError(errorMessage(error));
               urlRef.current?.focus();
-              setPending(false);
-            });
+            })
+            .finally(() => setPending(false));
         }}
       >
         <TextField
@@ -94,15 +184,15 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
           inputRef={manifestRef}
           {...manifest.props}
         />
-        <p role="status" className="setup-status">
-          {status}
-        </p>
         <div className="form-actions">
           <button type="submit" className="button" disabled={pending}>
-            {pending ? 'Restauration…' : 'Restaurer'}
+            {pending ? 'Lecture…' : 'Voir cette sauvegarde'}
           </button>
         </div>
       </form>
+      <p role="status" className="setup-status">
+        {status}
+      </p>
     </details>
   );
 }

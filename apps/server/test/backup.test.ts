@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import type { BackupOverview, DriveSummary, FileEntry, SessionInfo } from '@disbox/shared';
+import type { BackupOverview, DriveSummary, FileEntry, RestoreSummary, SessionInfo } from '@disbox/shared';
 import { manifestIdFromName, parseManifest } from '../src/backup.ts';
 import { openDatabase } from '../src/db.ts';
 import { restoreCommand } from '../src/restore-command.ts';
@@ -45,6 +45,17 @@ describe('sauvegardes chiffrées sur Discord', () => {
 
   async function overview(instance: TestServer): Promise<BackupOverview> {
     return (await (await instance.request('/api/backups')).json()) as BackupOverview;
+  }
+
+  /** Restauration depuis l'écran d'accueil : résumé, puis confirmation (sans les clés d'accès). */
+  async function restore(instance: TestServer, body: { webhookUrl: string; manifestId?: string }): Promise<Response> {
+    const preview = await instance.request('/api/restore/preview', { method: 'POST', json: body });
+    if (preview.status !== 200) {
+      return preview;
+    }
+    const { summary } = (await preview.json()) as { summary: RestoreSummary };
+    const confirmation = { webhookUrl: body.webhookUrl, manifestId: summary.manifestId, sha256: summary.sha256, keepPasskeys: false };
+    return instance.request('/api/restore', { method: 'POST', json: confirmation });
   }
 
   async function backupNow(instance: TestServer): Promise<void> {
@@ -164,7 +175,7 @@ describe('sauvegardes chiffrées sur Discord', () => {
     // Mauvaise clé maîtresse : refus explicite, rien n'est restauré.
     const wrong = await server(discord, { key: OTHER_KEY });
     try {
-      const response = await wrong.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url } });
+      const response = await restore(wrong.instance, { webhookUrl: discord.url });
       assert.equal(response.status, 409);
       assert.match(((await response.json()) as { error: { message: string } }).error.message, /autre clé maîtresse/);
       assert.deepEqual(((await (await wrong.instance.request('/api/drives')).json()) as { drives: unknown[] }).drives, []);
@@ -174,7 +185,7 @@ describe('sauvegardes chiffrées sur Discord', () => {
 
     const target = await server(discord);
     try {
-      const response = await target.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url } });
+      const response = await restore(target.instance, { webhookUrl: discord.url });
       assert.equal(response.status, 200, await response.clone().text());
       const { drives } = (await response.json()) as { drives: DriveSummary[] };
       assert.equal(drives[0]?.name, 'Mes archives 🗄️');
@@ -183,7 +194,7 @@ describe('sauvegardes chiffrées sur Discord', () => {
       const sessions = ((await (await target.instance.request('/api/sessions')).json()) as { sessions: SessionInfo[] }).sessions;
       assert.deepEqual(sessions.map((session) => session.current), [true], 'seule reste la session qui a lancé la restauration');
       // Une installation qui n'est plus vide refuse une nouvelle restauration.
-      const again = await target.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url } });
+      const again = await restore(target.instance, { webhookUrl: discord.url });
       assert.equal(again.status, 409);
     } finally {
       await target.instance.close();
@@ -205,18 +216,18 @@ describe('sauvegardes chiffrées sur Discord', () => {
     }
     const target = await server(discord);
     try {
-      const missing = await target.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url } });
+      const missing = await restore(target.instance, { webhookUrl: discord.url });
       assert.equal(missing.status, 502);
       assert.match(((await missing.json()) as { error: { message: string } }).error.message, /Aucune sauvegarde trouvée/);
       const [path, bytes] = [...discord.files.entries()].find(([, value]) => value.length > 1000) ?? ['', new Uint8Array()];
       const tampered = bytes.slice();
       tampered[500] = (tampered[500] ?? 0) ^ 1;
       discord.files.set(path, tampered);
-      const altered = await target.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url, manifestId } });
+      const altered = await restore(target.instance, { webhookUrl: discord.url, manifestId });
       assert.notEqual(altered.status, 200);
       assert.match(((await altered.json()) as { error: { message: string } }).error.message, /altérée/);
       discord.files.set(path, bytes);
-      const ok = await target.instance.request('/api/restore', { method: 'POST', json: { webhookUrl: discord.url, manifestId } });
+      const ok = await restore(target.instance, { webhookUrl: discord.url, manifestId });
       assert.equal(ok.status, 200, await ok.clone().text());
     } finally {
       await target.instance.close();
@@ -238,10 +249,10 @@ describe('sauvegardes chiffrées sur Discord', () => {
     const lines: string[] = [];
     const run = (args: string[], key = MASTER_KEY) =>
       restoreCommand({ args, env: { DISBOX_MASTER_KEY: key }, config, fetch: discord.fetch, log: (line) => lines.push(line) });
-    await assert.rejects(run([discord.url], OTHER_KEY), /Clé maîtresse incorrecte/);
-    assert.equal(await run([discord.url]), 1);
-    await assert.rejects(run([discord.url]), /n’est pas vide.*--force/);
-    assert.equal(await run([discord.url, '--force']), 1);
+    await assert.rejects(run([discord.url, '--confirm'], OTHER_KEY), /Clé maîtresse incorrecte/);
+    assert.equal(await run([discord.url, '--confirm']), 1);
+    await assert.rejects(run([discord.url, '--confirm']), /n’est pas vide.*--force/);
+    assert.equal(await run([discord.url, '--confirm', '--force']), 1);
     assert.equal(readdirSync(join(dir, 'backups')).filter((name) => name.startsWith('disbox-avant-restauration-')).length, 1);
     assert.ok(lines.some((line) => /^Copie de sécurité .*chiffrée comme la base dont elle vient/.test(line)));
     assert.ok(lines.some((line) => line.includes('Base restaurée : 1 disque(s)')));

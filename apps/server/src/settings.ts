@@ -33,6 +33,8 @@ export class SettingsRepo {
 
 /** Le fichier de la base reste à réécrire : posé par chaque migration, retiré une fois la réécriture faite. */
 export const REWRITE_SETTING = 'db.rewriteNeeded';
+/** Date (ISO) depuis laquelle une sauvegarde neuve est attendue, sans attendre l'intervalle habituel. */
+export const BACKUP_REQUIRED_SETTING = 'backup.requiredSince';
 export const RENAME_WEBHOOK_SETTING = 'backup.renameWebhook';
 /** La liste des clés d'accès vient d'une mise à jour ou d'une restauration : l'utilisateur doit la relire. */
 export const PASSKEY_REVIEW_SETTING = 'passkeys.reviewNeeded';

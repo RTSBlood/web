@@ -112,6 +112,13 @@ export class FakeDiscord {
     return new Response('route inconnue', { status: 400 });
   };
 
+  /** Ajoute directement un message texte (manifeste de sauvegarde). */
+  post(content: string): string {
+    const id = String((this.#next += 1n));
+    this.messages.set(id, { id, content, attachments: [] });
+    return id;
+  }
+
   /** Ajoute directement une pièce jointe (tests d'intégrité). */
   attach(bytes: Uint8Array, filename = 'morceau.bin'): { id: string; sha256: string } {
     const id = String((this.#next += 1n));

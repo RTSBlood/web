@@ -1,5 +1,5 @@
 /**
- * Sauvegarde chiffrée de la base sur Discord et restauration.
+ * Sauvegarde chiffrée de la base sur Discord ; la restauration est dans `restore.ts`.
  *
  * Instantané (VACUUM INTO dans <données>/tmp), chiffrement DBXB, envoi en pièces jointes découpées selon
  * les paliers, puis un petit manifeste JSON en clair, qui sert seulement à retrouver les parties. L'origine de la
@@ -8,9 +8,9 @@
  * du webhook (« Disbox · <id> »), affiché dans Paramètres et dans les journaux.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   APP_VERSION,
   DISCORD_CDN_HOSTS,
@@ -23,11 +23,11 @@ import {
   type DiscordMessage,
   type DiscordWebhookClient,
 } from '@disbox/shared';
-import { decryptBackup, encryptBackup, exportKeyring } from './crypto/backup-format.ts';
+import { encryptBackup, exportKeyring } from './crypto/backup-format.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { schemaVersion } from './db.ts';
 import type { Logger } from './logger.ts';
-import { RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
+import { BACKUP_REQUIRED_SETTING, RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
 
 const MANIFEST_FORMAT = 'disbox-backup';
 const NAME_PREFIX = 'Disbox · ';
@@ -199,51 +199,6 @@ export async function downloadBackup(
   return { data, manifest, manifestId: id };
 }
 
-/** Vérifie une base restaurée (fichier) : intégrité SQLite et schéma pris en charge. */
-export function checkRestoredFile(path: string, maxSchema: number): number {
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    const integrity = db.prepare('PRAGMA integrity_check').all() as { integrity_check: string }[];
-    if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok') {
-      throw new Error('La base restaurée ne passe pas le contrôle d’intégrité SQLite.');
-    }
-    const version = schemaVersion(db);
-    if (version > maxSchema) {
-      throw new Error(`Sauvegarde créée par une version plus récente de Disbox (schéma ${version}) : mettez Disbox à jour.`);
-    }
-    if (version < 3) {
-      throw new Error(`Schéma ${version} inattendu pour une sauvegarde Disbox 3.`);
-    }
-    return version;
-  } finally {
-    db.close();
-  }
-}
-
-/**
- * Déchiffre une sauvegarde et la copie dans la base `targetPath` (API de sauvegarde de SQLite : écriture
- * transactionnelle, visible des connexions déjà ouvertes). Renvoie le schéma restauré.
- */
-export async function restoreInto(data: Buffer, secret: Buffer, targetPath: string, dataDir: string, maxSchema: number): Promise<number> {
-  const { database } = decryptBackup(data, secret);
-  const dir = join(dataDir, 'tmp');
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, `restauration-${stamp(new Date())}-${process.pid}.db`);
-  writeFileSync(path, database, { mode: 0o600 });
-  try {
-    const version = checkRestoredFile(path, maxSchema);
-    const source = new DatabaseSync(path, { readOnly: true });
-    try {
-      await sqliteBackup(source, targetPath);
-    } finally {
-      source.close();
-    }
-    return version;
-  } finally {
-    rmSync(path, { force: true });
-  }
-}
-
 export interface BackupServiceDeps {
   readonly db: DatabaseSync;
   readonly cipher: FieldCipher;
@@ -375,7 +330,8 @@ export class BackupService {
     const last = this.#deps.db
       .prepare("SELECT created_at, content_sha256 FROM backups WHERE drive_id = ? AND status = 'complete' ORDER BY id DESC LIMIT 1")
       .get(driveId) as { created_at: string; content_sha256: string } | undefined;
-    if (!last) {
+    // Une sauvegarde neuve est attendue depuis cette date (nouveau format, nouveau trousseau) : sans délai.
+    if (!last || last.created_at < this.#settings.get(BACKUP_REQUIRED_SETTING, '')) {
       return true;
     }
     const age = this.#now() - Date.parse(last.created_at);
