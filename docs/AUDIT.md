@@ -602,7 +602,7 @@ déverrouillé ; `connect-src` borne déjà les connexions de l'interface à Dis
 ### Vérifications
 
 - `npm run check` vert à chaque étape ; tests avec la vraie bibliothèque WebAuthn et un authentificateur logiciel, base de
-  référence créée par la 3.0.0, panne injectée à chaque écriture des migrations et de la rotation ;
+  référence créée par la 3.0.0, pannes injectées en plein travail dans les migrations et la rotation ;
 - répétition de la mise à jour depuis la 3.0.0, sans Docker, avec et sans réglages de proxy : mêmes données par l'API,
   redémarrage, mauvaise clé refusée, retour en arrière ;
 - navigateur intégré (Chromium), thèmes clair et sombre, largeur de téléphone.

@@ -66,15 +66,15 @@ describe('format de sauvegarde DBXB', () => {
   });
 
   it('n’accepte que les sauvegardes faites par une installation qui a la clé maîtresse', () => {
-    // Ce que l'en-tête d'une sauvegarde contient de public : clé publique et trousseau exporté.
     const { header } = readBackupHeader(sealed);
     const [row] = header.keyring;
-    const publicIdentity = {
+    // Identité sans le secret d'origine de cette installation.
+    const otherIdentity = {
       ...snapshot.identity,
       publicKey: importPublicKey(JSON.parse(row?.public_key ?? '') as SerializedKeyPair),
       originSecret: randomBytes(32),
     };
-    const other = encryptBackup(snapshot.bytes, meta, publicIdentity, header.keyring);
+    const other = encryptBackup(snapshot.bytes, meta, otherIdentity, header.keyring);
     assert.throws(() => decryptBackup(other, KEY), BackupFormatError);
     assert.ok(!sealed.includes(snapshot.identity.originSecret) && !JSON.stringify(header).includes(snapshot.identity.originSecret.toString('base64url')));
   });

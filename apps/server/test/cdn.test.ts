@@ -139,9 +139,10 @@ describe('requêtes vers le CDN', () => {
 
       attachment.url = url;
       redirect = true;
-      const started = Date.now();
+      const cdnRequests = (): number => fetched.filter((address) => address.startsWith('https://cdn.')).length;
+      const before = cdnRequests();
       await assert.rejects((await server.request(`${base}/files/${file.id}/download`)).arrayBuffer());
-      assert.ok(Date.now() - started < 400, 'sans nouvelle tentative');
+      assert.equal(cdnRequests() - before, 1, 'sans nouvelle tentative');
       assert.deepEqual(await reasons(), ['unexpected-host']);
       assert.deepEqual(fetched.filter((address) => !/^https:\/\/(discord\.com|cdn\.discordapp\.com)\//.test(address)), []);
     } finally {
