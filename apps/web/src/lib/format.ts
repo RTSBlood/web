@@ -80,6 +80,15 @@ export function countLabel(count: number, singular: string, plural: string): str
   return `${count.toLocaleString('fr-FR')} ${countFormat.select(count) === 'one' ? singular : plural}`;
 }
 
+const listFormat = new Intl.ListFormat('fr-FR', { type: 'conjunction' });
+
+/** Quelques noms dans une phrase : « a », « b », « c » et 2 autres. */
+export function listNames(names: readonly string[], shown = 3): string {
+  const quoted = names.slice(0, shown).map(quoteName);
+  const others = names.length - quoted.length;
+  return listFormat.format(others > 0 ? [...quoted, countLabel(others, 'autre', 'autres')] : quoted);
+}
+
 const relative = new Intl.RelativeTimeFormat('fr', { numeric: 'auto' });
 const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['year', 365 * 86_400_000],

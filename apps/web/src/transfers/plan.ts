@@ -94,9 +94,12 @@ export async function planUploads(api: Api, driveId: string, tree: DriveTree, fo
         parentId = known;
         continue;
       }
-      const name = safeName(path[depth - 1] ?? 'dossier');
+      const raw = normalizeName(path[depth - 1] ?? 'dossier');
+      const name = safeName(raw);
+      const directories = childrenOf(tree, parentId).filter((entry) => entry.type === 'directory' && !entry.unreadable);
+      // Un ancien dossier peut porter une marque invisible que `safeName` remplace dans les nouveaux noms.
       const existing =
-        childrenOf(tree, parentId).find((entry) => entry.type === 'directory' && entry.name === name)?.id ??
+        (directories.find((entry) => entry.name === name) ?? directories.find((entry) => entry.name === raw))?.id ??
         created.get(`${parentId}/${name}`);
       let id = existing;
       if (id === undefined) {

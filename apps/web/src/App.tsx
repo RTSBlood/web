@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { DriveSummary, ServerConfig } from '@disbox/shared';
-import { api, errorMessage, setSessionLostHandler } from './api.ts';
+import { ApiError, api, errorMessage, setSessionLostHandler } from './api.ts';
 import { IconSprite } from './components/Icon.tsx';
 import { NotificationsProvider } from './components/Notifications.tsx';
 import { Spinner } from './components/Spinner.tsx';
@@ -21,15 +21,18 @@ type Phase =
 
 /** État initial de l'application, lu auprès du serveur. */
 async function fetchPhase(): Promise<Phase> {
+  let passkeys = false;
   try {
-    const { authenticated, passkeys } = await api.session();
-    if (!authenticated) {
+    const session = await api.session();
+    ({ passkeys } = session);
+    if (!session.authenticated) {
       return { kind: 'login', passkeys };
     }
     const [config, drives] = await Promise.all([api.config(), api.drives()]);
     return { kind: 'ready', config, drives };
   } catch (error) {
-    return { kind: 'error', message: errorMessage(error) };
+    // Session fermée entre les deux lectures.
+    return error instanceof ApiError && error.code === 'UNAUTHENTICATED' ? { kind: 'login', passkeys } : { kind: 'error', message: errorMessage(error) };
   }
 }
 
@@ -57,11 +60,20 @@ export function App() {
     };
   }, [attempt]);
 
+  const signedIn = phase.kind === 'ready';
   useEffect(() => {
-    // Session perdue : on relit l'état du serveur (affiche la connexion, avec ou sans clé d'accès).
-    setSessionLostHandler(load);
+    if (!signedIn) {
+      return;
+    }
+    // Session perdue : les transferts s'arrêtent, puis on relit l'état du serveur (affiche la connexion, avec ou sans
+    // clé d'accès). Une seule fois : chaque requête encore en cours échoue à son tour.
+    setSessionLostHandler(() => {
+      setSessionLostHandler(undefined);
+      store.cancelAll();
+      load();
+    });
     return () => setSessionLostHandler(undefined);
-  }, [load]);
+  }, [signedIn, load, store]);
 
   useEffect(() => watchThemeFromOtherTabs(), []);
 
@@ -69,6 +81,14 @@ export function App() {
     writeLastDrive(id);
     replaceFolder(null);
     setDriveId(id);
+  }, []);
+
+  /** Relit la configuration (avertissements, clé en service) ; si la lecture échoue, celle qui est affichée reste. */
+  const refreshConfig = useCallback(() => {
+    api.config().then(
+      (config) => setPhase((current) => (current.kind === 'ready' ? { ...current, config } : current)),
+      () => undefined,
+    );
   }, []);
 
   const updateDrive = useCallback((drive: DriveSummary) => {
@@ -112,6 +132,7 @@ export function App() {
         }}
         onRestored={(drives) => {
           setPhase({ ...phase, drives });
+          refreshConfig();
           const [first] = drives;
           if (first) {
             selectDrive(first.id);
@@ -131,6 +152,7 @@ export function App() {
           config={phase.config}
           onSelectDrive={selectDrive}
           onDriveChanged={updateDrive}
+          onRefreshConfig={refreshConfig}
           onAddDrive={() => setAdding(true)}
           onRemoveDrive={async (id) => {
             await api.removeDrive(id);

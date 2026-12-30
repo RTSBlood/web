@@ -4,48 +4,53 @@ import {
   conditionalGetAvailable,
   credentialToJSON,
   parseRequestOptions,
+  promptError,
   signalUnknownCredential,
   webAuthnAvailable,
 } from '../lib/webauthn.ts';
 import { Icon, Logo } from '../components/Icon.tsx';
 import { useField } from '../components/TextField.tsx';
+import { showThenFocus } from '../lib/focus.ts';
+
+/** Un défi du serveur vaut cinq minutes : la suggestion dans le champ en demande un neuf avant. */
+const SUGGESTION_REFRESH_MS = 4 * 60_000;
+
+/** Clé d'accès choisie par l'utilisateur, à faire vérifier par le serveur. */
+interface ChosenPasskey {
+  readonly rpId: string;
+  readonly response: Record<string, unknown>;
+}
 
 /**
- * Connexion par passkey : demande d'options au serveur, invite du navigateur (ou suggestion dans le champ
- * avec `mediation: 'conditional'`), puis vérification. Renvoie `false` si l'utilisateur a annulé.
+ * Demande des options au serveur, puis une clé d'accès au navigateur : invite, ou suggestion dans le champ avec
+ * `mediation: 'conditional'`. `null` si l'utilisateur a renoncé.
  */
-async function signInWithPasskey(signal: AbortSignal, conditional: boolean): Promise<boolean> {
-  let options: Record<string, unknown>;
+async function askPasskey(signal: AbortSignal, conditional: boolean): Promise<ChosenPasskey | null> {
+  const options = await api.passkeyLoginOptions();
+  const rpId = String(options.rpId);
   try {
-    options = await api.passkeyLoginOptions();
+    const credential = await navigator.credentials.get({
+      publicKey: parseRequestOptions(options),
+      signal,
+      ...(conditional ? { mediation: 'conditional' as const } : {}),
+    });
+    return credential instanceof PublicKeyCredential ? { rpId, response: credentialToJSON(credential) } : null;
   } catch (error) {
-    // Suggestion que personne n'a demandée : plus de clé enregistrée (404) ou trop de chargements (429), rien à signaler.
-    if (conditional && error instanceof ApiError && (error.status === 404 || error.status === 429)) {
-      return false;
+    const problem = promptError(error, rpId);
+    if (problem) {
+      throw problem;
     }
-    throw error;
+    return null;
   }
-  const publicKey = parseRequestOptions(options);
-  let credential: Credential | null;
+}
+
+async function verifyPasskey({ rpId, response }: ChosenPasskey): Promise<void> {
   try {
-    credential = await navigator.credentials.get({ publicKey, signal, ...(conditional ? { mediation: 'conditional' as const } : {}) });
+    await api.passkeyLogin(response);
   } catch (error) {
-    if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'AbortError')) {
-      return false;
-    }
-    throw error;
-  }
-  if (!(credential instanceof PublicKeyCredential)) {
-    return false;
-  }
-  const encoded = credentialToJSON(credential);
-  try {
-    await api.passkeyLogin(encoded);
-    return true;
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 404 && typeof options.rpId === 'string') {
+    if (error instanceof ApiError && error.status === 404) {
       // Clé supprimée de Disbox : le gestionnaire de mots de passe peut l'oublier.
-      await signalUnknownCredential(options.rpId, String(encoded.id));
+      await signalUnknownCredential(rpId, String(response.id));
     }
     throw error;
   }
@@ -55,9 +60,10 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
   const [shown, setShown] = useState(false);
   const [pending, setPending] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
-  /** Change à chaque invite explicite annulée, pour réarmer la suggestion dans le champ. */
+  /** Change pour réarmer la suggestion dans le champ : défi bientôt périmé, invite terminée sans connexion. */
   const [suggestion, setSuggestion] = useState(0);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const passkeyButton = useRef<HTMLButtonElement>(null);
   const conditional = useRef<AbortController | null>(null);
   const password = useField('', (value) => (value === '' ? 'Saisissez le mot de passe.' : null), passwordRef);
   const canUsePasskey = passkeys && webAuthnAvailable();
@@ -68,20 +74,65 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
       return;
     }
     const controller = new AbortController();
+    const { signal } = controller;
     conditional.current = controller;
-    void conditionalGetAvailable().then((available) => {
-      if (available && !controller.signal.aborted) {
-        signInWithPasskey(controller.signal, true)
-          .then((ok) => {
-            if (ok) {
-              onLoggedIn();
-            }
-          })
-          .catch((error: unknown) => setPasskeyError(errorMessage(error)));
+    const rearm = (): void => setSuggestion((count) => count + 1);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const suggest = async (): Promise<void> => {
+      if (!(await conditionalGetAvailable()) || signal.aborted) {
+        return;
       }
-    });
-    return () => controller.abort();
+      timer = setTimeout(() => {
+        // Onglet en arrière-plan : rien à demander au serveur avant son retour.
+        if (document.visibilityState === 'visible') {
+          rearm();
+        } else {
+          document.addEventListener('visibilitychange', rearm, { once: true, signal });
+        }
+      }, SUGGESTION_REFRESH_MS);
+      // Personne n'a rien demandé : une suggestion impossible (aucune clé, autre adresse, serveur occupé) reste muette.
+      const chosen = await askPasskey(signal, true).catch(() => null);
+      if (!chosen) {
+        return;
+      }
+      try {
+        await verifyPasskey(chosen);
+        onLoggedIn();
+      } catch (error) {
+        setPasskeyError(errorMessage(error));
+        rearm();
+      }
+    };
+    void suggest();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [canUsePasskey, onLoggedIn, suggestion]);
+
+  const signInWithPasskey = async (): Promise<void> => {
+    // L'invite explicite remplace la suggestion en cours dans le champ.
+    conditional.current?.abort();
+    setPasskeyError(null);
+    setPending(true);
+    try {
+      const chosen = await askPasskey(new AbortController().signal, false);
+      if (chosen) {
+        await verifyPasskey(chosen);
+        onLoggedIn();
+        return;
+      }
+    } catch (error) {
+      setPasskeyError(errorMessage(error));
+    }
+    showThenFocus(
+      () => {
+        setPending(false);
+        setSuggestion((count) => count + 1);
+      },
+      () => passkeyButton.current,
+    );
+  };
 
   return (
     <main id="contenu" className="auth-page" tabIndex={-1}>
@@ -101,8 +152,7 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
               .login(password.value)
               .then(onLoggedIn)
               .catch((error: unknown) => {
-                password.setError(errorMessage(error));
-                passwordRef.current?.focus();
+                password.fail(errorMessage(error));
                 setPending(false);
               });
           }}
@@ -144,30 +194,7 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
         </form>
         {canUsePasskey && (
           <>
-            <button
-              type="button"
-              className="button wide"
-              disabled={pending}
-              onClick={() => {
-                // L'invite explicite remplace la suggestion en cours dans le champ.
-                conditional.current?.abort();
-                setPasskeyError(null);
-                setPending(true);
-                signInWithPasskey(new AbortController().signal, false)
-                  .then((ok) => {
-                    if (ok) {
-                      onLoggedIn();
-                    } else {
-                      setPending(false);
-                      setSuggestion((count) => count + 1);
-                    }
-                  })
-                  .catch((error: unknown) => {
-                    setPasskeyError(errorMessage(error));
-                    setPending(false);
-                  });
-              }}
-            >
+            <button ref={passkeyButton} type="button" className="button wide" disabled={pending} onClick={() => void signInWithPasskey()}>
               <Icon name="key" />
               <span>Se connecter avec une clé d’accès</span>
             </button>
@@ -178,7 +205,8 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
           </>
         )}
         <p className="auth-hint">
-          Le mot de passe est défini dans le fichier <code>.env</code> du serveur (<code>DISBOX_PASSWORD</code>).
+          Le mot de passe est celui de la configuration du serveur : <code>DISBOX_PASSWORD</code>, ou le fichier indiqué par{' '}
+          <code>DISBOX_PASSWORD_FILE</code>.
         </p>
       </div>
     </main>

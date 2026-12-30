@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { DriveSummary, MasterKeySource, ServerConfig } from '@disbox/shared';
 import { errorMessage } from '../api.ts';
 import { formatBytes, formatDate } from '../lib/format.ts';
@@ -46,13 +46,16 @@ interface SettingsDialogProps {
   readonly onPurgesResumed: () => void;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
+  /** Relit la configuration du serveur : elle a pu changer depuis l'ouverture de la page. */
+  readonly onRefreshConfig: () => void;
   /** Toutes les sessions viennent d'être fermées, celle-ci comprise. */
   readonly onSignedOut: () => void;
   readonly onClose: () => void;
 }
 
 export function SettingsDialog(props: SettingsDialogProps) {
-  const { drive, config } = props;
+  const { drive, config, onRefreshConfig } = props;
+  useEffect(onRefreshConfig, [onRefreshConfig]);
   const [concurrency, setConcurrency] = useState(readUploadConcurrency);
   const [folderMode, setFolderMode] = useState<FolderDownloadMode>(readFolderDownloadMode);
   const chooseFolderMode = (value: FolderDownloadMode): void => {
@@ -217,7 +220,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 props
                   .onRenameDrive(name.value.trim())
                   .then(() => setMessage('Nom du disque enregistré.'))
-                  .catch((error: unknown) => name.setError(errorMessage(error)));
+                  .catch((error: unknown) => name.fail(errorMessage(error)));
               }}
             >
               <TextField label="Nom du disque" name="drive-name" maxLength={100} autoComplete="off" error={name.error} inputRef={nameRef} {...name.props} />
@@ -311,7 +314,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
             }}
           />
 
-          <PasskeySettings onMessage={setMessage} />
+          <PasskeySettings onMessage={setMessage} onChanged={onRefreshConfig} />
 
           <SessionSettings onMessage={setMessage} onSignedOut={props.onSignedOut} />
 

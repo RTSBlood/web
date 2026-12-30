@@ -48,6 +48,8 @@ export function Modal({ title, onClose, children, lightDismiss = false, wide = f
         {title}
       </h1>
       {children(close)}
+      {/* Le reste de la page est inerte : les annonces d'un dialogue partent du dialogue. */}
+      <div className="visually-hidden" aria-live="polite" />
     </dialog>
   );
 }

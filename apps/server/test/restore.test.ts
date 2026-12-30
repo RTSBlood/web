@@ -195,6 +195,22 @@ describe('restauration d’une sauvegarde', () => {
     }
   });
 
+  it('dit ce qui manque sur Discord : le manifeste ou une partie de la sauvegarde', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const manifestId = publish(discord, makeBackup());
+    const { server, preview } = await emptyInstance(discord);
+    try {
+      assert.match(await errorOf(preview({ manifestId: '1999999999999999999' }), 404), /manifeste 1999999999999999999 est introuvable/);
+      const part = [...discord.messages.keys()].find((id) => id !== manifestId) ?? '';
+      discord.messages.delete(part);
+      assert.match(await errorOf(preview({ manifestId }), 502), /Partie 1 de la sauvegarde introuvable/);
+      discord.name = `Disbox · ${part}`;
+      assert.match(await errorOf(preview({}), 404), /notée dans le nom du webhook/);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuse l’ancien format et nomme la commande qui le lit', async () => {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
     const manifestId = publish(discord, oldFormatBackup());

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useState, type RefObject } from 'react';
 import type { TrashItem } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { categoryOf } from '../lib/files.ts';
+import { holdFocus } from '../lib/focus.ts';
 import { countLabel, displayName, formatBytes, formatDate, quoteName } from '../lib/format.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { FileName } from './FileName.tsx';
@@ -12,15 +13,19 @@ import { Spinner } from './Spinner.tsx';
 interface TrashViewProps {
   readonly driveId: string;
   readonly retentionDays: number;
+  /** Titre de la vue : il reçoit le focus quand la dernière ligne disparaît. */
+  readonly headingRef: RefObject<HTMLHeadingElement | null>;
   /** Appelé après une restauration ou une suppression (compteur, liste des fichiers). */
   readonly onChanged: () => void;
+  /** Nombre d'éléments lus, pour le compteur affiché en haut de la page. */
+  readonly onCount: (count: number) => void;
   readonly onBack: () => void;
 }
 
 type Pending = { readonly kind: 'purge'; readonly item: TrashItem } | { readonly kind: 'empty' } | null;
 
 /** Vue Corbeille : restaurer, supprimer définitivement, vider. */
-export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashViewProps) {
+export function TrashView({ driveId, retentionDays, headingRef, onChanged, onCount, onBack }: TrashViewProps) {
   const notify = useNotify();
   const captionId = useId();
   const [items, setItems] = useState<readonly TrashItem[] | null>(null);
@@ -30,38 +35,34 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   const [pending, setPending] = useState<Pending>(null);
   const [busy, setBusy] = useState<ReadonlySet<number>>(new Set());
 
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
+  /** Lit la corbeille ; renvoie de quoi l'afficher, pour que l'appelant choisisse quand. */
+  const read = useCallback(
+    async (signal?: AbortSignal): Promise<() => void> => {
       try {
         const listing = await api.trash(driveId, signal);
-        setItems(listing.items);
-        setSuspendedSince(listing.suspendedSince);
-        setError(null);
+        return () => {
+          setItems(listing.items);
+          setSuspendedSince(listing.suspendedSince);
+          setError(null);
+          onCount(listing.items.length);
+        };
       } catch (cause) {
-        if (!signal?.aborted) {
-          setError(errorMessage(cause));
-        }
+        return () => setError(errorMessage(cause));
       }
     },
-    [driveId],
+    [driveId, onCount],
   );
+  const load = useCallback(async () => (await read())(), [read]);
 
   useEffect(() => {
     const controller = new AbortController();
-    api.trash(driveId, controller.signal).then(
-      (listing) => {
-        setItems(listing.items);
-        setSuspendedSince(listing.suspendedSince);
-        setError(null);
-      },
-      (cause: unknown) => {
-        if (!controller.signal.aborted) {
-          setError(errorMessage(cause));
-        }
-      },
-    );
+    void read(controller.signal).then((show) => {
+      if (!controller.signal.aborted) {
+        show();
+      }
+    });
     return () => controller.abort();
-  }, [driveId]);
+  }, [read]);
 
   // Pendant une suppression définitive (faite par le serveur), la liste est relue régulièrement.
   const suspended = suspendedSince !== null;
@@ -77,20 +78,24 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   }, [purging, load, onChanged]);
 
   const withBusy = async (id: number, action: () => Promise<void>): Promise<void> => {
+    // La ligne et ses boutons vont disparaître : le focus passera à la ligne voisine.
+    const showKeepingFocus = holdFocus(() => headingRef.current);
     setBusy((current) => new Set(current).add(id));
     try {
       await action();
     } catch (cause) {
       notify(errorMessage(cause), 'error');
-    } finally {
+    }
+    const show = await read();
+    showKeepingFocus(() => {
+      show();
       setBusy((current) => {
         const next = new Set(current);
         next.delete(id);
         return next;
       });
-      await load();
-      onChanged();
-    }
+    });
+    onChanged();
   };
 
   const restore = (item: TrashItem): void => {
@@ -119,7 +124,9 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
   const retention =
     retentionDays > 0
       ? `Les éléments sont supprimés définitivement ${countLabel(retentionDays, 'jour', 'jours')} après leur mise à la corbeille.`
-      : 'Suppression définitive immédiate (DISBOX_TRASH_DAYS=0).';
+      : suspended
+        ? 'Aucune durée de conservation (DISBOX_TRASH_DAYS=0) : ces éléments seront supprimés dès la reprise des suppressions.'
+        : 'Suppression définitive immédiate (DISBOX_TRASH_DAYS=0).';
 
   return (
     <>
@@ -140,7 +147,7 @@ export function TrashView({ driveId, retentionDays, onChanged, onBack }: TrashVi
       {suspendedSince !== null && (
         <p className="notice trash-notice">
           Base restaurée le <time dateTime={suspendedSince}>{formatDate(suspendedSince)}</time> : les suppressions définitives sont
-          suspendues. Vérifiez vos fichiers, puis reprenez-les dans <strong>Paramètres → Sauvegardes</strong>.
+          suspendues. Vérifiez vos fichiers, puis reprenez les suppressions dans <strong>Paramètres → Sauvegardes</strong>.
         </p>
       )}
 

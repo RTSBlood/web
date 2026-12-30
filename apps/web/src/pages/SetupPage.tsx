@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { DiscordWebhookClient, isSnowflake, parseWebhookUrl, type DriveSummary, type RestoreSummary } from '@disbox/shared';
-import { api, errorMessage } from '../api.ts';
+import { ApiError, api, errorMessage } from '../api.ts';
 import { Logo } from '../components/Icon.tsx';
 import { useNotify } from '../components/Notifications.tsx';
 import { TextField, useField } from '../components/TextField.tsx';
+import { showThenFocus } from '../lib/focus.ts';
 import { countLabel, formatDate } from '../lib/format.ts';
 
 const DEFAULT_NAME = 'Mon Disbox';
@@ -60,7 +61,8 @@ function RestoreConfirmation({ summary, pending, onConfirm, onCancel }: RestoreC
             Reprendre aussi {summary.passkeys.length > 1 ? 'ses clés d’accès' : 'sa clé d’accès'} :{' '}
             {summary.passkeys.map((passkey) => `${passkey.name} (${formatDate(passkey.createdAt)})`).join(', ')}
             <span id={hintId} className="choice-hint">
-              Une clé d’accès permet de se connecter sans mot de passe : ne cochez cette case que si vous les reconnaissez toutes.
+              Une clé d’accès permet de se connecter sans mot de passe : ne cochez cette case que si vous{' '}
+              {summary.passkeys.length > 1 ? 'les reconnaissez toutes' : 'la reconnaissez'}.
             </span>
           </span>
         </label>
@@ -103,6 +105,31 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
     }
     summaryShown.current = summary !== null;
   }, [summary]);
+
+  /**
+   * Après un échec : la réponse a pu se perdre (proxy, réseau) alors que la base est restaurée. Si Disbox a
+   * maintenant des disques, on y entre ; sinon l'erreur s'affiche sous le champ concerné.
+   */
+  const explain = async (error: unknown): Promise<void> => {
+    const drives = await api.drives().catch(() => []);
+    if (drives.length > 0) {
+      notify(`Ce Disbox contient déjà ${countLabel(drives.length, 'disque', 'disques')} : les voici.`);
+      onRestored(drives);
+      return;
+    }
+    // Manifeste introuvable : c'est son identifiant qu'il faut corriger.
+    const missing = error instanceof ApiError && error.status === 404;
+    // Le formulaire revient d'abord : masqué, son champ ne pourrait pas recevoir le focus.
+    showThenFocus(
+      () => {
+        setStatus('');
+        setSummary(null);
+        setPending(false);
+      },
+      () => (missing ? manifestRef : urlRef).current,
+    );
+    (missing ? manifest : url).fail(errorMessage(error));
+  };
   return (
     <details className="restore">
       <summary>Restaurer une sauvegarde depuis Discord</summary>
@@ -124,18 +151,19 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
             api
               .restore({ webhookUrl: url.value.trim(), manifestId: summary.manifestId, sha256: summary.sha256, keepPasskeys })
               .then((drives) => {
+                if (drives.length === 0) {
+                  setSummary(null);
+                  setPending(false);
+                  setStatus('Base restaurée : elle ne contient aucun disque.');
+                  return;
+                }
                 notify(
                   `Base restaurée : ${countLabel(drives.length, 'disque', 'disques')}. Vérifiez vos fichiers, puis reprenez les suppressions définitives dans Paramètres → Sauvegardes.`,
                   'success',
                 );
                 onRestored(drives);
               })
-              .catch((error: unknown) => {
-                setStatus('');
-                setSummary(null);
-                url.setError(errorMessage(error));
-                setPending(false);
-              });
+              .catch(explain);
           }}
         />
       )}
@@ -162,14 +190,10 @@ function RestoreForm({ onRestored }: { onRestored: (drives: readonly DriveSummar
             .previewRestore(url.value.trim(), manifest.value.trim() || null)
             .then((found) => {
               setStatus('');
+              setPending(false);
               setSummary(found);
             })
-            .catch((error: unknown) => {
-              setStatus('');
-              url.setError(errorMessage(error));
-              urlRef.current?.focus();
-            })
-            .finally(() => setPending(false));
+            .catch(explain);
         }}
       >
         <TextField
@@ -284,8 +308,7 @@ export function SetupPage({ canCancel, onCreated, onCancel, onRestored }: SetupP
               .then(onCreated)
               .catch((error: unknown) => {
                 setStatus('');
-                url.setError(errorMessage(error));
-                urlRef.current?.focus();
+                url.fail(errorMessage(error));
                 setPending(false);
               });
           }}

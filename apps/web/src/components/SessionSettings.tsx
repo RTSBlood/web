@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SessionInfo } from '@disbox/shared';
-import { api, errorMessage } from '../api.ts';
+import { ApiError, api, errorMessage } from '../api.ts';
+import { showThenFocus } from '../lib/focus.ts';
 import { formatDate, formatRelative } from '../lib/format.ts';
+
+const HOUR_MS = 3_600_000;
+
+/** Le serveur note l'activité une fois par heure au plus : l'affichage n'est pas plus précis. */
+const lastActivity = (iso: string): string => (Date.now() - Date.parse(iso) < HOUR_MS ? 'dans la dernière heure' : formatRelative(iso));
 
 interface SessionSettingsProps {
   readonly onMessage: (message: string) => void;
@@ -15,10 +21,34 @@ export function SessionSettings({ onMessage, onSignedOut }: SessionSettingsProps
   const [error, setError] = useState<string | null>(null);
   const [confirmAll, setConfirmAll] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const closeAllButton = useRef<HTMLButtonElement>(null);
 
   const load = useCallback(async () => {
-    setSessions((await api.sessions()).sessions);
+    try {
+      setSessions((await api.sessions()).sessions);
+      setError(null);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    }
   }, []);
+
+  const close = async (session: SessionInfo): Promise<void> => {
+    try {
+      await api.closeSession(session.id);
+      onMessage(`${session.label} : appareil déconnecté.`);
+    } catch (cause) {
+      onMessage(errorMessage(cause));
+      if (!(cause instanceof ApiError && cause.status === 404)) {
+        return;
+      }
+    }
+    // La ligne disparaît, que la session ait été fermée ici ou ailleurs : le focus revient au titre de la rubrique.
+    showThenFocus(
+      () => setSessions((current) => current && current.filter((item) => item.id !== session.id)),
+      () => headingRef.current,
+    );
+    await load();
+  };
 
   useEffect(() => {
     let active = true;
@@ -58,29 +88,13 @@ export function SessionSettings({ onMessage, onSignedOut }: SessionSettingsProps
                     <>
                       {' '}
                       · dernière activité{' '}
-                      <time dateTime={session.lastUsedAt} title={formatDate(session.lastUsedAt)}>
-                        {formatRelative(session.lastUsedAt)}
-                      </time>
+                      <time dateTime={session.lastUsedAt}>{lastActivity(session.lastUsedAt)}</time>
                     </>
                   )}
                 </span>
               </div>
               {!session.current && (
-                <button
-                  type="button"
-                  className="button small"
-                  onClick={() => {
-                    api
-                      .closeSession(session.id)
-                      .then(async () => {
-                        onMessage(`${session.label} : appareil déconnecté.`);
-                        // Le bouton disparaît avec sa ligne : le focus revient au titre de la rubrique.
-                        headingRef.current?.focus();
-                        await load();
-                      })
-                      .catch((cause: unknown) => onMessage(errorMessage(cause)));
-                  }}
-                >
+                <button type="button" className="button small" onClick={() => void close(session)}>
                   Déconnecter
                   <span className="visually-hidden">
                     {' '}
@@ -99,7 +113,7 @@ export function SessionSettings({ onMessage, onSignedOut }: SessionSettingsProps
             envois pourront être repris.
           </p>
           <div className="settings-actions">
-            <button type="button" className="button" onClick={() => setConfirmAll(false)} autoFocus>
+            <button type="button" className="button" onClick={() => showThenFocus(() => setConfirmAll(false), () => closeAllButton.current)} autoFocus>
               Annuler
             </button>
             <button
@@ -118,7 +132,7 @@ export function SessionSettings({ onMessage, onSignedOut }: SessionSettingsProps
           </div>
         </>
       ) : (
-        <button type="button" className="button danger-outline" onClick={() => setConfirmAll(true)}>
+        <button ref={closeAllButton} type="button" className="button danger-outline" onClick={() => setConfirmAll(true)}>
           Déconnecter tous les appareils…
         </button>
       )}

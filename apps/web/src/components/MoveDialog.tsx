@@ -11,12 +11,14 @@ const INDENT = String.fromCodePoint(0x2003);
 interface MoveDialogProps {
   readonly tree: DriveTree;
   readonly moving: readonly FileEntry[];
+  /** Éléments illisibles de la sélection, qui ne peuvent pas être déplacés. */
+  readonly unreadable: number;
   readonly onSubmit: (targetId: number | null) => Promise<void>;
   readonly onClose: () => void;
 }
 
 /** Les éléments déplacés et leurs sous-dossiers ne sont pas proposés comme destination. */
-export function MoveDialog({ tree, moving, onSubmit, onClose }: MoveDialogProps) {
+export function MoveDialog({ tree, moving, unreadable, onSubmit, onClose }: MoveDialogProps) {
   const selectId = useId();
   const errorId = useId();
   const options = folderOptions(tree, moving.map((entry) => entry.id));
@@ -61,6 +63,13 @@ export function MoveDialog({ tree, moving, onSubmit, onClose }: MoveDialogProps)
                 ))}
               </select>
             </div>
+            {unreadable > 0 && (
+              <p>
+                {unreadable === 1
+                  ? 'Un élément illisible reste à sa place : il ne peut pas être déplacé.'
+                  : `${unreadable} éléments illisibles restent à leur place : ils ne peuvent pas être déplacés.`}
+              </p>
+            )}
             <p id={errorId} className="field-error" role="alert" hidden={!error}>
               {error}
             </p>

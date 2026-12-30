@@ -67,10 +67,7 @@ export function NameDialog({ title, label, submitLabel, initialName, siblings, s
             setPending(true);
             onSubmit(name)
               .then(close)
-              .catch((error: unknown) => {
-                field.setError(errorMessage(error));
-                inputRef.current?.focus();
-              })
+              .catch((error: unknown) => field.fail(errorMessage(error)))
               .finally(() => setPending(false));
           }}
         >

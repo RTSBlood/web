@@ -74,6 +74,26 @@ export function parseRequestOptions(json: Json): PublicKeyCredentialRequestOptio
   };
 }
 
+/** Échec de l'invite du navigateur, prêt à être affiché ; `null` si l'utilisateur a renoncé. */
+export function promptError(error: unknown, rpId: string): Error | null {
+  const name = error instanceof DOMException ? error.name : '';
+  switch (name) {
+    case 'NotAllowedError':
+    case 'AbortError':
+      return null;
+    case 'SecurityError':
+      return new Error(`Les clés d’accès de ce Disbox ne fonctionnent qu’à son adresse publique (${rpId}) : ouvrez-le à cette adresse.`, { cause: error });
+    case 'InvalidStateError':
+      return new Error('Cette clé d’accès est déjà enregistrée sur Disbox.', { cause: error });
+    case 'ConstraintError':
+      return new Error('Cet appareil ne peut pas vérifier votre identité (code, empreinte ou visage) : réglez un code sur la clé ou prenez-en une autre.', {
+        cause: error,
+      });
+    default:
+      return error instanceof Error ? error : new Error('Le navigateur a refusé la clé d’accès.', { cause: error });
+  }
+}
+
 /** Encode la réponse du navigateur pour le serveur (format JSON de WebAuthn niveau 3). */
 export function credentialToJSON(credential: PublicKeyCredential): Json {
   const withJson = credential as unknown as { toJSON?: () => Json };

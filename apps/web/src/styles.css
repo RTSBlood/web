@@ -1417,9 +1417,21 @@
     overflow-wrap: anywhere;
   }
 
+  /* Vides, ces zones d'annonce ne prennent pas de place ; masquées, un lecteur d'écran ne lirait pas leur premier message. */
   .settings-status:empty,
   .setup-status:empty {
-    display: none;
+    position: absolute;
+  }
+
+  /* Le résultat d'une action reste visible, quelle que soit la rubrique affichée. */
+  .settings-status:not(:empty) {
+    position: sticky;
+    inset-block-end: 0;
+    z-index: 1;
+    margin-inline: -1.25rem;
+    padding: 0.6rem 1.25rem;
+    border-block-start: 1px solid var(--border);
+    background: var(--surface-1);
   }
 
   /* Panneau de notifications (popover manuel, hors couche supérieure si non pris en charge) */

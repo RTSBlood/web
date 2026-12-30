@@ -60,7 +60,7 @@ export function BackupSettings({ drive, onBackupEnabledChange, onPurgesResumed, 
     overview === null
       ? ''
       : overview.intervalHours > 0
-        ? `La base (chiffrée) est sauvegardée automatiquement sur Discord toutes les ${overview.intervalHours} h si elle a changé. Restent pour chaque disque : toutes les sauvegardes du dernier jour, et la plus récente de chacune des ${overview.keep} dernières périodes de ${overview.intervalHours} h.`
+        ? `La base (chiffrée) est sauvegardée automatiquement sur Discord toutes les ${overview.intervalHours} h si elle a changé. Restent pour chaque disque : toutes les sauvegardes du dernier jour, et la plus récente de chacune des ${overview.keep} dernières périodes de ${overview.intervalHours} h qui en ont une.`
         : 'Sauvegardes automatiques désactivées (DISBOX_BACKUP_INTERVAL_HOURS=0) ; « Sauvegarder maintenant » reste possible.';
 
   return (
@@ -72,8 +72,9 @@ export function BackupSettings({ drive, onBackupEnabledChange, onPurgesResumed, 
         <div className="notice">
           <p>
             Base restaurée le <time dateTime={overview.purgeSuspendedSince}>{formatDate(overview.purgeSuspendedSince)}</time>. Depuis,
-            rien n’est supprimé sur Discord : ni la corbeille, ni les anciennes sauvegardes. Vérifiez vos fichiers avant de reprendre
-            les suppressions.
+            rien n’est supprimé sur Discord : ni la corbeille, ni les anciennes sauvegardes. Avant de reprendre les suppressions,
+            vérifiez vos fichiers et sortez de la corbeille ceux que vous gardez : ce qui a dépassé sa durée de conservation sera
+            supprimé aussitôt.
           </p>
           <button
             type="button"

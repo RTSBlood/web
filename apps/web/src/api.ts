@@ -104,7 +104,13 @@ export const api = {
 
   /** Arborescence (hors corbeille) et nombre d'éléments dans la corbeille. */
   files: (driveId: string, signal?: AbortSignal) =>
-    request<{ files: FileEntry[]; trashCount: number; damaged: number[] }>('GET', `${drivePath(driveId)}/files`, undefined, signal),
+    request<{
+      files: FileEntry[];
+      trashCount: number;
+      damaged: number[];
+      /** Base restaurée : rien n'est supprimé définitivement avant l'accord de l'utilisateur. */
+      purgeSuspended: boolean;
+    }>('GET', `${drivePath(driveId)}/files`, undefined, signal),
   file: async (driveId: string, id: number) => (await request<{ file: FileDetail }>('GET', filePath(driveId, id))).file,
   createFile: async (driveId: string, body: CreateFileBody) =>
     (await request<{ file: FileEntry }>('POST', `${drivePath(driveId)}/files`, body)).file,
@@ -141,9 +147,12 @@ export const api = {
     (await request<{ summary: RestoreSummary }>('POST', '/restore/preview', { webhookUrl, ...(manifestId ? { manifestId } : {}) })).summary,
   /** Restaure, sur une installation vide, la sauvegarde dont le résumé a été confirmé. */
   restore: async (body: RestoreBody) => (await request<{ drives: DriveSummary[] }>('POST', '/restore', body)).drives,
-  /** Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes). */
+  /**
+   * Prépare une archive ZIP ; `url` se télécharge ensuite par le navigateur (valable 10 minutes).
+   * `omitted` : fichiers illisibles, absents de l'archive.
+   */
   createArchive: (driveId: string, ids: readonly number[]) =>
-    request<{ name: string; url: string }>('POST', `${drivePath(driveId)}/archives`, { ids }),
+    request<{ name: string; url: string; omitted: string[] }>('POST', `${drivePath(driveId)}/archives`, { ids }),
 };
 
 export type Api = typeof api;

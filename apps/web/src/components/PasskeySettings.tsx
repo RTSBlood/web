@@ -1,22 +1,41 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { PasskeyOverview } from '@disbox/shared';
 import { ApiError, api, errorMessage } from '../api.ts';
+import { showThenFocus } from '../lib/focus.ts';
 import { formatDate } from '../lib/format.ts';
-import { credentialToJSON, parseCreationOptions, signalAcceptedCredentials, signalUnknownCredential, webAuthnAvailable } from '../lib/webauthn.ts';
+import {
+  credentialToJSON,
+  parseCreationOptions,
+  promptError,
+  signalAcceptedCredentials,
+  signalUnknownCredential,
+  webAuthnAvailable,
+} from '../lib/webauthn.ts';
 import { TextField, useField } from './TextField.tsx';
 
 /**
  * Les gestionnaires de mots de passe oublient les clés supprimées d'ici (API Signal, si elle existe). Rien
- * n'est transmis tant qu'une ligne est abîmée : ils oublieraient une clé qui est peut-être la bonne.
+ * n'est transmis tant qu'une ligne est abîmée, ni pour une liste vide (base restaurée sans ses clés) : ils
+ * oublieraient une clé qui est peut-être encore bonne.
  */
 async function syncPasswordManager({ rpID, userId, passkeys }: PasskeyOverview): Promise<void> {
-  if (rpID !== null && passkeys.every((passkey) => !passkey.unreadable)) {
+  if (rpID !== null && passkeys.length > 0 && passkeys.every((passkey) => !passkey.unreadable)) {
     await signalAcceptedCredentials(rpID, userId, passkeys.map((passkey) => passkey.id));
   }
 }
 
+interface PasskeySettingsProps {
+  readonly onMessage: (message: string) => void;
+  /** La liste a changé : un avertissement de la configuration peut ne plus valoir. */
+  readonly onChanged: () => void;
+}
+
+/** Boutons d'une ligne, retrouvés quand son formulaire se referme. */
+const renameButtonId = (id: string): string => `cle-renommer-${id}`;
+const removeButtonId = (id: string): string => `cle-supprimer-${id}`;
+
 /** Paramètres → Clés d'accès : liste, ajout et suppression (mot de passe redemandé), renommage. */
-export function PasskeySettings({ onMessage }: { onMessage: (message: string) => void }) {
+export function PasskeySettings({ onMessage, onChanged }: PasskeySettingsProps) {
   const [overview, setOverview] = useState<PasskeyOverview | null>(null);
   const list = overview?.passkeys ?? null;
   const supported = webAuthnAvailable();
@@ -30,6 +49,7 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
   const renameRef = useRef<HTMLInputElement>(null);
   const removalRef = useRef<HTMLInputElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
   const hintId = useId();
   const removalHintId = useId();
   const name = useField('', (value) => (value.trim() === '' ? 'Donnez un nom à cette clé (ex. : Téléphone).' : value.trim().length > 60 ? '60 caractères au plus.' : null), nameRef);
@@ -37,11 +57,30 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
   const removal = useField('', (value) => (value === '' ? 'Confirmez le mot de passe de Disbox.' : null), removalRef);
   const rename = useField('', (value) => (value.trim() === '' || value.trim().length > 60 ? 'Entre 1 et 60 caractères.' : null), renameRef);
 
+  /** Relit la liste ; un échec s'affiche en bas des paramètres, le formulaire étant refermé. */
   const load = useCallback(async () => {
-    const result = await api.passkeys();
-    setOverview(result);
-    await syncPasswordManager(result);
-  }, []);
+    try {
+      const result = await api.passkeys();
+      setOverview(result);
+      await syncPasswordManager(result);
+    } catch (error) {
+      onMessage(`La liste des clés d’accès n’a pas pu être relue : ${errorMessage(error)}`);
+    }
+  }, [onMessage]);
+
+  /** Retire une clé supprimée, ici ou depuis un autre appareil : le focus revient au titre de la rubrique. */
+  const dropRow = async (id: string): Promise<void> => {
+    showThenFocus(
+      () => {
+        setEditing(null);
+        setConfirmDelete(null);
+        setOverview((current) => current && { ...current, passkeys: current.passkeys.filter((passkey) => passkey.id !== id) });
+      },
+      () => headingRef.current,
+    );
+    await load();
+    onChanged();
+  };
 
   useEffect(() => {
     let active = true;
@@ -61,23 +100,16 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
 
   const register = async (): Promise<void> => {
     const options = await api.passkeyRegistrationOptions(password.value);
-    const publicKey = parseCreationOptions(options);
+    const rpId = String((options.rp as { id?: string } | undefined)?.id);
     let credential: Credential | null;
     try {
-      credential = await navigator.credentials.create({ publicKey });
+      credential = await navigator.credentials.create({ publicKey: parseCreationOptions(options) });
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'InvalidStateError') {
-        throw new Error('Cette clé d’accès est déjà enregistrée sur Disbox.', { cause: error });
+      const problem = promptError(error, rpId);
+      if (problem) {
+        throw problem;
       }
-      if (error instanceof DOMException && error.name === 'ConstraintError') {
-        throw new Error('Cet appareil ne peut pas vérifier votre identité (code, empreinte ou visage) : réglez un code sur la clé ou prenez-en une autre.', {
-          cause: error,
-        });
-      }
-      if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'AbortError')) {
-        return;
-      }
-      throw error;
+      return;
     }
     if (!(credential instanceof PublicKeyCredential)) {
       return;
@@ -87,14 +119,11 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
       await api.registerPasskey(name.value.trim(), encoded);
     } catch (error) {
       // Enregistrement refusé : le gestionnaire ne doit pas garder une clé inutilisable.
-      const rp = (options.rp as { id?: string } | undefined)?.id;
-      if (rp) {
-        await signalUnknownCredential(rp, String(encoded.id));
-      }
+      await signalUnknownCredential(rpId, String(encoded.id));
       throw error;
     }
     onMessage(`Clé d’accès « ${name.value.trim()} » ajoutée.`);
-    setAdding(false);
+    showThenFocus(() => setAdding(false), () => addButton.current);
     await load();
   };
 
@@ -152,17 +181,37 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                     api
                       .renamePasskey(passkey.id, rename.value.trim())
                       .then(async () => {
-                        setEditing(null);
+                        showThenFocus(() => setEditing(null), () => document.getElementById(renameButtonId(passkey.id)));
                         await load();
                       })
-                      .catch((error: unknown) => rename.setError(errorMessage(error)));
+                      .catch(async (error: unknown) => {
+                        if (error instanceof ApiError && error.status === 404) {
+                          onMessage(errorMessage(error));
+                          await dropRow(passkey.id);
+                        } else {
+                          rename.fail(errorMessage(error));
+                        }
+                      });
                   }}
                 >
-                  <TextField label="Nouveau nom" name="passkey-rename" maxLength={60} autoComplete="off" error={rename.error} inputRef={renameRef} {...rename.props} />
+                  <TextField
+                    label="Nouveau nom"
+                    name="passkey-rename"
+                    maxLength={60}
+                    autoComplete="off"
+                    autoFocus
+                    error={rename.error}
+                    inputRef={renameRef}
+                    {...rename.props}
+                  />
                   <button type="submit" className="button">
                     Enregistrer
                   </button>
-                  <button type="button" className="button ghost" onClick={() => setEditing(null)}>
+                  <button
+                    type="button"
+                    className="button ghost"
+                    onClick={() => showThenFocus(() => setEditing(null), () => document.getElementById(renameButtonId(passkey.id)))}
+                  >
                     Annuler
                   </button>
                 </form>
@@ -181,14 +230,18 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                       .deletePasskey(passkey.id, removal.value)
                       .then(async () => {
                         onMessage(`Clé d’accès « ${passkey.name} » supprimée.`);
-                        setConfirmDelete(null);
-                        // Le formulaire disparaît avec sa ligne : le focus revient au titre de la rubrique.
-                        headingRef.current?.focus();
-                        await load();
+                        await dropRow(passkey.id);
+                        if (overview?.rpID) {
+                          await signalUnknownCredential(overview.rpID, passkey.id);
+                        }
                       })
-                      .catch((error: unknown) => {
-                        removal.setError(errorMessage(error));
-                        removalRef.current?.focus();
+                      .catch(async (error: unknown) => {
+                        if (error instanceof ApiError && error.status === 404) {
+                          onMessage(errorMessage(error));
+                          await dropRow(passkey.id);
+                        } else {
+                          removal.fail(errorMessage(error));
+                        }
                       })
                       .finally(() => setPending(false));
                   }}
@@ -207,7 +260,11 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                     {...removal.props}
                   />
                   <div className="settings-actions">
-                    <button type="button" className="button" onClick={() => setConfirmDelete(null)}>
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => showThenFocus(() => setConfirmDelete(null), () => document.getElementById(removeButtonId(passkey.id)))}
+                    >
                       Garder
                     </button>
                     <button type="submit" className="button danger" disabled={pending}>
@@ -224,7 +281,7 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                         'Ligne abîmée, ou non enregistrée par ce Disbox : elle ne permet pas de se connecter. Supprimez-la.'
                       ) : (
                         <>
-                          {passkey.backedUp ? 'Synchronisée par votre gestionnaire' : 'Liée à cet appareil'} · ajoutée le{' '}
+                          {passkey.backedUp ? 'Synchronisée par votre gestionnaire' : 'Liée à un seul appareil'} · ajoutée le{' '}
                           {formatDate(passkey.createdAt)}
                           {passkey.lastUsedAt ? ` · dernière utilisation le ${formatDate(passkey.lastUsedAt)}` : ' · jamais utilisée'}
                         </>
@@ -234,11 +291,11 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                   <div className="settings-actions">
                     {!passkey.unreadable && (
                       <button
+                        id={renameButtonId(passkey.id)}
                         type="button"
                         className="button small"
                         onClick={() => {
-                          rename.setValue(passkey.name);
-                          rename.setError(null);
+                          rename.reset(passkey.name);
                           setEditing(passkey.id);
                         }}
                       >
@@ -246,11 +303,11 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
                       </button>
                     )}
                     <button
+                      id={removeButtonId(passkey.id)}
                       type="button"
                       className="button small danger-outline"
                       onClick={() => {
-                        removal.setValue('');
-                        removal.setError(null);
+                        removal.reset('');
                         setConfirmDelete(passkey.id);
                       }}
                     >
@@ -279,8 +336,7 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
               register()
                 .catch((error: unknown) => {
                   if (error instanceof ApiError && error.code === 'BAD_CREDENTIALS') {
-                    password.setError(error.message);
-                    passwordRef.current?.focus();
+                    password.fail(error.message);
                   } else {
                     onMessage(errorMessage(error));
                   }
@@ -291,7 +347,17 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
             <p id={hintId} className="choice-hint">
               Opération sensible : le mot de passe de Disbox est redemandé.
             </p>
-            <TextField label="Nom de la clé" name="passkey-name" maxLength={60} autoComplete="off" placeholder="Téléphone" error={name.error} inputRef={nameRef} {...name.props} />
+            <TextField
+              label="Nom de la clé"
+              name="passkey-name"
+              maxLength={60}
+              autoComplete="off"
+              autoFocus
+              placeholder="Téléphone"
+              error={name.error}
+              inputRef={nameRef}
+              {...name.props}
+            />
             <TextField
               label="Mot de passe de Disbox"
               name="passkey-password"
@@ -302,7 +368,7 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
               {...password.props}
             />
             <div className="settings-actions">
-              <button type="button" className="button ghost" onClick={() => setAdding(false)}>
+              <button type="button" className="button ghost" onClick={() => showThenFocus(() => setAdding(false), () => addButton.current)}>
                 Annuler
               </button>
               <button type="submit" className="button primary" disabled={pending}>
@@ -312,13 +378,12 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
           </form>
         ) : (
           <button
+            ref={addButton}
             type="button"
             className="button"
             onClick={() => {
-              name.setValue('');
-              name.setError(null);
-              password.setValue('');
-              password.setError(null);
+              name.reset('');
+              password.reset('');
               setAdding(true);
             }}
           >

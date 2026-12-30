@@ -29,6 +29,7 @@ import { fetchFromCdn, isCdnUrl } from './cdn.ts';
 import { encryptBackup, exportKeyring } from './crypto/backup-format.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { schemaVersion } from './db.ts';
+import { HttpError } from './errors.ts';
 import type { Logger } from './logger.ts';
 import { prepareRestore } from './restore.ts';
 import { BACKUP_REQUIRED_SETTING, PURGE_SUSPENDED_SETTING, RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
@@ -198,6 +199,8 @@ async function downloadAttachment(
 
 const totalSize = (manifest: BackupManifest): number => manifest.parts.reduce((total, part) => total + part.s, 0);
 
+const isMissingMessage = (error: unknown): boolean => error instanceof DiscordError && error.kind === 'unknown-message';
+
 /** Lit un manifeste : contenu du message, ou pièce jointe s'il était trop long pour un message. */
 async function readManifest(client: DiscordWebhookClient, fetchImpl: typeof fetch, id: string, signal?: AbortSignal): Promise<BackupManifest> {
   const message = await client.getMessage(id, signal);
@@ -238,11 +241,25 @@ export async function downloadBackup(
       );
     }
   }
-  const manifest = await readManifest(client, fetchImpl, id, signal);
+  const manifest = await readManifest(client, fetchImpl, id, signal).catch((error: unknown) => {
+    if (!isMissingMessage(error)) {
+      throw error;
+    }
+    throw new HttpError(
+      'NOT_FOUND',
+      manifestId
+        ? `Le manifeste ${id} est introuvable sur ce webhook : vérifiez son identifiant, ou n’en donnez pas pour prendre la dernière sauvegarde.`
+        : `La sauvegarde notée dans le nom du webhook (${id}) est introuvable : indiquez le manifeste d’une autre (journaux du serveur).`,
+      { cause: error },
+    );
+  });
   const data = Buffer.allocUnsafe(totalSize(manifest));
   let offset = 0;
   for (const [index, part] of manifest.parts.entries()) {
-    const bytes = await downloadAttachment(await client.getMessage(part.m, signal), fetchImpl, { min: part.s, max: part.s }, signal);
+    const message = await client.getMessage(part.m, signal).catch((error: unknown) => {
+      throw isMissingMessage(error) ? new Error(`Partie ${index + 1} de la sauvegarde introuvable sur Discord.`, { cause: error }) : error;
+    });
+    const bytes = await downloadAttachment(message, fetchImpl, { min: part.s, max: part.s }, signal);
     if (!bytes || sha256(bytes) !== part.h) {
       throw new Error(`Partie ${index + 1} de la sauvegarde altérée ou incomplète.`);
     }
