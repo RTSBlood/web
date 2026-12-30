@@ -3,9 +3,11 @@ import { createPrivateKey } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { after, describe, it } from 'node:test';
 import type { Request } from 'express';
-import type { ServerConfig } from '@disbox/shared';
+import type { PasskeyOverview, ServerConfig } from '@disbox/shared';
 import type { Config } from '../src/config.ts';
+import { isSealedField } from '../src/crypto/envelope.ts';
 import { openDatabase, type Store } from '../src/db.ts';
+import { silentLogger } from '../src/logger.ts';
 import { PasskeyService } from '../src/passkeys.ts';
 import { Site } from '../src/site.ts';
 import { ENCRYPTED_FIXTURE, encryptedFixtureFile } from './encrypted-fixture.ts';
@@ -219,11 +221,13 @@ describe('passkeys', () => {
 
   it('garde un nombre borné de défis et oublie ceux qui ont expiré', async () => {
     let clock = Date.parse('2026-12-01T00:00:00Z');
-    const { db } = memoryStore();
+    const { db, cipher } = memoryStore();
     try {
-      db.exec("INSERT INTO passkeys (id, public_key, name, created_at) VALUES ('cle', 'x', 'Clé', '2026-12-01T00:00:00.000Z')");
+      db.prepare("INSERT INTO passkeys (id, public_key, name, created_at) VALUES ('cle', ?, 'Clé', '2026-12-01T00:00:00.000Z')").run(
+        cipher.encrypt('passkeys', 'public_key', 'cle', 'x'),
+      );
       const site = new Site({ publicOrigin: 'https://disbox.exemple.fr', trustProxy: 1 });
-      const service = new PasskeyService({ db, site, now: () => clock });
+      const service = new PasskeyService({ db, cipher, site, now: () => clock });
       const request = { headers: {} } as unknown as Request;
       for (let count = 0; count < 1_200; count += 1) {
         await service.authenticationOptions(request, 'navigateur');
@@ -280,6 +284,68 @@ describe('passkeys', () => {
       } finally {
         await server.close();
       }
+    }
+  });
+
+  it('ignore une clé d’accès que ce Disbox n’a pas scellée, et la signale', async () => {
+    const logged: string[] = [];
+    const logger = { ...silentLogger, warn: (message: string) => void logged.push(message) };
+    const store = memoryStore();
+    const [kept, unsealed, moved] = [new SoftwareAuthenticator(), new SoftwareAuthenticator(), new SoftwareAuthenticator()];
+    const insert = store.db.prepare("INSERT INTO passkeys (id, public_key, name, created_at) VALUES (?, ?, ?, '2026-12-01T00:00:00.000Z')");
+    insert.run(kept.id, store.cipher.encrypt('passkeys', 'public_key', kept.id, kept.cosePublicKey), 'Téléphone');
+    insert.run(unsealed.id, unsealed.cosePublicKey, 'Sans sceau');
+    insert.run(moved.id, store.cipher.encrypt('passkeys', 'public_key', kept.id, moved.cosePublicKey), 'Sceau d’une autre ligne');
+    const server = await startServer({ store, logger });
+    try {
+      const identity = localIdentity(server);
+      assert.equal((await signIn(new TestBrowser(server), kept, identity)).status, 204);
+      for (const key of [unsealed, moved]) {
+        assert.equal((await signIn(new TestBrowser(server), key, identity)).status, 401);
+      }
+      const owner = new TestBrowser(server);
+      await owner.login();
+      const { passkeys } = await json<PasskeyOverview>(await owner.request('/api/passkeys'));
+      assert.deepEqual(
+        passkeys.map(({ id, unreadable }) => [id, unreadable]).sort(),
+        [
+          [kept.id, false],
+          [unsealed.id, true],
+          [moved.id, true],
+        ].sort(),
+      );
+      assert.ok(logged.some((line) => /^2 clés d’accès ignorées/.test(line)));
+      const { warnings } = await json<ServerConfig>(await owner.request('/api/config'));
+      assert.ok(warnings.some((warning) => /^2 clés d’accès ignorées/.test(warning)));
+
+      // Il ne reste que des lignes ignorées : la connexion par clé d'accès n'est plus proposée.
+      const remove = (key: SoftwareAuthenticator): Promise<Response> => owner.request(`/api/passkeys/${key.id}`, { method: 'DELETE', json: { password: PASSWORD } });
+      assert.equal((await remove(kept)).status, 204);
+      assert.equal((await json<{ passkeys: boolean }>(await owner.request('/api/session'))).passkeys, false);
+      assert.equal((await remove(unsealed)).status, 204, 'une ligne ignorée se supprime');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('invite à relire les clés d’accès après la mise à jour, une seule fois', async () => {
+    const { path } = encryptedFixtureFile(dirs);
+    const { server, owner } = await setup({ store: openDatabase(path, { keys: testKeys() }) });
+    try {
+      const review = async (): Promise<boolean> => (await json<PasskeyOverview>(await owner.request('/api/passkeys'))).reviewNeeded;
+      const row = server.db.prepare('SELECT public_key FROM passkeys').get() as { public_key: string };
+      assert.ok(isSealedField(row.public_key), 'clé scellée par la migration');
+      assert.equal(await review(), true);
+      assert.equal((await owner.request('/api/passkeys/reviewed', { method: 'POST' })).status, 204);
+      assert.equal(await review(), false);
+    } finally {
+      await server.close();
+    }
+    const fresh = await setup();
+    try {
+      assert.equal((await json<PasskeyOverview>(await fresh.owner.request('/api/passkeys'))).reviewNeeded, false, 'installation neuve');
+    } finally {
+      await fresh.server.close();
     }
   });
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { driveIdFor, legacyWebhookUrl, parseWebhookUrl, type DriveSummary, type Webhook } from '@disbox/shared';
 import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
@@ -15,6 +16,12 @@ interface DriveRow {
   readonly backup_enabled: number;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+/** L'identifiant d'un disque est le SHA-256 de l'URL de son webhook : un autre webhook n'est pas le sien. */
+export function isWebhookOf(driveId: string, webhookUrl: string): boolean {
+  const webhook = parseWebhookUrl(webhookUrl);
+  return webhook !== null && createHash('sha256').update(webhook.url).digest('hex') === driveId;
 }
 
 /** `name` et `webhook_url` sont chiffrés en base ; cette fonction reçoit une ligne déchiffrée. */
@@ -135,8 +142,9 @@ export class DrivesRepo {
   }
 
   #decode(row: DriveRow): DriveRow {
+    let decoded: DriveRow;
     try {
-      return {
+      decoded = {
         ...row,
         name: this.#cipher.decrypt('drives', 'name', row.id, row.name),
         webhook_url: this.#cipher.decrypt('drives', 'webhook_url', row.id, row.webhook_url),
@@ -149,6 +157,10 @@ export class DrivesRepo {
       }
       throw error;
     }
+    if (!isWebhookOf(row.id, decoded.webhook_url)) {
+      throw new HttpError('CONFLICT', 'Le webhook enregistré n’est pas celui de ce disque : retirez le disque, puis ajoutez-le à nouveau avec son webhook.');
+    }
+    return decoded;
   }
 
   #row(id: string): DriveRow {

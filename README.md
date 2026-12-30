@@ -192,6 +192,12 @@ fichiers chiffrés sont **irrécupérables**. Perdre la base **et** toutes ses s
 **Où la mettre.** Dans `.env` (`DISBOX_MASTER_KEY`) ou dans un secret Docker (`DISBOX_MASTER_KEY_FILE`), hors
 du dossier de données, avec une copie dans un gestionnaire de mots de passe.
 
+**Base authentifiée.** Disbox n'utilise que ce qu'il a lui-même écrit : le trousseau, les valeurs chiffrées, les
+sessions et les clés d'accès portent chacun une preuve que seule la clé maîtresse permet de produire. S'il trouve dans la
+base des valeurs non chiffrées (écrites par une ancienne version ou un autre outil), il les signale au démarrage
+sans les lire. `npm run db:repair -w @disbox/server` les montre ; ajoutez `-- --confirm` pour les chiffrer, après une copie
+de sécurité.
+
 Une clé fournie qui n'ouvre pas la base arrête le serveur sans rien modifier. Seule exception : une installation
 encore **vide** (aucun disque, aucun fichier), par exemple démarrée une première fois sans clé ; elle est mise de
 côté dans `backups/` et recréée avec la nouvelle clé (pratique avant une restauration).

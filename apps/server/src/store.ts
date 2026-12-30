@@ -9,7 +9,6 @@ import {
 } from './crypto/master-key.ts';
 import type { Config } from './config.ts';
 import { copyNotice, isEncryptedSchema, openDatabase, type MigrationReport, type Store } from './db.ts';
-import type { SealResult } from './encrypt-database.ts';
 import type { Logger } from './logger.ts';
 
 export interface OpenedStore extends Store {
@@ -54,29 +53,27 @@ function logMigration(logger: Logger, report: MigrationReport): void {
   }
 }
 
-function logRepair(logger: Logger, result: SealResult): void {
-  logger.warn(
-    `Anciennes valeurs en clair détectées dans la base chiffrée : ${result.encrypted} valeur(s) chiffrée(s)` +
-      (result.renamed > 0 ? `, ${result.renamed} élément(s) renommé(s) pour éviter un doublon` : '') +
-      '.',
-  );
-}
+const plainValuesWarning = (count: number): string =>
+  (count > 1 ? `${count} valeurs de la base ne sont pas chiffrées` : 'Une valeur de la base n’est pas chiffrée') +
+  ' : elles n’ont pas été écrites par Disbox, qui ne les lit pas. Pour les examiner, puis les chiffrer si vous les ' +
+  'reconnaissez : npm run db:repair -w @disbox/server (voir le README).';
 
 /**
  * Ouverture complète de la base au démarrage (serveur et outils en ligne de commande) : contrôle de
- * ML-KEM, recherche de la clé maîtresse, migration, réparation. Lève `MasterKeyError` ou
+ * ML-KEM, recherche de la clé maîtresse, migration, contrôles. Lève `MasterKeyError` ou
  * `MigrationError` avec un message prêt à afficher.
  */
 export function openStore(config: Config, { env = process.env, logger, kdf }: OpenStoreOptions): OpenedStore {
   assertPostQuantumSupport();
   let masterKey: ResolvedMasterKey | undefined;
+  const warnings: string[] = [];
   const store = openDatabase(config.databasePath, {
     keys: (keyringExists) => {
       masterKey = resolveMasterKey({ env, dataDir: config.dataDir, keyringExists });
       return new MasterKeyring(masterKey.secret, kdf ? { kdf } : {});
     },
     onMigrated: (report) => logMigration(logger, report),
-    onRepaired: (result) => logRepair(logger, result),
+    onPlainValues: (count) => warnings.push(plainValuesWarning(count)),
     onSetAside: (path) =>
       logger.warn(
         `Base vide verrouillée par une autre clé maîtresse (clé générée au premier démarrage, par exemple) : mise de côté ` +
@@ -86,9 +83,10 @@ export function openStore(config: Config, { env = process.env, logger, kdf }: Op
   if (!masterKey) {
     throw new Error('Clé maîtresse non résolue.');
   }
-  for (const warning of masterKey.warnings) {
+  warnings.push(...masterKey.warnings);
+  for (const warning of warnings) {
     logger.warn(warning);
   }
   logger.info(`Chiffrement au repos actif (clé maîtresse : ${MASTER_KEY_SOURCES[masterKey.source]}, clé ${store.cipher.activeKeyId})`);
-  return { ...store, keySource: masterKey.source, masterKey: masterKey.secret, warnings: masterKey.warnings };
+  return { ...store, keySource: masterKey.source, masterKey: masterKey.secret, warnings };
 }

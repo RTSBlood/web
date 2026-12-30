@@ -6,7 +6,8 @@ import type { KeyProvider } from './crypto/at-rest.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
 import { WrongMasterKeyError } from './crypto/master-key.ts';
-import { repairPlainValues, sealPlainValues, type SealResult } from './encrypt-database.ts';
+import { findPlainValues, sealPlainValues } from './encrypt-database.ts';
+import { PASSKEY_REVIEW_SETTING, SettingsRepo } from './settings.ts';
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -237,6 +238,31 @@ function migrateLegacyFiles(context: MigrationContext): void {
   });
 }
 
+/** Scelle les clés d'accès déjà enregistrées ; l'utilisateur sera invité à en relire la liste. */
+function sealPasskeys(context: MigrationContext, cipher: FieldCipher): void {
+  const { db } = context;
+  const rows = db.prepare('SELECT id, public_key FROM passkeys').all() as { id: string; public_key: string }[];
+  if (rows.length === 0) {
+    return;
+  }
+  const update = db.prepare('UPDATE passkeys SET public_key = ? WHERE id = ?');
+  for (const { id, public_key: publicKey } of rows) {
+    update.run(cipher.encrypt('passkeys', 'public_key', id, publicKey), id);
+    context.stats.encrypted += 1;
+    context.row();
+  }
+  new SettingsRepo(db).set(PASSKEY_REVIEW_SETTING, true);
+  context.check('clés d’accès relues à l’identique', () => {
+    const read = db.prepare('SELECT public_key FROM passkeys WHERE id = ?');
+    for (const { id, public_key: publicKey } of rows) {
+      const stored = read.get(id) as { public_key: string } | undefined;
+      if (!stored || cipher.decrypt('passkeys', 'public_key', id, stored.public_key) !== publicKey) {
+        throw new Error('une clé d’accès ne se relit pas à l’identique');
+      }
+    }
+  });
+}
+
 /**
  * Étapes de migration, dans l'ordre. Chaque étape amène la base à `version` ; toutes les étapes
  * en attente s'exécutent dans une seule transaction.
@@ -264,6 +290,7 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       compteur, transports, nom, AAGUID, sauvegardée ou non, dates de création et de dernier usage).
  * - 9 : base authentifiée. Chaque ligne de `keyring` porte la preuve de son intégrité, scellée avec ses
  *       clés privées. Table `sessions` : SHA-256 du jeton, libellé d'appareil, dates, sceau de la ligne.
+ *       `passkeys.public_key` est scellée comme les autres valeurs (liée à l'identifiant de la clé).
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -407,9 +434,12 @@ export const MIGRATIONS: readonly MigrationStep[] = [
     version: 9,
     description: 'base authentifiée et sessions',
     up(context) {
+      // Le chiffreur d'abord : le trousseau n'a pas encore sa forme définitive.
+      const cipher = context.cipher();
       context.bindKeyring();
       context.row();
       context.db.exec(CREATE_SESSIONS);
+      sealPasskeys(context, cipher);
     },
   },
 ];
@@ -625,8 +655,8 @@ export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> 
   readonly keys: KeyProvider | ((keyringExists: boolean) => KeyProvider);
   /** Appelé après une migration réussie (journal). */
   readonly onMigrated?: (report: MigrationReport) => void;
-  /** Appelé quand des valeurs en clair ont été trouvées et chiffrées au démarrage. */
-  readonly onRepaired?: (result: SealResult) => void;
+  /** Appelé quand une base chiffrée contient des valeurs en clair : elles ne sont ni lues ni modifiées. */
+  readonly onPlainValues?: (count: number) => void;
   /** Appelé quand une base vide verrouillée par une autre clé maîtresse a été mise de côté (journal). */
   readonly onSetAside?: (path: string) => void;
 }
@@ -638,8 +668,8 @@ export interface Store {
 
 /**
  * Ouvre la base, la migre et renvoie son chiffreur. Si la base a déjà un trousseau, la clé
- * maîtresse est vérifiée avant toute écriture (y compris la copie de sécurité). Les valeurs en
- * clair restées dans une base chiffrée sont chiffrées au passage. La copie de sécurité va dans
+ * maîtresse est vérifiée avant toute écriture (y compris la copie de sécurité). Des valeurs en clair dans
+ * une base chiffrée sont signalées, jamais lues ni chiffrées. La copie de sécurité va dans
  * `backups/` à côté de la base. Seule exception à la vérification de la clé : une installation
  * vide verrouillée par une autre clé est mise de côté dans `backups/`, puis recréée.
  */
@@ -723,10 +753,10 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
     options.onMigrated?.(report);
   }
   cipher = created ?? provider.cipherFor(db);
-  if (schemaVersion(db) >= 3) {
-    const repaired = repairPlainValues(db, cipher);
-    if (repaired.encrypted > 0) {
-      options.onRepaired?.(repaired);
+  if (options.onPlainValues && isEncryptedSchema(schemaVersion(db))) {
+    const plain = findPlainValues(db).length;
+    if (plain > 0) {
+      options.onPlainValues(plain);
     }
   }
   return { db, cipher };

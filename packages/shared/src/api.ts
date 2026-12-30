@@ -92,6 +92,8 @@ export interface PasskeyInfo {
   readonly lastUsedAt: string | null;
   /** Synchronisée par le gestionnaire de mots de passe, ou liée à un appareil. */
   readonly backedUp: boolean;
+  /** Ligne abîmée ou non enregistrée par ce Disbox : ignorée à la connexion, à supprimer. */
+  readonly unreadable: boolean;
 }
 
 export interface PasskeyOverview {
@@ -101,6 +103,8 @@ export interface PasskeyOverview {
   readonly userId: string;
   /** Pourquoi les clés d'accès sont désactivées, en français ; `null` si elles sont utilisables. */
   readonly disabledReason: string | null;
+  /** La liste vient d'une mise à jour ou d'une restauration : à relire par l'utilisateur. */
+  readonly reviewNeeded: boolean;
 }
 
 export type IntegrityReason =

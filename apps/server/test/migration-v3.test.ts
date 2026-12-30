@@ -5,11 +5,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
 import { parseChunkList, type DriveSummary, type FileDetail, type FileEntry, type MigrationBackup } from '@disbox/shared';
-import { isSealedField } from '../src/crypto/envelope.ts';
 import { hasKeyring } from '../src/crypto/keyring.ts';
 import { MasterKeyError } from '../src/crypto/master-key.ts';
 import { MigrationError, SCHEMA_VERSION, openDatabase, schemaVersion, type MigrationReport } from '../src/db.ts';
-import type { SealResult } from '../src/encrypt-database.ts';
 import { silentLogger } from '../src/logger.ts';
 import { openStore } from '../src/store.ts';
 import { MASTER_KEY, TEST_KDF, startServer, testConfig, testKeys, type TestServer } from './helpers.ts';
@@ -185,46 +183,6 @@ describe('migration vers le chiffrement au repos (v3)', () => {
         json: { parentId: docs?.id, name: 'notes.txt', type: 'file' },
       });
       assert.equal(duplicate.status, 409);
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('chiffre les valeurs en clair glissées dans une base déjà en v3', async () => {
-    const { path } = fixtureFile('v2-plain.sql');
-    openDatabase(path, { keys: testKeys() }).db.close();
-    // Ce que ferait une ancienne version lancée par erreur sur la base chiffrée.
-    const db = new DatabaseSync(path);
-    db.prepare("UPDATE drives SET name = 'Nom en clair' WHERE id = (SELECT min(id) FROM drives)").run();
-    db.prepare(
-      `INSERT INTO files (id, user_id, parent_id, name, type, size, content, status, created_at, updated_at)
-       SELECT 1000, user_id, NULL, 'ajouté par la v2.txt', 'file', 5, '{"v":2,"chunks":[{"m":"1399999999999999999","s":5}]}', 'complete', 'x', 'x'
-       FROM files WHERE id = 26`,
-    ).run();
-    db.prepare("UPDATE files SET name = 'Projets' WHERE id = 30").run();
-    db.close();
-
-    const repaired: SealResult[] = [];
-    const store = openDatabase(path, { keys: testKeys(), onRepaired: (result) => repaired.push(result) });
-    assert.equal(repaired.length, 1);
-    assert.equal(repaired[0]?.encrypted, 4);
-    assert.equal(repaired[0]?.renamed, 0);
-    const rows = store.db.prepare('SELECT name, content, name_hmac FROM files WHERE id IN (30, 1000)').all() as Record<string, string>[];
-    for (const row of rows) {
-      assert.ok(isSealedField(row.name ?? ''));
-      assert.ok(row.name_hmac);
-    }
-    store.db.close();
-
-    const server = await serverOn(path);
-    try {
-      await server.login();
-      const { drives } = await apiJson<{ drives: DriveSummary[] }>(server, '/api/drives');
-      assert.ok(drives.some((drive) => drive.name === 'Nom en clair'));
-      const driveC = drives.find((drive) => drive.name.startsWith('Été'));
-      const { file } = await apiJson<{ file: FileDetail }>(server, `/api/drives/${driveC?.id}/files/1000`);
-      assert.equal(file.name, 'ajouté par la v2.txt');
-      assert.equal(file.chunks[0]?.messageId, '1399999999999999999');
     } finally {
       await server.close();
     }

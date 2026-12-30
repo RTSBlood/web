@@ -5,9 +5,12 @@ import { formatDate } from '../lib/format.ts';
 import { credentialToJSON, parseCreationOptions, signalAcceptedCredentials, signalUnknownCredential, webAuthnAvailable } from '../lib/webauthn.ts';
 import { TextField, useField } from './TextField.tsx';
 
-/** Les gestionnaires de mots de passe oublient les clés supprimées d'ici (API Signal, si elle existe). */
+/**
+ * Les gestionnaires de mots de passe oublient les clés supprimées d'ici (API Signal, si elle existe). Rien
+ * n'est transmis tant qu'une ligne est abîmée : ils oublieraient une clé qui est peut-être la bonne.
+ */
 async function syncPasswordManager({ rpID, userId, passkeys }: PasskeyOverview): Promise<void> {
-  if (rpID !== null) {
+  if (rpID !== null && passkeys.every((passkey) => !passkey.unreadable)) {
     await signalAcceptedCredentials(rpID, userId, passkeys.map((passkey) => passkey.id));
   }
 }
@@ -112,6 +115,27 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
         <p>Connectez-vous sans mot de passe avec l’empreinte, le visage ou le code de votre appareil. Le mot de passe reste utilisable.</p>
       )}
       {list?.length === 0 && <p className="choice-hint">Aucune clé d’accès enregistrée.</p>}
+      {overview?.reviewNeeded && list && list.length > 0 && (
+        <div className="notice">
+          <p>Cette liste vient d’une mise à jour ou d’une restauration. Vérifiez que vous reconnaissez chaque clé et supprimez les autres.</p>
+          <button
+            type="button"
+            className="button small"
+            onClick={() => {
+              api
+                .passkeysReviewed()
+                .then(async () => {
+                  onMessage('Liste des clés d’accès vérifiée.');
+                  headingRef.current?.focus();
+                  await load();
+                })
+                .catch((error: unknown) => onMessage(errorMessage(error)));
+            }}
+          >
+            J’ai vérifié la liste
+          </button>
+        </div>
+      )}
       {list && list.length > 0 && (
         <ul className="settings-list" role="list">
           {list.map((passkey) => (
@@ -194,25 +218,33 @@ export function PasskeySettings({ onMessage }: { onMessage: (message: string) =>
               ) : (
                 <>
                   <div>
-                    <strong>{passkey.name}</strong>
+                    <strong>{passkey.name}</strong> {passkey.unreadable && <span className="badge badge-danger">ignorée</span>}
                     <span className="choice-hint">
-                      {passkey.backedUp ? 'Synchronisée par votre gestionnaire' : 'Liée à cet appareil'} · ajoutée le{' '}
-                      {formatDate(passkey.createdAt)}
-                      {passkey.lastUsedAt ? ` · dernière utilisation le ${formatDate(passkey.lastUsedAt)}` : ' · jamais utilisée'}
+                      {passkey.unreadable ? (
+                        'Ligne abîmée, ou non enregistrée par ce Disbox : elle ne permet pas de se connecter. Supprimez-la.'
+                      ) : (
+                        <>
+                          {passkey.backedUp ? 'Synchronisée par votre gestionnaire' : 'Liée à cet appareil'} · ajoutée le{' '}
+                          {formatDate(passkey.createdAt)}
+                          {passkey.lastUsedAt ? ` · dernière utilisation le ${formatDate(passkey.lastUsedAt)}` : ' · jamais utilisée'}
+                        </>
+                      )}
                     </span>
                   </div>
                   <div className="settings-actions">
-                    <button
-                      type="button"
-                      className="button small"
-                      onClick={() => {
-                        rename.setValue(passkey.name);
-                        rename.setError(null);
-                        setEditing(passkey.id);
-                      }}
-                    >
-                      Renommer<span className="visually-hidden"> « {passkey.name} »</span>
-                    </button>
+                    {!passkey.unreadable && (
+                      <button
+                        type="button"
+                        className="button small"
+                        onClick={() => {
+                          rename.setValue(passkey.name);
+                          rename.setError(null);
+                          setEditing(passkey.id);
+                        }}
+                      >
+                        Renommer<span className="visually-hidden"> « {passkey.name} »</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button small danger-outline"

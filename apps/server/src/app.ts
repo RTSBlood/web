@@ -191,7 +191,21 @@ export function createApp({
   const challengeRequests = new AttemptLimiter(30, 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
   const archives = new ArchiveTokens(now);
-  const passkeys = new PasskeyService({ db, site, now });
+  const passkeys = new PasskeyService({ db, cipher, site, now });
+  /** Avertissement tant que des clés d'accès sont ignorées. */
+  const ignoredPasskeysWarning = (): string[] => {
+    const count = passkeys.ignored();
+    return count === 0
+      ? []
+      : [
+          (count > 1 ? `${count} clés d’accès ignorées` : 'Une clé d’accès ignorée') +
+            ' : ligne abîmée, ou non enregistrée par ce Disbox. Paramètres → Clés d’accès : supprimez-la, puis ajoutez-la à nouveau si ' +
+            'c’est la vôtre.',
+        ];
+  };
+  for (const warning of ignoredPasskeysWarning()) {
+    logger.warn(warning);
+  }
   const trash = new TrashRepo(db, cipher, files, config.trashDays);
 
   const clientFor = (driveId: string): DiscordWebhookClient => {
@@ -402,7 +416,7 @@ export function createApp({
       chunkReprobeDays: config.chunkReprobeDays,
       trashDays: config.trashDays,
       backupIntervalHours: config.backupIntervalHours,
-      warnings,
+      warnings: [...warnings, ...ignoredPasskeysWarning()],
     };
     res.json(body);
   });
@@ -467,8 +481,15 @@ export function createApp({
       rpID,
       userId: passkeys.userId(),
       disabledReason: rpID === null ? PASSKEYS_NEED_ORIGIN : null,
+      reviewNeeded: passkeys.reviewNeeded,
     };
     res.json(body);
+  });
+
+  /** L'utilisateur a relu la liste reprise d'une mise à jour ou d'une restauration. */
+  api.post('/passkeys/reviewed', (_req, res) => {
+    passkeys.reviewed();
+    res.status(204).end();
   });
 
   /** Ajouter une passkey est une opération sensible : le mot de passe est redemandé. */

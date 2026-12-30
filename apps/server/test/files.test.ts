@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import type { FileDetail, FileEntry } from '@disbox/shared';
+import { FilesRepo } from '../src/files-repo.ts';
 import { WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, createDrive, startServer, type TestServer } from './helpers.ts';
 
 const M1 = '111111111111111111';
@@ -44,6 +45,23 @@ describe('API : disques et fichiers', () => {
     assert.ok(!list.includes(WEBHOOK_TOKEN));
     const credentials = (await (await server.request(`/api/drives/${driveId}/credentials`)).json()) as { webhookUrl: string };
     assert.equal(credentials.webhookUrl, WEBHOOK_URL);
+  });
+
+  it('n’utilise un webhook que s’il est celui du disque', async () => {
+    const isolated = await startServer();
+    try {
+      await isolated.login();
+      const id = await createDrive(isolated);
+      const credentials = (): Promise<Response> => isolated.request(`/api/drives/${id}/credentials`);
+      assert.equal((await credentials()).status, 200);
+      const other = `https://discord.com/api/webhooks/999999999999999999/${'Z'.repeat(68)}`;
+      isolated.db.prepare('UPDATE drives SET webhook_url = ? WHERE id = ?').run(isolated.cipher.encrypt('drives', 'webhook_url', id, other), id);
+      const refused = await credentials();
+      assert.equal(refused.status, 409);
+      assert.ok(!(await refused.text()).includes('Z'.repeat(68)));
+    } finally {
+      await isolated.close();
+    }
   });
 
   it('crée des dossiers et des fichiers imbriqués', async () => {
@@ -194,9 +212,7 @@ describe('API : disques et fichiers', () => {
       const legacyId = createHash('sha256')
         .update(`https://discordapp.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}`)
         .digest('hex');
-      isolated.db
-        .prepare("INSERT INTO files (user_id, parent_id, name, type, created_at, updated_at) VALUES (?, NULL, 'ancien.txt', 'file', 'x', 'x')")
-        .run(legacyId);
+      new FilesRepo(isolated.db, isolated.cipher).insert(legacyId, { parentId: null, name: 'ancien.txt', type: 'file' });
       const id = await createDrive(isolated);
       const list = ((await (await isolated.request(`/api/drives/${id}/files`)).json()) as { files: FileEntry[] }).files;
       assert.deepEqual(

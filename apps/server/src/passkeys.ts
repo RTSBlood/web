@@ -4,6 +4,9 @@
  * unique, valables 5 minutes, en nombre borné, chacun lié au navigateur qui l'a demandé. L'appareil
  * doit vérifier l'utilisateur (code, empreinte ou visage) : la clé remplace le mot de passe.
  *
+ * La clé publique est scellée en base, liée à son identifiant : seules les clés enregistrées par ce Disbox
+ * servent à se connecter. Les autres lignes sont ignorées et signalées.
+ *
  * L'identité du site (rpID, origine) est celle de DISBOX_PUBLIC_ORIGIN. Sans elle, l'accès direct (sans
  * proxy) utilise l'adresse demandée ; derrière un proxy, les clés d'accès sont désactivées.
  */
@@ -19,8 +22,9 @@ import {
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import type { PasskeyInfo } from '@disbox/shared';
+import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError, validationError } from './errors.ts';
-import { SettingsRepo } from './settings.ts';
+import { PASSKEY_REVIEW_SETTING, SettingsRepo } from './settings.ts';
 import type { Site } from './site.ts';
 
 const CHALLENGE_TTL_MS = 5 * 60_000;
@@ -75,12 +79,14 @@ export function passkeyRefusal(result: Exclude<PasskeyResult, 'ok'>): HttpError 
 
 export interface PasskeyDeps {
   readonly db: DatabaseSync;
+  readonly cipher: FieldCipher;
   readonly site: Site;
   readonly now?: () => number;
 }
 
 export class PasskeyService {
   readonly #db: DatabaseSync;
+  readonly #cipher: FieldCipher;
   readonly #settings: SettingsRepo;
   readonly #site: Site;
   readonly #now: () => number;
@@ -88,6 +94,7 @@ export class PasskeyService {
 
   constructor(deps: PasskeyDeps) {
     this.#db = deps.db;
+    this.#cipher = deps.cipher;
     this.#settings = new SettingsRepo(deps.db);
     this.#site = deps.site;
     this.#now = deps.now ?? Date.now;
@@ -122,8 +129,40 @@ export class PasskeyService {
     return this.#challenges.size;
   }
 
+  /** Clé publique d'une ligne, ou `null` si ce Disbox ne l'a pas scellée. */
+  #publicKeyOf(row: Pick<PasskeyRow, 'id' | 'public_key'>): string | null {
+    try {
+      return this.#cipher.decrypt('passkeys', 'public_key', row.id, row.public_key);
+    } catch (error) {
+      if (error instanceof FieldDecryptionError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  #countRows(readable: boolean): number {
+    const rows = this.#db.prepare('SELECT id, public_key FROM passkeys').all() as { id: string; public_key: string }[];
+    return rows.filter((row) => (this.#publicKeyOf(row) !== null) === readable).length;
+  }
+
+  /** Clés qui permettent de se connecter. */
   count(): number {
-    return (this.#db.prepare('SELECT count(*) AS n FROM passkeys').get() as { n: number }).n;
+    return this.#countRows(true);
+  }
+
+  /** Lignes ignorées à la connexion : abîmées, ou non enregistrées par ce Disbox. */
+  ignored(): number {
+    return this.#countRows(false);
+  }
+
+  /** La liste doit être relue par l'utilisateur (après une mise à jour ou une restauration). */
+  get reviewNeeded(): boolean {
+    return this.#settings.get(PASSKEY_REVIEW_SETTING, false);
+  }
+
+  reviewed(): void {
+    this.#settings.set(PASSKEY_REVIEW_SETTING, false);
   }
 
   /** La page de connexion peut proposer les clés d'accès. */
@@ -139,6 +178,7 @@ export class PasskeyService {
       createdAt: row.created_at,
       lastUsedAt: row.last_used_at,
       backedUp: row.backed_up === 1,
+      unreadable: this.#publicKeyOf(row) === null,
     }));
   }
 
@@ -239,7 +279,7 @@ export class PasskeyService {
         )
         .run(
           info.credential.id,
-          Buffer.from(info.credential.publicKey).toString('base64url'),
+          this.#cipher.encrypt('passkeys', 'public_key', info.credential.id, Buffer.from(info.credential.publicKey).toString('base64url')),
           info.credential.counter,
           JSON.stringify(info.credential.transports ?? []),
           label,
@@ -250,7 +290,7 @@ export class PasskeyService {
     } catch (error) {
       throw new HttpError('CONFLICT', 'Cette clé d’accès est déjà enregistrée.', { cause: error });
     }
-    return { id: info.credential.id, name: label, createdAt: now, lastUsedAt: null, backedUp: info.credentialBackedUp };
+    return { id: info.credential.id, name: label, createdAt: now, lastUsedAt: null, backedUp: info.credentialBackedUp, unreadable: false };
   }
 
   async authenticationOptions(req: Request, browser: string): Promise<unknown> {
@@ -283,6 +323,10 @@ export class PasskeyService {
     if (!row) {
       return 'unknown';
     }
+    const publicKey = this.#publicKeyOf(row);
+    if (publicKey === null) {
+      return 'invalid';
+    }
     const { rpID, origin } = this.#requireRelyingParty(req);
     try {
       const verification = await verifyAuthenticationResponse({
@@ -292,7 +336,7 @@ export class PasskeyService {
         expectedRPID: rpID,
         credential: {
           id: row.id,
-          publicKey: Buffer.from(row.public_key, 'base64url'),
+          publicKey: Buffer.from(publicKey, 'base64url'),
           counter: row.counter,
           transports: JSON.parse(row.transports) as string[],
         },

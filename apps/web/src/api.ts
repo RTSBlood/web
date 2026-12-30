@@ -79,6 +79,8 @@ export const api = {
   passkeyRegistrationOptions: (password: string) => request<Record<string, unknown>>('POST', '/passkeys/options', { password }),
   registerPasskey: (name: string, response: Record<string, unknown>) =>
     request<{ passkey: PasskeyInfo }>('POST', '/passkeys', { name, response }),
+  /** La liste reprise d'une mise à jour ou d'une restauration a été relue. */
+  passkeysReviewed: () => request<void>('POST', '/passkeys/reviewed'),
   renamePasskey: (id: string, name: string) => request<void>('PATCH', `/passkeys/${encodeURIComponent(id)}`, { name }),
   deletePasskey: (id: string, password: string) => request<void>('DELETE', `/passkeys/${encodeURIComponent(id)}`, { password }),
   login: (password: string) => request<void>('POST', '/session', { password }),

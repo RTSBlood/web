@@ -1353,7 +1353,7 @@
       padding-block: 0.75rem;
       border-block-start: 1px solid var(--border);
 
-      & > :is(.inline-form, p, .settings-actions) {
+      & > :is(.inline-form, p, .notice, .settings-actions) {
         justify-self: stretch;
       }
     }
@@ -1550,6 +1550,10 @@
     border-inline-start: 4px solid var(--warning);
     border-radius: var(--radius-small);
     background: var(--warning-soft);
+
+    & > .button {
+      margin-block-start: 0.6rem;
+    }
   }
 
   .drive-picker select {

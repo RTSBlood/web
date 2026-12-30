@@ -28,3 +28,5 @@ export class SettingsRepo {
 }
 
 export const RENAME_WEBHOOK_SETTING = 'backup.renameWebhook';
+/** La liste des clés d'accès vient d'une mise à jour ou d'une restauration : l'utilisateur doit la relire. */
+export const PASSKEY_REVIEW_SETTING = 'passkeys.reviewNeeded';

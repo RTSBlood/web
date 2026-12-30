@@ -1,8 +1,8 @@
 /**
  * Chiffrement des valeurs en clair de la base (A1) : URL de webhooks, noms des disques, noms des
  * fichiers et dossiers, listes de morceaux, empreintes d'envoi ; calcul de l'empreinte HMAC des noms.
- * Sert à la migration vers le schéma 3 (tout est en clair) et à la réparation au démarrage
- * (valeurs en clair glissées dans une base déjà chiffrée, par une ancienne version par exemple).
+ * Sert à la migration vers le schéma 3 (tout est en clair) et à la commande de réparation d'une base déjà
+ * chiffrée. En dehors de ces deux cas, une valeur en clair n'est ni lue ni chiffrée.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName } from '@disbox/shared';
@@ -15,6 +15,16 @@ export interface SealOptions {
   readonly row?: () => void;
   /** Enregistre une vérification à exécuter avant `COMMIT`. */
   readonly check: (label: string, verify: () => void) => void;
+  /** Réparation : valeurs à laisser telles quelles. */
+  readonly skip?: (value: PlainValue) => boolean;
+}
+
+/** Valeur en clair trouvée dans une base chiffrée. */
+export interface PlainValue {
+  readonly table: 'drives' | 'files';
+  readonly column: 'name' | 'webhook_url' | 'content' | 'source';
+  readonly id: string | number;
+  readonly value: string;
 }
 
 export interface SealResult {
@@ -52,6 +62,29 @@ const NEEDS_WORK_DRIVES = `
   SELECT id, name, webhook_url FROM drives
   WHERE substr(name, 1, 5) <> 'dbx3.' OR substr(webhook_url, 1, 5) <> 'dbx3.'`;
 
+/** Valeurs en clair d'une base chiffrée : elles n'ont pas été écrites par Disbox. */
+export function findPlainValues(db: DatabaseSync): PlainValue[] {
+  const found: PlainValue[] = [];
+  const collect = (table: PlainValue['table'], columns: readonly PlainValue['column'][], rows: readonly Record<string, unknown>[]): void => {
+    for (const row of rows) {
+      for (const column of columns) {
+        const value = row[column];
+        if (typeof value === 'string' && !isSealedField(value)) {
+          found.push({ table, column, id: row.id as string | number, value });
+        }
+      }
+    }
+  };
+  collect('drives', ['name', 'webhook_url'], db.prepare(NEEDS_WORK_DRIVES).all());
+  collect('files', ['name', 'content', 'source'], db.prepare(NEEDS_WORK_FILES).all());
+  return found;
+}
+
+/** Éléments sans empreinte de nom : l'unicité des noms ne les couvre pas. */
+export function countMissingNameHmacs(db: DatabaseSync): number {
+  return (db.prepare('SELECT count(*) AS total FROM files WHERE name_hmac IS NULL').get() as { total: number }).total;
+}
+
 const groupKey = (userId: string, parentId: number | null): string => `${userId}\u0000${parentId ?? 0}`;
 
 /** Chiffre ce qui est en clair et vérifie, avant validation, que tout se relit à l'identique. */
@@ -68,7 +101,7 @@ export function sealPlainValues(db: DatabaseSync, cipher: FieldCipher, options: 
   for (const drive of drives) {
     const values = { name: drive.name, webhook_url: drive.webhook_url };
     for (const column of ['name', 'webhook_url'] as const) {
-      if (!sealed(values[column])) {
+      if (!sealed(values[column]) && !options.skip?.({ table: 'drives', column, id: drive.id, value: values[column] })) {
         expected.push({ table: 'drives', column, id: drive.id, plain: values[column] });
         values[column] = cipher.encrypt('drives', column, drive.id, values[column]);
         encrypted += 1;
@@ -101,7 +134,8 @@ export function sealPlainValues(db: DatabaseSync, cipher: FieldCipher, options: 
     const rows = db
       .prepare(`SELECT id, name FROM files WHERE user_id = ? AND ifnull(parent_id, 0) = ?${live}`)
       .all(row.user_id, row.parent_id ?? 0) as { id: number; name: string }[];
-    return new Set(rows.map((entry) => cipher.decrypt('files', 'name', entry.id, entry.name)));
+    // Pendant ce travail, un dossier mêle des noms déjà chiffrés et des noms encore en clair.
+    return new Set(rows.map((entry) => (isSealedField(entry.name) ? cipher.decrypt('files', 'name', entry.id, entry.name) : entry.name)));
   };
 
   const updateFile = db.prepare('UPDATE files SET name = ?, name_hmac = ?, content = ?, source = ? WHERE id = ?');
@@ -160,23 +194,23 @@ export function sealPlainValues(db: DatabaseSync, cipher: FieldCipher, options: 
         throw new Error(`${item.table}.${item.column} n°${item.id} ne se relit pas à l'identique`);
       }
     }
-    const missing = db.prepare('SELECT count(*) AS total FROM files WHERE name_hmac IS NULL').get() as { total: number };
-    if (missing.total > 0) {
-      throw new Error(`${missing.total} élément(s) sans empreinte de nom`);
+    const missing = countMissingNameHmacs(db);
+    if (missing > 0) {
+      throw new Error(`${missing} élément(s) sans empreinte de nom`);
     }
   });
   return { encrypted, renamed };
 }
 
 /**
- * Réparation au démarrage d'une base déjà chiffrée : chiffre les valeurs en clair qui s'y trouvent
- * encore, dans une transaction vérifiée. Renvoie le nombre de valeurs chiffrées.
+ * Réparation d'une base déjà chiffrée, à la demande de l'administrateur : chiffre les valeurs en clair (sauf
+ * celles que `skip` écarte) et complète les empreintes de noms, dans une transaction vérifiée.
  */
-export function repairPlainValues(db: DatabaseSync, cipher: FieldCipher): SealResult {
+export function repairPlainValues(db: DatabaseSync, cipher: FieldCipher, skip: (value: PlainValue) => boolean): SealResult {
   const checks: (() => void)[] = [];
   db.exec('BEGIN IMMEDIATE');
   try {
-    const result = sealPlainValues(db, cipher, { allPlain: false, check: (_label, verify) => checks.push(verify) });
+    const result = sealPlainValues(db, cipher, { allPlain: false, skip, check: (_label, verify) => checks.push(verify) });
     for (const verify of checks) {
       verify();
     }

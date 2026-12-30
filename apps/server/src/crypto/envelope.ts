@@ -3,8 +3,8 @@
  * en AES-256-GCM avec une donnée associée qui lie la valeur à sa ligne :
  * `disbox/v3/<table>/<colonne>/<id de ligne>` (une valeur copiée sur une autre ligne est rejetée).
  *
- * Toute valeur sans le préfixe `dbx3.` est une ancienne valeur en clair : elle est lue telle quelle
- * puis chiffrée par la migration ou la réparation au démarrage.
+ * Une valeur sans ce préfixe n'a pas été écrite par Disbox : elle est refusée. Seuls la migration depuis une
+ * base en clair et la commande de réparation (`encrypt-database.ts`) savent en lire.
  */
 import { createHmac, hkdfSync } from 'node:crypto';
 import { normalizeName } from '@disbox/shared';
@@ -120,10 +120,9 @@ export class FieldCipher {
     return this.#seal(this.#active.field, fieldAad(table, column, rowId), Buffer.from(value, 'utf8'));
   }
 
-  /** Une valeur sans préfixe est une ancienne valeur en clair : renvoyée telle quelle. */
   decrypt(table: string, column: string, rowId: RowId, value: string): string {
     if (!isSealedField(value)) {
-      return value;
+      throw new FieldDecryptionError(`Valeur non chiffrée refusée (${fieldAad(table, column, rowId)}).`);
     }
     return this.#open((keys) => keys.field, fieldAad(table, column, rowId), value).toString('utf8');
   }

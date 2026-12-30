@@ -56,6 +56,14 @@ export class SoftwareAuthenticator {
     }
   }
 
+  /** Clé publique telle que le serveur la reçoit (COSE, base64url). */
+  get cosePublicKey(): string {
+    if (!this.#publicKey) {
+      throw new Error('Clé reprise d’une fixture : partie publique absente.');
+    }
+    return coseKey(this.#publicKey).toString('base64url');
+  }
+
   /** La même clé, sur un appareil qui prouve seulement une présence (ni code ni biométrie). */
   withoutUserVerification(): SoftwareAuthenticator {
     const copy = new SoftwareAuthenticator({ verifiesUser: false, credential: { id: this.id, privateKey: this.#privateKey } });
