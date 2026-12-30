@@ -18,6 +18,8 @@ session-secret
 .env
 .env.*
 !.env.example
+master-key
+disbox_master_key*
 
 # Configuration locale des outils (aperçus, éditeurs)
 .claude/

@@ -31,8 +31,9 @@ services:
 volumes:
   disbox-data:
 
-# Secret Docker pour la clé maîtresse : créez le fichier (une ligne, 32 caractères ou plus), protégez-le
-# (chmod 600), gardez-en une copie ailleurs, puis décommentez ces lignes et celles du service.
+# Secret Docker pour la clé maîtresse : créez le fichier hors du dépôt (une ligne, 32 caractères ou plus),
+# réservez-le à l'utilisateur 1000, celui du conteneur (chown 1000 puis chmod 400), gardez-en une copie ailleurs,
+# puis décommentez ces lignes et celles du service.
 # secrets:
 #   disbox_master_key:
-#     file: ./disbox_master_key.txt
+#     file: ../disbox-secrets/master-key
