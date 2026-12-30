@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,9 +11,8 @@ import { MigrationError, SCHEMA_VERSION, openDatabase, schemaVersion, type Migra
 import { silentLogger } from '../src/logger.ts';
 import { openStore } from '../src/store.ts';
 import { MASTER_KEY, TEST_KDF, startServer, testConfig, testKeys, type TestServer } from './helpers.ts';
-import { rawBytes, snapshotFile } from './migration-helpers.ts';
+import { rawBytes, snapshotFile, writeFixture } from './migration-helpers.ts';
 
-const FIXTURES = new URL('./fixtures/', import.meta.url);
 const WEBHOOK_TOKENS = ['faux_jeton_disque_A_', 'faux_jeton_disque_B_', 'faux_jeton_disque_C_'];
 
 interface PlainFile {
@@ -52,9 +51,7 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'disbox-v3-'));
     dirs.push(dir);
     const path = join(dir, 'disbox.db');
-    const db = new DatabaseSync(path);
-    db.exec(readFileSync(new URL(fixture, FIXTURES), 'utf8'));
-    db.close();
+    writeFixture(fixture, path);
     return { dir, path };
   };
 
@@ -283,9 +280,7 @@ describe('copies d’avant migration (Paramètres)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'disbox-copies-'));
     try {
       const path = join(dir, 'disbox.db');
-      const db = new DatabaseSync(path);
-      db.exec(readFileSync(new URL('v2-plain.sql', FIXTURES), 'utf8'));
-      db.close();
+      writeFixture('v2-plain.sql', path);
       const server = await startServer({
         store: openDatabase(path, { keys: testKeys() }),
         config: testConfig({ dataDir: dir, databasePath: path }),

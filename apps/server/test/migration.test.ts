@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,7 +14,7 @@ import {
   type MigrationStep,
 } from '../src/db.ts';
 import { testKeys } from './helpers.ts';
-import { loadFixture, snapshot, snapshotFile } from './migration-helpers.ts';
+import { loadFixture, snapshot, snapshotFile, writeFixture } from './migration-helpers.ts';
 
 const LEGACY_SCHEMA = `
 CREATE TABLE files (
@@ -148,9 +148,7 @@ describe('cadre de migrations', () => {
   const fileDatabase = (fixture: string): { dir: string; path: string } => {
     const dir = tempDir();
     const path = join(dir, 'disbox.db');
-    const db = new DatabaseSync(path);
-    db.exec(readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), 'utf8'));
-    db.close();
+    writeFixture(fixture, path);
     return { dir, path };
   };
 

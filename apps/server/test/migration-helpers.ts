@@ -8,6 +8,16 @@ export function loadFixture(name: string): DatabaseSync {
   return db;
 }
 
+/** Écrit une fixture dans un fichier, en une seule transaction (une synchronisation du disque, pas une par ligne). */
+export function writeFixture(name: string, path: string): void {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`BEGIN;\n${readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')}\nCOMMIT;`);
+  } finally {
+    db.close();
+  }
+}
+
 /** Représentation complète d'une base (schéma, lignes, version) pour vérifier qu'elle n'a pas bougé. */
 export function snapshot(db: DatabaseSync): string {
   const objects = db

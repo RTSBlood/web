@@ -3,9 +3,9 @@ import type { JsonWebKey } from 'node:crypto';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { DriveSummary, FileDetail, FileEntry, TrashItem } from '@disbox/shared';
 import type { TestServer } from './helpers.ts';
+import { writeFixture } from './migration-helpers.ts';
 
 interface ExpectedDrive extends DriveSummary {
   readonly webhookUrl: string;
@@ -29,9 +29,7 @@ export function encryptedFixtureFile(dirs: string[]): { dir: string; path: strin
   const dir = mkdtempSync(join(tmpdir(), 'disbox-v8-'));
   dirs.push(dir);
   const path = join(dir, 'disbox.db');
-  const db = new DatabaseSync(path);
-  db.exec(readFileSync(new URL('v8-encrypted.sql', FIXTURES), 'utf8'));
-  db.close();
+  writeFixture('v8-encrypted.sql', path);
   return { dir, path };
 }
 
