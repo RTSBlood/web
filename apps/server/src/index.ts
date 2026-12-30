@@ -46,7 +46,15 @@ try {
 }
 const { db } = store;
 removeLegacySessionSecret(config.dataDir, logger);
-const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, masterKey: store.masterKey, logger });
+const app = createApp({
+  config,
+  db,
+  cipher: store.cipher,
+  keySource: store.keySource,
+  masterKey: store.masterKey,
+  warnings: store.warnings,
+  logger,
+});
 const server = createServer(app);
 const { purger, backups, integrity } = jobsOf(app);
 

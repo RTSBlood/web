@@ -14,7 +14,7 @@ import type { BackupService } from '../src/backup.ts';
 import type { IntegrityChecker } from '../src/integrity.ts';
 import type { WebAuthnVerifier } from '../src/passkeys.ts';
 import type { TrashPurger } from '../src/trash.ts';
-import { silentLogger } from '../src/logger.ts';
+import { silentLogger, type Logger } from '../src/logger.ts';
 
 export const PASSWORD = 'mot-de-passe-de-test';
 export const WEBHOOK_ID = '123456789012345678';
@@ -90,6 +90,7 @@ export async function startServer(
     /** Remplace les attentes (délais de reprise de Discord, ralentissement des connexions). */
     sleep?: (ms: number) => Promise<void>;
     masterKey?: Buffer;
+    logger?: Logger;
     webauthn?: WebAuthnVerifier;
   } = {},
 ): Promise<TestServer> {
@@ -98,7 +99,7 @@ export async function startServer(
     config: testConfig(options.config),
     db,
     cipher,
-    logger: silentLogger,
+    logger: options.logger ?? silentLogger,
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.sleep ? { sleep: options.sleep } : {}),

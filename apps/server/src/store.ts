@@ -17,6 +17,8 @@ export interface OpenedStore extends Store {
   readonly keySource: MasterKeySource;
   /** Clé maîtresse (restauration d'une sauvegarde) ; à ne jamais journaliser. */
   readonly masterKey: Buffer;
+  /** Avertissements de l'ouverture, déjà au journal, à montrer aussi dans Paramètres. */
+  readonly warnings: readonly string[];
 }
 
 export interface OpenStoreOptions {
@@ -88,5 +90,5 @@ export function openStore(config: Config, { env = process.env, logger, kdf }: Op
     logger.warn(warning);
   }
   logger.info(`Chiffrement au repos actif (clé maîtresse : ${MASTER_KEY_SOURCES[masterKey.source]}, clé ${store.cipher.activeKeyId})`);
-  return { ...store, keySource: masterKey.source, masterKey: masterKey.secret };
+  return { ...store, keySource: masterKey.source, masterKey: masterKey.secret, warnings: masterKey.warnings };
 }

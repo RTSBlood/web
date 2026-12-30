@@ -50,6 +50,7 @@ import {
 import { IntegrityChecker } from './integrity.ts';
 import { PasskeyService, type WebAuthnVerifier } from './passkeys.ts';
 import { SessionStore } from './sessions.ts';
+import { Site } from './site.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
@@ -63,6 +64,8 @@ export interface AppDeps {
   readonly keySource?: MasterKeySource;
   /** Clé maîtresse : seulement pour restaurer une sauvegarde depuis l'écran d'accueil. */
   readonly masterKey?: Buffer;
+  /** Avertissements de l'ouverture de la base, montrés dans Paramètres avec ceux de la configuration. */
+  readonly warnings?: readonly string[];
   readonly logger: Logger;
   /** Injecté par les tests ; `fetch` global sinon. */
   readonly fetch?: typeof fetch;
@@ -74,6 +77,11 @@ export interface AppDeps {
 }
 
 const DRIVE_ID = /^[0-9a-f]{64}$/;
+
+const undeclaredProxyWarning = (publicOrigin: string | null): string =>
+  'Un reverse proxy transmet les requêtes sans être déclaré : ajoutez DISBOX_TRUST_PROXY=1 (le nombre de proxys)' +
+  (publicOrigin === null ? ' et DISBOX_PUBLIC_ORIGIN=https://… (votre adresse)' : '') +
+  ' dans .env, puis redémarrez. D’ici là, Disbox ne sait ni d’où viennent les visiteurs, ni s’ils sont en HTTPS.';
 
 /**
  * Erreurs 4xx levées par Express et ses intergiciels (`http-errors`) : fichier statique absent,
@@ -156,6 +164,7 @@ export function createApp({
   cipher,
   keySource,
   masterKey,
+  warnings: storeWarnings = [],
   logger,
   fetch: fetchImpl = globalThis.fetch,
   now = Date.now,
@@ -166,7 +175,9 @@ export function createApp({
   const drives = new DrivesRepo(db, files, cipher);
   const sessions = new SessionStore({ db, cipher, ttlMs: config.sessionTtlMs, idleMs: config.sessionIdleMs, now });
   sessions.syncPassword(config.password);
-  const guard = new LoginGuard({ cipher, logger, now, sleep });
+  const site = new Site(config);
+  const warnings = [...config.warnings, ...storeWarnings];
+  const guard = new LoginGuard({ cipher, site, logger, now, sleep });
   // La page de connexion demande un défi à chaque chargement : limite plus large que celle du mot de passe.
   const challengeRequests = new AttemptLimiter(30, 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
@@ -240,12 +251,13 @@ export function createApp({
 
   /** Connexion réussie : nouvelle session, à la place de celle que ce navigateur avait peut-être encore. */
   const openSession = (req: Request, res: Response, attempt: LoginAttempt): void => {
-    const previous = sessions.find(sessionTokenOf(req));
+    const secure = site.isSecure(req);
+    const previous = sessions.find(sessionTokenOf(req, secure));
     if (previous) {
       sessions.close(previous.id);
     }
-    setSessionCookie(req, res, sessions.create(deviceLabel(req.get('user-agent'))), config.sessionTtlMs);
-    setDeviceCookie(req, res, cipher, attempt.deviceId);
+    setSessionCookie(res, sessions.create(deviceLabel(req.get('user-agent'))), secure, config.sessionTtlMs);
+    setDeviceCookie(res, cipher, attempt.deviceId, secure);
   };
 
   const driveParam = (req: Request): string => {
@@ -269,7 +281,18 @@ export function createApp({
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy);
-  app.use(securityHeaders(buildContentSecurityPolicy(scriptHashes)));
+  app.use(securityHeaders(buildContentSecurityPolicy(scriptHashes), site));
+
+  let proxyReported = false;
+  app.use((req, _res, next) => {
+    if (!proxyReported && site.isUndeclaredProxy(req)) {
+      proxyReported = true;
+      const warning = undeclaredProxyWarning(site.publicOrigin);
+      logger.warn(warning);
+      warnings.push(warning);
+    }
+    next();
+  });
 
   const api = express.Router();
   api.use((_req, res, next) => {
@@ -289,7 +312,7 @@ export function createApp({
   });
 
   api.get('/session', (req, res) => {
-    res.json({ authenticated: sessions.find(sessionTokenOf(req)) !== null, passkeys: passkeys.count() > 0 });
+    res.json({ authenticated: sessions.find(sessionTokenOf(req, site.isSecure(req))) !== null, passkeys: passkeys.count() > 0 });
   });
 
   /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
@@ -350,7 +373,7 @@ export function createApp({
 
   /** Déconnexion : la session se ferme côté serveur, puis le navigateur oublie le cookie. */
   api.delete('/session', (req, res) => {
-    const session = sessions.find(sessionTokenOf(req));
+    const session = sessions.find(sessionTokenOf(req, site.isSecure(req)));
     if (session) {
       sessions.close(session.id);
     }
@@ -358,7 +381,7 @@ export function createApp({
     res.status(204).end();
   });
 
-  api.use(requireSession(sessions));
+  api.use(requireSession(sessions, site));
   // Après chaque morceau, l'interface renvoie la liste complète (~130 octets par morceau) : 16 Mio
   // couvrent environ 130 000 morceaux, soit 1 Tio avec des morceaux de 8 Mio (512 Kio bloquaient à 32 Gio).
   api.use(express.json({ limit: '16mb' }));
@@ -371,6 +394,7 @@ export function createApp({
       chunkReprobeDays: config.chunkReprobeDays,
       trashDays: config.trashDays,
       backupIntervalHours: config.backupIntervalHours,
+      warnings,
     };
     res.json(body);
   });

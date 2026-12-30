@@ -13,6 +13,7 @@ import { clientNetwork } from './client-address.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { HttpError } from './errors.ts';
 import type { Logger } from './logger.ts';
+import type { Site } from './site.ts';
 
 const MAX_ATTEMPTS = 5;
 const WINDOW_MS = 5 * 60_000;
@@ -36,6 +37,7 @@ export interface LoginAttempt {
 
 export interface LoginGuardDeps {
   readonly cipher: FieldCipher;
+  readonly site: Site;
   readonly logger: Logger;
   readonly now: () => number;
   readonly sleep: Sleep;
@@ -55,7 +57,8 @@ export class LoginGuard {
   }
 
   attemptOf(req: Request): LoginAttempt {
-    const deviceId = deviceIdOf(req, this.#deps.cipher);
+    const { cipher, site } = this.#deps;
+    const deviceId = deviceIdOf(req, cipher, site.isSecure(req));
     const network = clientNetwork(req.ip);
     return { key: deviceId === null ? `réseau ${network}` : `appareil ${deviceId}`, deviceId, network };
   }

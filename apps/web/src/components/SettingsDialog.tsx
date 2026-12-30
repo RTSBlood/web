@@ -82,6 +82,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
     <Modal title="Paramètres" onClose={props.onClose} lightDismiss wide>
       {(close) => (
         <div className="modal-body settings">
+          {config.warnings.length > 0 && (
+            <section aria-labelledby="settings-warnings">
+              <h2 id="settings-warnings">Configuration à revoir</h2>
+              <ul className="notice settings-warnings">
+                {config.warnings.map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           <fieldset>
             <legend>Thème</legend>
             {themes.map((option) => (

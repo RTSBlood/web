@@ -3,13 +3,21 @@ import type { Request, RequestHandler, Response } from 'express';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { HttpError } from './errors.ts';
 import type { Session, SessionStore } from './sessions.ts';
+import type { Site } from './site.ts';
 
-/** Le préfixe `__Host-` impose HTTPS : en HTTP (réseau local), on garde un nom simple. */
-const SECURE_COOKIE = '__Host-disbox_session';
-const PLAIN_COOKIE = 'disbox_session';
-const SECURE_DEVICE_COOKIE = '__Host-disbox_device';
-const PLAIN_DEVICE_COOKIE = 'disbox_device';
+const SESSION_COOKIE = 'disbox_session';
+const DEVICE_COOKIE = 'disbox_device';
 const DEVICE_COOKIE_AGE_MS = 365 * 86_400_000;
+
+/**
+ * Le préfixe `__Host-` impose HTTPS, le chemin `/` et cet hôte seul : c'est le seul nom accepté quand le
+ * visiteur est en HTTPS. En HTTP (réseau local, boucle locale), on garde un nom simple.
+ */
+const cookieName = (name: string, secure: boolean): string => (secure ? `__Host-${name}` : name);
+
+function setCookie(res: Response, name: string, value: string, secure: boolean, maxAgeMs: number): void {
+  res.cookie(cookieName(name, secure), value, { httpOnly: true, sameSite: 'strict', secure, path: '/', maxAge: maxAgeMs });
+}
 
 /** Comparaison en temps constant, quelle que soit la longueur des mots de passe. */
 export function passwordMatches(input: unknown, expected: string): boolean {
@@ -36,30 +44,25 @@ export function readCookie(header: string | undefined, name: string): string | u
   return undefined;
 }
 
-export function sessionTokenOf(req: Request): string | undefined {
-  return readCookie(req.headers.cookie, SECURE_COOKIE) ?? readCookie(req.headers.cookie, PLAIN_COOKIE);
+export function sessionTokenOf(req: Request, secure: boolean): string | undefined {
+  return readCookie(req.headers.cookie, cookieName(SESSION_COOKIE, secure));
 }
 
-export function setSessionCookie(req: Request, res: Response, token: string, maxAgeMs: number): void {
-  res.cookie(req.secure ? SECURE_COOKIE : PLAIN_COOKIE, token, {
-    httpOnly: true,
-    sameSite: 'strict',
-    secure: req.secure,
-    path: '/',
-    maxAge: maxAgeMs,
-  });
+export function setSessionCookie(res: Response, token: string, secure: boolean, maxAgeMs: number): void {
+  setCookie(res, SESSION_COOKIE, token, secure, maxAgeMs);
 }
 
 export function clearSessionCookies(res: Response): void {
-  res.clearCookie(SECURE_COOKIE, { path: '/', secure: true, httpOnly: true, sameSite: 'strict' });
-  res.clearCookie(PLAIN_COOKIE, { path: '/', httpOnly: true, sameSite: 'strict' });
+  for (const secure of [true, false]) {
+    res.clearCookie(cookieName(SESSION_COOKIE, secure), { path: '/', secure, httpOnly: true, sameSite: 'strict' });
+  }
 }
 
 const deviceProof = (id: string, cipher: FieldCipher): string => cipher.mac('device', id).toString('base64url');
 
 /** Identifiant d'un appareil qui s'est déjà connecté ici, d'après son cookie signé ; `null` sinon. */
-export function deviceIdOf(req: Request, cipher: FieldCipher): string | null {
-  const value = readCookie(req.headers.cookie, SECURE_DEVICE_COOKIE) ?? readCookie(req.headers.cookie, PLAIN_DEVICE_COOKIE);
+export function deviceIdOf(req: Request, cipher: FieldCipher, secure: boolean): string | null {
+  const value = readCookie(req.headers.cookie, cookieName(DEVICE_COOKIE, secure));
   const [id = '', proof = '', ...rest] = (value ?? '').split('.');
   if (!/^[\w-]{22}$/.test(id) || rest.length > 0) {
     return null;
@@ -70,20 +73,14 @@ export function deviceIdOf(req: Request, cipher: FieldCipher): string | null {
 }
 
 /** Connexion réussie : l'appareil sera reconnu la prochaine fois (il garde son identifiant s'il en a un). */
-export function setDeviceCookie(req: Request, res: Response, cipher: FieldCipher, knownId: string | null): void {
+export function setDeviceCookie(res: Response, cipher: FieldCipher, knownId: string | null, secure: boolean): void {
   const id = knownId ?? randomBytes(16).toString('base64url');
-  res.cookie(req.secure ? SECURE_DEVICE_COOKIE : PLAIN_DEVICE_COOKIE, `${id}.${deviceProof(id, cipher)}`, {
-    httpOnly: true,
-    sameSite: 'strict',
-    secure: req.secure,
-    path: '/',
-    maxAge: DEVICE_COOKIE_AGE_MS,
-  });
+  setCookie(res, DEVICE_COOKIE, `${id}.${deviceProof(id, cipher)}`, secure, DEVICE_COOKIE_AGE_MS);
 }
 
-export function requireSession(sessions: SessionStore): RequestHandler {
+export function requireSession(sessions: SessionStore, site: Site): RequestHandler {
   return (req, res, next) => {
-    const session = sessions.find(sessionTokenOf(req));
+    const session = sessions.find(sessionTokenOf(req, site.isSecure(req)));
     if (!session) {
       next(new HttpError('UNAUTHENTICATED', 'Session expirée ou absente : reconnectez-vous.'));
       return;

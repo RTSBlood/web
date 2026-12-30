@@ -1367,6 +1367,15 @@
     justify-content: flex-start;
   }
 
+  .settings-warnings {
+    display: grid;
+    gap: 0.5rem;
+    justify-self: stretch;
+    margin: 0;
+    padding-inline-start: 2rem;
+    overflow-wrap: anywhere;
+  }
+
   .settings-status:empty,
   .setup-status:empty {
     display: none;

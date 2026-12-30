@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { RequestHandler } from 'express';
 import { DISCORD_CDN_HOSTS } from '@disbox/shared';
 import { HttpError } from './errors.ts';
+import type { Site } from './site.ts';
 
 /** Empreintes SHA-256 (base64) des scripts en ligne d'une page, pour une CSP par empreintes. */
 export function inlineScriptHashes(html: string): string[] {
@@ -42,7 +43,7 @@ export function buildContentSecurityPolicy(scriptHashes: readonly string[] = [])
   ].join('; ');
 }
 
-export function securityHeaders(contentSecurityPolicy: string): RequestHandler {
+export function securityHeaders(contentSecurityPolicy: string, site: Site): RequestHandler {
   return (req, res, next) => {
     res.setHeader('Content-Security-Policy', contentSecurityPolicy);
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -51,7 +52,7 @@ export function securityHeaders(contentSecurityPolicy: string): RequestHandler {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
-    if (req.secure) {
+    if (site.isSecure(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     }
     next();

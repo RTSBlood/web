@@ -61,6 +61,8 @@ export interface ServerConfig {
   readonly trashDays: number;
   /** Heures entre deux sauvegardes automatiques de la base sur Discord ; 0 = désactivées. */
   readonly backupIntervalHours: number;
+  /** Réglages à revoir, en français : proxy non déclaré, variable devenue inutile… */
+  readonly warnings: readonly string[];
 }
 
 /** Appareil connecté : une session ouverte. */
