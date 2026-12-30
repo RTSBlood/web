@@ -4,10 +4,14 @@
  * clé maîtresse ─Argon2id→ KEK ─AES-256-GCM→ clés privées X25519 + ML-KEM-768
  *                                                 └─KEM hybride→ clé de données (DEK)
  *
- * La clé publique hybride reste en clair : elle permet de chiffrer (sauvegardes) sans la clé
- * maîtresse. `kem` et l'identifiant de clé (`k1`, `k2`…) permettent de changer d'algorithme plus tard.
+ * La clé publique hybride reste en clair. `kem` et l'identifiant de clé (`k1`, `k2`…) permettent de
+ * changer d'algorithme plus tard.
+ *
+ * Chaque ligne est authentifiée : l'empreinte de tous ses autres champs (état, algorithme, clé publique,
+ * clé de données enveloppée…) est scellée avec ses clés privées, donc sous la clé maîtresse. La preuve suit la ligne
+ * partout : changement de clé maîtresse, export dans l'en-tête des sauvegardes.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { AuthenticationError, open, seal } from './aead.ts';
 import {
@@ -60,6 +64,8 @@ export interface KeyEntry {
 
 export interface UnlockedKey extends KeyEntry {
   readonly privateKey: HybridKeyPair;
+  /** La ligne porte la preuve de son intégrité. */
+  readonly bound: boolean;
   /** Clé de données : 32 octets, à ne jamais journaliser. */
   readonly dek: Buffer;
 }
@@ -67,6 +73,23 @@ export interface UnlockedKey extends KeyEntry {
 export interface UnlockedKeyring {
   readonly active: UnlockedKey;
   readonly keys: ReadonlyMap<string, UnlockedKey>;
+}
+
+/** Schéma à partir duquel chaque ligne du trousseau porte la preuve de son intégrité. */
+const BOUND_KEYRING_SCHEMA = 9;
+/** Premier schéma doté d'un trousseau. */
+export const FIRST_KEYRING_SCHEMA = 3;
+
+/**
+ * Format attendu des lignes : `bound` (preuve obligatoire), `unbound` (base d'avant le schéma 9) ou
+ * `any` (trousseau en cours de création, dans la transaction de migration).
+ */
+type KeyringFormat = 'bound' | 'unbound' | 'any';
+
+/** Contenu scellé par la clé dérivée de la clé maîtresse. */
+interface SealedKeys extends SerializedKeyPair {
+  /** Empreinte des autres champs de la ligne ; absente avant le schéma 9. */
+  readonly row?: string;
 }
 
 const privateAad = (id: string): string => `disbox/v3/keyring/${id}`;
@@ -81,11 +104,64 @@ export function hasKeyring(db: DatabaseSync): boolean {
   return keyringTableExists(db) && db.prepare('SELECT 1 FROM keyring LIMIT 1').get() !== undefined;
 }
 
-function parseEntry(row: KeyringRow): KeyEntry {
-  const kdf: unknown = JSON.parse(row.kdf);
-  if (!isKdfParams(kdf)) {
-    throw new MasterKeyError(`Trousseau illisible : paramètres de dérivation inconnus pour la clé ${row.id}.`);
+function expectedFormat(db: DatabaseSync): KeyringFormat {
+  const { user_version: version } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+  if (version >= BOUND_KEYRING_SCHEMA) {
+    return 'bound';
   }
+  return version >= FIRST_KEYRING_SCHEMA ? 'unbound' : 'any';
+}
+
+function readRows(db: DatabaseSync): KeyringRow[] {
+  return db.prepare('SELECT * FROM keyring ORDER BY id').all() as unknown as KeyringRow[];
+}
+
+/** Empreinte de tout ce que la ligne porte hors de ses clés privées. */
+function rowDigest(row: Omit<KeyringRow, 'private_key_enc'>): string {
+  const fields = [row.id, row.status, row.kem, row.kdf, row.public_key, row.dek_wrapped, row.created_at];
+  return createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('base64url');
+}
+
+/** Scelle les clés privées, avec l'empreinte de la ligne telle qu'elle sera enregistrée. */
+function sealPrivateKey(kek: Buffer, row: Omit<KeyringRow, 'private_key_enc'>, privateKey: HybridKeyPair, bound: boolean): string {
+  const content: SealedKeys = { ...exportPrivateKey(privateKey), ...(bound ? { row: rowDigest(row) } : {}) };
+  return seal(kek, Buffer.from(JSON.stringify(content), 'utf8'), privateAad(row.id)).toString('base64url');
+}
+
+/** Clés dérivées de la clé maîtresse (une par jeu de paramètres), effacées de la mémoire après usage. */
+function withKeks<T>(secret: Buffer, use: (kekFor: (kdf: string, id: string) => Buffer) => T): T {
+  const keks = new Map<string, Buffer>();
+  try {
+    return use((raw, id) => {
+      let kek = keks.get(raw);
+      if (!kek) {
+        kek = deriveKek(secret, parseKdf(raw, id));
+        keks.set(raw, kek);
+      }
+      return kek;
+    });
+  } finally {
+    for (const kek of keks.values()) {
+      kek.fill(0);
+    }
+  }
+}
+
+function parseKdf(raw: string, id: string): KdfParams {
+  let kdf: unknown;
+  try {
+    kdf = JSON.parse(raw);
+  } catch {
+    kdf = null;
+  }
+  if (!isKdfParams(kdf)) {
+    throw new MasterKeyError(`Trousseau illisible : paramètres de dérivation inconnus pour la clé ${id}.`);
+  }
+  return kdf;
+}
+
+function parseEntry(row: KeyringRow): KeyEntry {
+  const kdf = parseKdf(row.kdf, row.id);
   if (row.kem !== HYBRID_KEM) {
     throw new MasterKeyError(`Trousseau : algorithme ${row.kem} non pris en charge par cette version de Disbox.`);
   }
@@ -124,43 +200,49 @@ export interface CreateKeyOptions {
   readonly kdf?: Omit<KdfParams, 'salt'>;
 }
 
-/** Crée la première clé du trousseau (ou une nouvelle clé active, les autres passant en retrait). */
+/**
+ * Crée la première clé du trousseau (ou une nouvelle clé active, les autres passant en retrait). La clé
+ * maîtresse doit ouvrir les clés déjà présentes : leur état change, donc leur preuve aussi.
+ */
 export function createKeyEntry(db: DatabaseSync, secret: Buffer, options: CreateKeyOptions): UnlockedKey {
   db.exec(CREATE_KEYRING);
-  const { count } = db.prepare('SELECT count(*) AS count FROM keyring').get() as { count: number };
-  const id = `k${count + 1}`;
-  const kdf = newKdfParams(options.kdf ?? DEFAULT_KDF);
-  const { publicKey, privateKey } = generateHybridKeyPair();
-  const dek = randomBytes(32);
-  const kek = deriveKek(secret, kdf);
-  const privateKeyEnc = seal(kek, Buffer.from(JSON.stringify(exportPrivateKey(privateKey)), 'utf8'), privateAad(id));
-  db.exec("UPDATE keyring SET status = 'retired' WHERE status = 'active'");
-  db.prepare(
-    `INSERT INTO keyring (id, status, kem, kdf, public_key, private_key_enc, dek_wrapped, created_at)
-     VALUES (?, 'active', ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    HYBRID_KEM,
-    JSON.stringify(kdf),
-    JSON.stringify(exportPublicKey(publicKey)),
-    privateKeyEnc.toString('base64url'),
-    wrapDek(publicKey, id, dek),
-    options.now,
-  );
-  return { id, status: 'active', kem: HYBRID_KEM, kdf, publicKey, privateKey, dek, createdAt: options.now };
+  return withKeks(secret, (kekFor) => {
+    const rows = readRows(db);
+    const retire = db.prepare("UPDATE keyring SET status = 'retired', private_key_enc = ? WHERE id = ?");
+    for (const row of rows) {
+      const { privateKey, bound } = unlockRow(row, kekFor, 'any');
+      retire.run(sealPrivateKey(kekFor(row.kdf, row.id), { ...row, status: 'retired' }, privateKey, bound), row.id);
+    }
+    const id = `k${rows.length + 1}`;
+    const kdf = newKdfParams(options.kdf ?? DEFAULT_KDF);
+    const { publicKey, privateKey } = generateHybridKeyPair();
+    const dek = randomBytes(32);
+    const row: Omit<KeyringRow, 'private_key_enc'> = {
+      id,
+      status: 'active',
+      kem: HYBRID_KEM,
+      kdf: JSON.stringify(kdf),
+      public_key: JSON.stringify(exportPublicKey(publicKey)),
+      dek_wrapped: wrapDek(publicKey, id, dek),
+      created_at: options.now,
+    };
+    db.prepare(
+      `INSERT INTO keyring (id, status, kem, kdf, public_key, private_key_enc, dek_wrapped, created_at)
+       VALUES (:id, :status, :kem, :kdf, :public_key, :private_key_enc, :dek_wrapped, :created_at)`,
+    ).run({ ...row, private_key_enc: sealPrivateKey(kekFor(row.kdf, id), row, privateKey, true) });
+    return { id, status: 'active', kem: HYBRID_KEM, kdf, publicKey, privateKey, bound: true, dek, createdAt: options.now };
+  });
 }
 
-function unlockRow(row: KeyringRow, secret: Buffer, keks: Map<string, Buffer>): UnlockedKey {
-  const entry = parseEntry(row);
-  let kek = keks.get(row.kdf);
-  if (!kek) {
-    kek = deriveKek(secret, entry.kdf);
-    keks.set(row.kdf, kek);
-  }
-  let privateKey: HybridKeyPair;
+/**
+ * Ouvre une ligne du trousseau : clés privées, preuve d'intégrité, puis clé de données. Rien de ce que
+ * la ligne porte en clair n'est utilisé avant d'avoir été comparé à la preuve.
+ */
+function unlockRow(row: KeyringRow, kekFor: (kdf: string, id: string) => Buffer, format: KeyringFormat): UnlockedKey {
+  let sealed: SealedKeys;
   try {
-    const serialized = open(kek, Buffer.from(row.private_key_enc, 'base64url'), privateAad(row.id));
-    privateKey = importPrivateKey(JSON.parse(serialized.toString('utf8')) as SerializedKeyPair);
+    const serialized = open(kekFor(row.kdf, row.id), Buffer.from(row.private_key_enc, 'base64url'), privateAad(row.id));
+    sealed = JSON.parse(serialized.toString('utf8')) as SealedKeys;
   } catch (error) {
     if (error instanceof AuthenticationError) {
       throw new WrongMasterKeyError(
@@ -171,28 +253,62 @@ function unlockRow(row: KeyringRow, secret: Buffer, keks: Map<string, Buffer>): 
     }
     throw error;
   }
+  const bound = sealed.row !== undefined;
+  if (bound && format === 'unbound') {
+    throw new MasterKeyError(
+      'La base est incohérente : son trousseau est plus récent que le schéma qu’elle annonce. Elle a été modifiée hors ' +
+        'de Disbox : remettez une copie saine. Rien n’a été modifié.',
+    );
+  }
+  if (bound ? sealed.row !== rowDigest(row) : format === 'bound') {
+    throw new MasterKeyError(
+      `Trousseau altéré : la clé ${row.id} ne correspond plus à ce que Disbox a enregistré. La base a été modifiée hors ` +
+        'de Disbox : remettez une copie saine. Rien n’a été modifié.',
+    );
+  }
+  const entry = parseEntry(row);
+  const privateKey = importPrivateKey(sealed);
   let dek: Buffer;
   try {
     dek = unwrapDek(entry, privateKey, row.dek_wrapped);
   } catch (error) {
     throw new MasterKeyError(`Trousseau altéré : la clé de données ${row.id} est illisible.`, { cause: error });
   }
-  return { ...entry, privateKey, dek };
+  return { ...entry, privateKey, bound, dek };
 }
 
-/** Déverrouille toutes les clés du trousseau ; `MasterKeyError` si la clé maîtresse est incorrecte. */
+/** Déverrouille toutes les clés du trousseau ; `MasterKeyError` si la clé maîtresse est incorrecte ou le trousseau altéré. */
 export function unlockKeyring(db: DatabaseSync, secret: Buffer): UnlockedKeyring {
-  const rows = db.prepare('SELECT * FROM keyring ORDER BY id').all() as unknown as KeyringRow[];
-  const keks = new Map<string, Buffer>();
-  const keys = new Map<string, UnlockedKey>();
-  for (const row of rows) {
-    keys.set(row.id, unlockRow(row, secret, keks));
-  }
+  const format = expectedFormat(db);
+  const keys = withKeks(secret, (kekFor) => new Map(readRows(db).map((row) => [row.id, unlockRow(row, kekFor, format)])));
   const active = [...keys.values()].find((key) => key.status === 'active');
   if (!active) {
     throw new MasterKeyError('Trousseau incomplet : aucune clé active.');
   }
   return { active, keys };
+}
+
+/**
+ * Migration vers le schéma 9 : ajoute à chaque ligne la preuve de son intégrité, dans la transaction en
+ * cours, puis relit le trousseau. Renvoie le nombre de lignes complétées.
+ */
+export function bindKeyring(db: DatabaseSync, secret: Buffer): number {
+  const format = expectedFormat(db);
+  return withKeks(secret, (kekFor) => {
+    const update = db.prepare('UPDATE keyring SET private_key_enc = ? WHERE id = ?');
+    let completed = 0;
+    for (const row of readRows(db)) {
+      const { privateKey, bound } = unlockRow(row, kekFor, format);
+      if (!bound) {
+        update.run(sealPrivateKey(kekFor(row.kdf, row.id), row, privateKey, true), row.id);
+        completed += 1;
+      }
+    }
+    for (const row of readRows(db)) {
+      unlockRow(row, kekFor, 'bound');
+    }
+    return completed;
+  });
 }
 
 /**
@@ -208,13 +324,16 @@ export function rewrapKeyring(
   db.exec('BEGIN IMMEDIATE');
   try {
     const { keys } = unlockKeyring(db, oldSecret);
-    const kdf = newKdfParams(kdfBase);
-    const kek = deriveKek(newSecret, kdf);
+    const kdf = JSON.stringify(newKdfParams(kdfBase));
     const update = db.prepare('UPDATE keyring SET kdf = ?, private_key_enc = ? WHERE id = ?');
-    for (const key of keys.values()) {
-      const sealed = seal(kek, Buffer.from(JSON.stringify(exportPrivateKey(key.privateKey)), 'utf8'), privateAad(key.id));
-      update.run(JSON.stringify(kdf), sealed.toString('base64url'), key.id);
-    }
+    withKeks(newSecret, (kekFor) => {
+      for (const row of readRows(db)) {
+        const key = keys.get(row.id);
+        if (key) {
+          update.run(kdf, sealPrivateKey(kekFor(kdf, row.id), { ...row, kdf }, key.privateKey, key.bound), row.id);
+        }
+      }
+    });
     // Preuve avant de valider : la nouvelle clé déverrouille bien tout le trousseau.
     unlockKeyring(db, newSecret);
     db.exec('COMMIT');

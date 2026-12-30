@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
 import type { KeyProvider } from './crypto/at-rest.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
-import { hasKeyring } from './crypto/keyring.ts';
+import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
 import { WrongMasterKeyError } from './crypto/master-key.ts';
 import { repairPlainValues, sealPlainValues, type SealResult } from './encrypt-database.ts';
 
@@ -191,6 +191,8 @@ export interface MigrationContext {
   afterCommit(label: string, run: () => void): void;
   /** Chiffreur de la base (crée le trousseau au besoin, dans la transaction). */
   cipher(): FieldCipher;
+  /** Authentifie les lignes du trousseau avec la clé maîtresse ; renvoie le nombre de lignes complétées. */
+  bindKeyring(): number;
 }
 
 export interface MigrationStep {
@@ -249,6 +251,8 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       repérés par identifiant de fichier et numéro de morceau : aucun nom en clair).
  * - 8 : connexion par passkey. Table `passkeys` (identifiant d'identifiant en base64url, clé publique,
  *       compteur, transports, nom, AAGUID, sauvegardée ou non, dates de création et de dernier usage).
+ * - 9 : base authentifiée. Chaque ligne de `keyring` porte la preuve de son intégrité, scellée avec ses
+ *       clés privées.
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -388,6 +392,14 @@ export const MIGRATIONS: readonly MigrationStep[] = [
         );`);
     },
   },
+  {
+    version: 9,
+    description: 'base authentifiée',
+    up(context) {
+      context.bindKeyring();
+      context.row();
+    },
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -515,6 +527,12 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
       cipher ??= options.keys.cipherFor(db);
       return cipher;
     },
+    bindKeyring() {
+      if (!options.keys) {
+        throw new Error('clé maîtresse indisponible');
+      }
+      return options.keys.bindKeyring(db);
+    },
   };
 
   // Les clés étrangères ne se désactivent qu'en dehors d'une transaction ; leur état d'avant est
@@ -639,6 +657,12 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
     db.exec('PRAGMA journal_mode = WAL');
   }
   const keyringExists = hasKeyring(db);
+  if (keyringExists && schemaVersion(db) < FIRST_KEYRING_SCHEMA) {
+    throw new MigrationError(
+      'La base est incohérente : elle a un trousseau, mais annonce un schéma sans chiffrement. Elle a été modifiée hors de ' +
+        'Disbox : remettez une copie saine. Rien n’a été modifié.',
+    );
+  }
   const provider = typeof options.keys === 'function' ? options.keys(keyringExists) : options.keys;
   let cipher: FieldCipher | null = null;
   if (keyringExists) {
@@ -653,7 +677,10 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
   }
   // Le chiffreur créé pendant la migration est réutilisé : une seule dérivation Argon2id.
   let created: FieldCipher | null = cipher;
-  const keys: KeyProvider = { cipherFor: (target) => (created ??= provider.cipherFor(target)) };
+  const keys: KeyProvider = {
+    cipherFor: (target) => (created ??= provider.cipherFor(target)),
+    bindKeyring: (target) => provider.bindKeyring(target),
+  };
   const report = migrate(db, { ...options, keys, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
   db.exec('PRAGMA foreign_keys = ON');
   if (report) {

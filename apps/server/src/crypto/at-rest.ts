@@ -1,11 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { FieldCipher } from './envelope.ts';
-import { createKeyEntry, hasKeyring, unlockKeyring } from './keyring.ts';
+import { bindKeyring, createKeyEntry, hasKeyring, unlockKeyring } from './keyring.ts';
 import { DEFAULT_KDF, type KdfParams } from './master-key.ts';
 
 /** Donne le chiffreur d'une base : crée le trousseau au besoin, sinon le déverrouille. */
 export interface KeyProvider {
   cipherFor(db: DatabaseSync): FieldCipher;
+  /** Migration vers le schéma 9 : authentifie les lignes du trousseau ; renvoie leur nombre. */
+  bindKeyring(db: DatabaseSync): number;
 }
 
 export interface MasterKeyringOptions {
@@ -32,5 +34,9 @@ export class MasterKeyring implements KeyProvider {
       return new FieldCipher(new Map([[created.id, created.dek]]), created.id);
     }
     return FieldCipher.fromKeyring(unlockKeyring(db, this.#secret));
+  }
+
+  bindKeyring(db: DatabaseSync): number {
+    return bindKeyring(db, this.#secret);
   }
 }

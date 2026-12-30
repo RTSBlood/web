@@ -16,6 +16,7 @@ import {
 import type { Config } from './config.ts';
 import type { MasterKeySource } from './crypto/master-key.ts';
 import { BackupService, downloadBackup, restoreInto } from './backup.ts';
+import { MasterKeyring } from './crypto/at-rest.ts';
 import { FieldCipher as Cipher } from './crypto/envelope.ts';
 import { unlockKeyring } from './crypto/keyring.ts';
 import { MasterKeyError } from './crypto/master-key.ts';
@@ -587,9 +588,8 @@ export function createApp({
       throw new HttpError('CONFLICT', error instanceof Error ? error.message : 'Restauration impossible.', { cause: error });
     }
     // La base vient d'être remplacée : schéma à jour, puis trousseau restauré pour tous les dépôts.
-    const restored = Cipher.fromKeyring(unlockKeyring(db, masterKey));
-    migrate(db, { keys: { cipherFor: () => restored } });
-    cipher.adopt(restored);
+    migrate(db, { keys: new MasterKeyring(masterKey) });
+    cipher.adopt(Cipher.fromKeyring(unlockKeyring(db, masterKey)));
     clients.clear();
     logger.info('Base restaurée depuis une sauvegarde Discord', { drives: drives.list().length });
     res.json({ drives: drives.list() });

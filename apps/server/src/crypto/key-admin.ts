@@ -5,6 +5,7 @@ import {
   DEFAULT_KDF,
   MASTER_KEY_SOURCES,
   MasterKeyError,
+  WrongMasterKeyError,
   findMasterKey,
   readMasterKeyText,
   type KdfParams,
@@ -23,6 +24,8 @@ export interface KeyStatus {
   readonly source: MasterKeySource | null;
   /** `null` : impossible à dire (pas de clé ou pas de trousseau). */
   readonly unlocks: boolean | null;
+  /** Trousseau inutilisable alors que la clé maîtresse n'est pas en cause. */
+  readonly problem: string | null;
   readonly warnings: readonly string[];
 }
 
@@ -32,6 +35,7 @@ export function keyStatus(db: DatabaseSync, env: NodeJS.ProcessEnv, dataDir: str
   const keys = hasKeyring(db) ? (db.prepare('SELECT count(*) AS n FROM keyring').get() as { n: number }).n : 0;
   let source: MasterKeySource | null = null;
   let unlocks: boolean | null = null;
+  let problem: string | null = null;
   const warnings: string[] = [];
   const masterKey = findMasterKey({ env, dataDir });
   if (masterKey) {
@@ -46,6 +50,7 @@ export function keyStatus(db: DatabaseSync, env: NodeJS.ProcessEnv, dataDir: str
           throw error;
         }
         unlocks = false;
+        problem = error instanceof WrongMasterKeyError ? null : error.message;
       }
     }
   }
@@ -62,6 +67,7 @@ export function keyStatus(db: DatabaseSync, env: NodeJS.ProcessEnv, dataDir: str
       : null,
     source,
     unlocks,
+    problem,
     warnings,
   };
 }
@@ -78,7 +84,9 @@ export function formatKeyStatus(status: KeyStatus): string {
     lines.push('Trousseau : absent (il sera créé au prochain démarrage du serveur)');
   }
   lines.push(`Clé maîtresse : ${status.source ? MASTER_KEY_SOURCES[status.source] : 'aucune source trouvée'}`);
-  if (status.unlocks !== null) {
+  if (status.problem !== null) {
+    lines.push(`La clé maîtresse déverrouille le trousseau : NON. ${status.problem}`);
+  } else if (status.unlocks !== null) {
     lines.push(status.unlocks ? 'La clé maîtresse déverrouille le trousseau : oui' : 'La clé maîtresse déverrouille le trousseau : NON (clé incorrecte)');
   }
   lines.push(...status.warnings.map((warning) => `Attention : ${warning}`));

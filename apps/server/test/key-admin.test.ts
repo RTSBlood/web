@@ -41,6 +41,17 @@ describe('commandes de clé', () => {
     db.close();
   });
 
+  it('distingue un trousseau altéré d’une clé maîtresse incorrecte', () => {
+    const { dir, db } = setup();
+    db.exec("UPDATE keyring SET created_at = '2020-01-01T00:00:00.000Z'");
+    const status = keyStatus(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir);
+    assert.equal(status.unlocks, false);
+    const text = formatKeyStatus(status);
+    assert.match(text, /Trousseau altéré/);
+    assert.doesNotMatch(text, /clé incorrecte/);
+    db.close();
+  });
+
   it('change la clé maîtresse et explique la suite', () => {
     const { dir, db } = setup();
     assert.throws(() => rotateMasterKey(db, { DISBOX_MASTER_KEY: MASTER_KEY }, dir, TEST_KDF), /DISBOX_NEW_MASTER_KEY/);
