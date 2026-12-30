@@ -13,7 +13,6 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   APP_VERSION,
-  DISCORD_CDN_HOSTS,
   DiscordError,
   MAX_CHUNK_SIZE,
   MIB,
@@ -26,6 +25,7 @@ import {
   type DiscordMessage,
   type DiscordWebhookClient,
 } from '@disbox/shared';
+import { fetchFromCdn, isCdnUrl } from './cdn.ts';
 import { encryptBackup, exportKeyring } from './crypto/backup-format.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { schemaVersion } from './db.ts';
@@ -173,13 +173,13 @@ async function downloadAttachment(
   signal?: AbortSignal,
 ): Promise<Buffer | null> {
   const attachment = message.attachments[0];
-  if (!attachment || !DISCORD_CDN_HOSTS.includes(new URL(attachment.url).hostname)) {
+  if (!attachment || !isCdnUrl(attachment.url)) {
     throw new Error('Pièce jointe de sauvegarde introuvable sur Discord.');
   }
   if (attachment.size < size.min || attachment.size > size.max) {
     return null;
   }
-  const response = await fetchImpl(attachment.url, signal ? { signal } : {});
+  const response = await fetchFromCdn(fetchImpl, attachment.url, signal ? { signal } : {});
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw new Error(`Le CDN Discord a répondu ${response.status}.`);

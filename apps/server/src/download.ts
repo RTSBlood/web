@@ -5,7 +5,6 @@ import {
   DBX1_MAGIC,
   DBX1_OVERHEAD,
   DBX1_VERSION,
-  DISCORD_CDN_HOSTS,
   abortableSleep,
   chunkAad,
   isValidChunkSize,
@@ -18,6 +17,7 @@ import {
   type DiscordWebhookClient,
   type FileDetail,
 } from '@disbox/shared';
+import { CdnAddressError, fetchFromCdn, isCdnUrl } from './cdn.ts';
 import { HttpError } from './errors.ts';
 import type { Logger } from './logger.ts';
 
@@ -87,7 +87,7 @@ async function resolveAttachment(
   if (!attachment) {
     throw new HttpError('UPSTREAM', `Le morceau ${index + 1} n’a plus de pièce jointe sur Discord.`);
   }
-  if (!DISCORD_CDN_HOSTS.includes(new URL(attachment.url).hostname)) {
+  if (!isCdnUrl(attachment.url)) {
     throw new HttpError('UPSTREAM', `Adresse de pièce jointe inattendue pour le morceau ${index + 1}.`);
   }
   const expected = chunk.size === undefined ? attachment.size === 0 || isValidChunkSize(attachment.size) : attachment.size === chunk.size;
@@ -134,7 +134,7 @@ async function copyStoredBytes(
   while (offset <= end) {
     try {
       const whole = offset === 0 && end === size - 1;
-      const response = await deps.fetch(current.url, {
+      const response = await fetchFromCdn(deps.fetch, current.url, {
         headers: whole ? {} : { range: `bytes=${offset}-${end}` },
         signal,
       });
@@ -171,7 +171,7 @@ async function copyStoredBytes(
         throw new Error('Flux du CDN interrompu.');
       }
     } catch (error) {
-      if (signal.aborted) {
+      if (signal.aborted || error instanceof CdnAddressError) {
         throw error;
       }
       failures += 1;

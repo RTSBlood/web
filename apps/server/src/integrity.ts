@@ -9,13 +9,13 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  DISCORD_CDN_HOSTS,
   DiscordError,
   type DiscordWebhookClient,
   type IntegrityProblem,
   type IntegrityReason,
   type IntegrityReport,
 } from '@disbox/shared';
+import { CdnAddressError, fetchFromCdn, isCdnUrl } from './cdn.ts';
 import { HttpError } from './errors.ts';
 import type { FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
@@ -283,14 +283,22 @@ export class IntegrityChecker {
     if (!attachment) {
       return 'missing-attachment';
     }
-    if (!DISCORD_CDN_HOSTS.includes(new URL(attachment.url).hostname)) {
+    if (!isCdnUrl(attachment.url)) {
       return 'unexpected-host';
     }
     if (chunk.size !== undefined && attachment.size !== chunk.size) {
       return 'size-mismatch';
     }
     if (deep && chunk.sha256 !== undefined) {
-      const response = await this.#deps.fetch(attachment.url, { signal });
+      let response: Response;
+      try {
+        response = await fetchFromCdn(this.#deps.fetch, attachment.url, { signal });
+      } catch (error) {
+        if (error instanceof CdnAddressError) {
+          return 'unexpected-host';
+        }
+        throw error;
+      }
       if (!response.ok || !response.body) {
         await response.body?.cancel();
         throw new Error(`Le CDN Discord a répondu ${response.status}.`);
