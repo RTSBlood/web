@@ -19,6 +19,7 @@ import {
 import { HttpError } from './errors.ts';
 import type { FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
+import { failureReason, tryWrite } from './storage-errors.ts';
 
 export const INTEGRITY_REASONS: Record<IntegrityReason, string> = {
   'missing-message': 'Message introuvable sur Discord',
@@ -68,13 +69,15 @@ export class IntegrityChecker {
   readonly #deps: IntegrityDeps;
   readonly #now: () => number;
   readonly #running = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  /** Dernier échec de chaque disque que la base n'a pas pu enregistrer (disque plein). */
+  readonly #unrecorded = new Map<string, { reportId: number; error: string; finishedAt: string }>();
 
   constructor(deps: IntegrityDeps) {
     this.#deps = deps;
     this.#now = deps.now ?? Date.now;
     // Une vérification « en cours » au démarrage a été interrompue par l'arrêt du serveur.
-    deps.db.prepare("UPDATE integrity_reports SET status = 'interrupted', finished_at = ? WHERE status = 'running'").run(
-      new Date(this.#now()).toISOString(),
+    tryWrite(() =>
+      deps.db.prepare("UPDATE integrity_reports SET status = 'interrupted', finished_at = ? WHERE status = 'running'").run(new Date(this.#now()).toISOString()),
     );
   }
 
@@ -106,9 +109,14 @@ export class IntegrityChecker {
       .run(driveId, deep ? 1 : 0, files.length, totalChunks, totalBytes, new Date(this.#now()).toISOString());
     const reportId = Number(result.lastInsertRowid);
     const controller = new AbortController();
-    const done = this.#run(driveId, reportId, files, deep, controller.signal).finally(() => {
-      this.#running.delete(driveId);
-    });
+    const done = this.#run(driveId, reportId, files, deep, controller.signal)
+      .catch((error: unknown) => {
+        this.#deps.logger.warn('Rapport d’intégrité impossible à enregistrer', { drive: driveId.slice(0, 12), error });
+        this.#unrecorded.set(driveId, { reportId, error: failureReason(error), finishedAt: new Date(this.#now()).toISOString() });
+      })
+      .finally(() => {
+        this.#running.delete(driveId);
+      });
     this.#running.set(driveId, { controller, done });
     return this.report(driveId) as IntegrityReport;
   }
@@ -150,19 +158,22 @@ export class IntegrityChecker {
         message: INTEGRITY_REASONS[problem.reason],
       };
     });
+    const noted = this.#unrecorded.get(driveId);
+    const failure = noted?.reportId === row.id ? noted : null;
+    const status = row.status === 'running' && !this.#running.has(driveId) ? 'interrupted' : row.status;
     return {
       id: row.id,
       deep: row.deep === 1,
-      status: row.status,
+      status: failure ? 'failed' : status,
       checkedFiles: row.checked_files,
       totalFiles: row.total_files,
       checkedChunks: row.checked_chunks,
       totalChunks: row.total_chunks,
       totalBytes: row.total_bytes,
       problems,
-      error: row.error,
+      error: failure?.error ?? row.error,
       startedAt: row.started_at,
-      finishedAt: row.finished_at,
+      finishedAt: failure?.finishedAt ?? row.finished_at,
     };
   }
 
@@ -249,7 +260,7 @@ export class IntegrityChecker {
         return;
       }
       logger.warn('Vérification d’intégrité interrompue', { drive: driveId.slice(0, 12), error });
-      finish('failed', error instanceof Error ? error.message : String(error));
+      finish('failed', failureReason(error));
     }
   }
 

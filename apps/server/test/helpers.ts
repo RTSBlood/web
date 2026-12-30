@@ -76,6 +76,8 @@ export interface TestServer {
   readonly backups: BackupService;
   readonly integrity: IntegrityChecker;
   request(path: string, init?: TestInit): Promise<Response>;
+  /** Cookie de la session ouverte par `login`. */
+  sessionCookie(): string;
   login(): Promise<void>;
   close(): Promise<void>;
 }
@@ -131,6 +133,7 @@ export async function startServer(
     backups,
     integrity,
     request,
+    sessionCookie: () => cookie ?? '',
     async login() {
       const response = await request('/api/session', { method: 'POST', json: { password: PASSWORD } });
       assert.equal(response.status, 204);

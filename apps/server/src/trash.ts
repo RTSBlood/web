@@ -252,13 +252,18 @@ export class TrashPurger {
       this.#again = true;
       return;
     }
-    this.#running = this.#run().finally(() => {
-      this.#running = null;
-      if (this.#again) {
-        this.#again = false;
-        this.schedule();
-      }
-    });
+    this.#running = this.#run()
+      .catch((error: unknown) => {
+        // Base inaccessible (disque plein) : les éléments gardent leur statut, la purge reprend au passage suivant.
+        this.#deps.logger.warn('Corbeille : purge reportée', { error });
+      })
+      .finally(() => {
+        this.#running = null;
+        if (this.#again) {
+          this.#again = false;
+          this.schedule();
+        }
+      });
   }
 
   /** Attend la fin des purges en cours (tests, arrêt propre). */

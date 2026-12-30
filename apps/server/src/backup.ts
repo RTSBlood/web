@@ -31,7 +31,9 @@ import type { FieldCipher } from './crypto/envelope.ts';
 import { schemaVersion } from './db.ts';
 import type { Logger } from './logger.ts';
 import { BACKUP_REQUIRED_SETTING, RENAME_WEBHOOK_SETTING, SettingsRepo } from './settings.ts';
+import { failureReason, tryWrite } from './storage-errors.ts';
 
+const INTERRUPTED = 'Interrompue par un arrêt du serveur.';
 const MANIFEST_FORMAT = 'disbox-backup';
 const NAME_PREFIX = 'Disbox · ';
 const MAX_CONTENT = 1_900;
@@ -269,6 +271,8 @@ export class BackupService {
   readonly #settings: SettingsRepo;
   readonly #now: () => number;
   readonly #controller = new AbortController();
+  /** Échecs que la base n'a pas pu enregistrer (disque plein) : ils restent visibles dans l'état. */
+  readonly #unrecorded = new Map<string, BackupStatus>();
   #running: Promise<void> | null = null;
   #timer: ReturnType<typeof setInterval> | null = null;
   #first: ReturnType<typeof setTimeout> | null = null;
@@ -278,7 +282,7 @@ export class BackupService {
     this.#settings = new SettingsRepo(deps.db);
     this.#now = deps.now ?? Date.now;
     // Une sauvegarde « en cours » au démarrage a été interrompue par un arrêt du serveur.
-    deps.db.prepare("UPDATE backups SET status = 'failed', error = 'Interrompue par un arrêt du serveur.' WHERE status = 'running'").run();
+    tryWrite(() => deps.db.prepare("UPDATE backups SET status = 'failed', error = ? WHERE status = 'running'").run(INTERRUPTED));
   }
 
   get running(): boolean {
@@ -298,9 +302,9 @@ export class BackupService {
     if (this.#deps.intervalHours <= 0) {
       return;
     }
-    this.#first ??= setTimeout(() => void this.run({ force: false }), firstDelayMs);
+    this.#first ??= setTimeout(() => this.launch({ force: false }), firstDelayMs);
     this.#first.unref();
-    this.#timer ??= setInterval(() => void this.run({ force: false }), 3_600_000);
+    this.#timer ??= setInterval(() => this.launch({ force: false }), 3_600_000);
     this.#timer.unref();
   }
 
@@ -314,12 +318,24 @@ export class BackupService {
     this.#controller.abort();
   }
 
-  /** Sauvegarde tous les disques concernés ; sans `force`, seulement s'il est temps et si la base a changé. */
+  /**
+   * Sauvegarde tous les disques concernés ; sans `force`, seulement s'il est temps et si la base a changé.
+   * Ne rejette jamais : chaque échec est journalisé et se lit dans `lastByDrive`.
+   */
   run(options: { force: boolean }): Promise<void> {
-    this.#running ??= this.#runAll(options.force).finally(() => {
-      this.#running = null;
-    });
+    this.#running ??= this.#runAll(options.force)
+      .catch((error: unknown) => {
+        this.#deps.logger.error('Sauvegarde de la base interrompue', { error });
+      })
+      .finally(() => {
+        this.#running = null;
+      });
     return this.#running;
+  }
+
+  /** Lance une sauvegarde sans l'attendre. */
+  launch(options: { force: boolean }): void {
+    this.run(options).catch(() => undefined);
   }
 
   /** Dernière sauvegarde de chaque disque. */
@@ -330,12 +346,29 @@ export class BackupService {
          WHERE id = (SELECT max(id) FROM backups WHERE drive_id = b.drive_id)`,
       )
       .all() as { drive_id: string; created_at: string; manifest_id: string | null; size: number; status: BackupStatus['status']; error: string | null }[];
-    return new Map(
-      rows.map((row) => [
-        row.drive_id,
-        { driveId: row.drive_id, createdAt: row.created_at, manifestId: row.manifest_id, size: row.size, status: row.status, error: row.error },
-      ]),
-    );
+    const recorded = rows.map((row): BackupStatus => {
+      const state = { driveId: row.drive_id, createdAt: row.created_at, manifestId: row.manifest_id, size: row.size };
+      return row.status === 'running' && !this.running
+        ? { ...state, status: 'failed', error: INTERRUPTED }
+        : { ...state, status: row.status, error: row.error };
+    });
+    return new Map([...recorded, ...this.#unrecorded.values()].map((state) => [state.driveId, state]));
+  }
+
+  /** Note un échec à la place de la tentative en cours, s'il y en a une ; en mémoire si la base refuse l'écriture. */
+  #recordFailure(driveId: string, now: Date, error: unknown): void {
+    const { db } = this.#deps;
+    const reason = failureReason(error);
+    const createdAt = now.toISOString();
+    try {
+      const { changes } = db.prepare("UPDATE backups SET status = 'failed', error = ? WHERE drive_id = ? AND status = 'running'").run(reason, driveId);
+      if (Number(changes) === 0) {
+        db.prepare("INSERT INTO backups (drive_id, status, created_at, error) VALUES (?, 'failed', ?, ?)").run(driveId, createdAt, reason);
+      }
+      this.#unrecorded.delete(driveId);
+    } catch {
+      this.#unrecorded.set(driveId, { driveId, createdAt, manifestId: null, size: 0, status: 'failed', error: reason });
+    }
   }
 
   async #runAll(force: boolean): Promise<void> {
@@ -348,22 +381,23 @@ export class BackupService {
     if (drives.length === 0) {
       return;
     }
-    const fingerprint = contentFingerprint(db);
-    const due = drives.filter((drive) => force || this.#isDue(drive.id, fingerprint));
-    if (due.length === 0) {
+    const now = new Date(this.#now());
+    let due = drives;
+    let fingerprint: string;
+    let sealed: Buffer;
+    try {
+      fingerprint = contentFingerprint(db);
+      due = drives.filter((drive) => force || this.#isDue(drive.id, fingerprint));
+      if (due.length === 0) {
+        return;
+      }
+      sealed = this.#seal(now);
+    } catch (error) {
+      // Rien n'est parti : l'échec vaut pour chaque disque à sauvegarder.
+      logger.warn('Échec de la préparation de la sauvegarde de la base', { error });
+      due.forEach((drive) => this.#recordFailure(drive.id, now, error));
       return;
     }
-    const identity = this.#deps.cipher.backupIdentity;
-    if (!identity) {
-      throw new Error('trousseau incomplet : redémarrez Disbox');
-    }
-    const now = new Date(this.#now());
-    const sealed = encryptBackup(
-      takeSnapshot(db, this.#deps.dataDir, now),
-      { app: APP_VERSION, schema: schemaVersion(db), createdAt: now.toISOString() },
-      identity,
-      exportKeyring(db),
-    );
     for (const drive of due) {
       if (this.#controller.signal.aborted) {
         return;
@@ -373,8 +407,24 @@ export class BackupService {
         logger.info('Sauvegarde de la base envoyée sur Discord', { drive: drive.id.slice(0, 12), manifest: manifestId, size: sealed.length });
       } catch (error) {
         logger.warn('Échec de la sauvegarde de la base sur Discord', { drive: drive.id.slice(0, 12), error });
+        this.#recordFailure(drive.id, now, error);
       }
     }
+  }
+
+  /** Instantané de la base, chiffré, prêt à partir. */
+  #seal(now: Date): Buffer {
+    const { db, cipher, dataDir } = this.#deps;
+    const identity = cipher.backupIdentity;
+    if (!identity) {
+      throw new Error('trousseau incomplet : redémarrez Disbox');
+    }
+    const meta = { app: APP_VERSION, schema: schemaVersion(db), createdAt: now.toISOString() };
+    const sealed = encryptBackup(takeSnapshot(db, dataDir, now), meta, identity, exportKeyring(db));
+    if (sealed.length > MAX_BACKUP_SIZE) {
+      throw new Error(`sauvegarde trop grande pour être restaurée (${Math.ceil(sealed.length / MIB)} Mio, ${MAX_BACKUP_SIZE / MIB} au plus)`);
+    }
+    return sealed;
   }
 
   #isDue(driveId: string, fingerprint: string): boolean {
@@ -403,6 +453,7 @@ export class BackupService {
     const record = db
       .prepare("INSERT INTO backups (drive_id, status, created_at, size, content_sha256) VALUES (?, 'running', ?, ?, ?)")
       .run(drive.id, now.toISOString(), sealed.length, fingerprint);
+    this.#unrecorded.delete(drive.id);
     const backupId = Number(record.lastInsertRowid);
     const sent: string[] = [];
     let manifestId: string;
@@ -435,8 +486,6 @@ export class BackupService {
       );
       manifestId = message.id;
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      db.prepare("UPDATE backups SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), backupId);
       for (const id of sent) {
         await client.deleteMessage(id).catch(() => undefined);
       }

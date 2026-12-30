@@ -13,6 +13,7 @@ import type { SessionInfo } from '@disbox/shared';
 import type { FieldCipher } from './crypto/envelope.ts';
 import type { Logger } from './logger.ts';
 import { SettingsRepo } from './settings.ts';
+import { tryWrite } from './storage-errors.ts';
 
 const TOKEN_BYTES = 32;
 const TOKEN = /^[\w-]{43}$/;
@@ -110,7 +111,7 @@ export class SessionStore {
     }
     const session = toSession(row);
     if (!this.#isSealed(row) || this.#endOf(session) <= this.#now()) {
-      this.close(session.id);
+      tryWrite(() => this.close(session.id));
       return null;
     }
     const now = this.#now();
@@ -118,17 +119,21 @@ export class SessionStore {
       return session;
     }
     const used = { ...session, lastUsedAt: toIso(now) };
-    this.#db.prepare('UPDATE sessions SET last_used_at = ?, seal = ? WHERE id = ?').run(used.lastUsedAt, this.#seal(used), used.id);
-    return used;
+    // Une base qui refuse l'écriture (disque plein) n'empêche pas de lire l'application.
+    const saved = tryWrite(() =>
+      this.#db.prepare('UPDATE sessions SET last_used_at = ?, seal = ? WHERE id = ?').run(used.lastUsedAt, this.#seal(used), used.id),
+    );
+    return saved ? used : session;
   }
 
   /** Appareils connectés, le plus récemment utilisé d'abord. */
   list(currentId: string): SessionInfo[] {
-    this.#sweep();
+    tryWrite(() => this.#sweep());
     const rows = this.#db.prepare('SELECT * FROM sessions ORDER BY last_used_at DESC, created_at DESC').all() as unknown as SessionRow[];
     return rows
       .filter((row) => this.#isSealed(row))
       .map(toSession)
+      .filter((session) => this.#endOf(session) > this.#now())
       .map((session) => ({
         id: session.id,
         label: session.label,

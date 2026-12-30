@@ -57,6 +57,7 @@ import { PASSKEYS_NEED_ORIGIN, PasskeyService, passkeyRefusal } from './passkeys
 import { prepareRestore, type PreparedRestore } from './restore.ts';
 import { SessionStore } from './sessions.ts';
 import { Site } from './site.ts';
+import { storageProblem } from './storage-errors.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
@@ -135,7 +136,7 @@ function errorHandler(logger: Logger): ErrorRequestHandler {
     }
     if (httpError === null) {
       logger.error('Erreur interne', { method: req.method, path: req.path, error });
-      httpError = new HttpError('INTERNAL', 'Erreur interne du serveur.');
+      httpError = new HttpError('INTERNAL', storageProblem(error) ?? 'Erreur interne du serveur.');
     }
     res.status(httpError.status).json({ error: { code: httpError.code, message: httpError.message } });
   };
@@ -681,7 +682,7 @@ export function createApp({
 
   /** « Sauvegarder maintenant » : tous les disques dont la sauvegarde est activée, même sans changement. */
   api.post('/backups', (_req, res) => {
-    void backups.run({ force: true });
+    backups.launch({ force: true });
     res.status(202).json({ running: true });
   });
 

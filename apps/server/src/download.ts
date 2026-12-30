@@ -256,7 +256,8 @@ export function fileReader(file: FileDetail, range: ByteRange | null, deps: Down
       for (const [position, part] of parts.entries()) {
         const next = parts[position + 1];
         if (next) {
-          void attachmentOf(next.index);
+          // Un temps d'avance ; un échec éventuel ressort au tour suivant.
+          attachmentOf(next.index).catch(() => undefined);
         }
         const chunk = chunks[part.index];
         if (!chunk) {

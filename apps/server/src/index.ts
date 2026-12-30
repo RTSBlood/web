@@ -30,6 +30,10 @@ try {
 }
 
 const logger = createLogger(config.logLevel);
+// Dernier filet : chaque tâche de fond traite déjà ses propres erreurs. Celle-ci ne coupe pas les transferts en cours.
+process.on('unhandledRejection', (error) => {
+  logger.error('Erreur inattendue dans une tâche de fond', { error });
+});
 for (const warning of config.warnings) {
   logger.warn(warning);
 }
