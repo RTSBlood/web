@@ -25,7 +25,11 @@ services:
       - disbox-data:/data
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
+    # Larges : chaque téléchargement en cours garde un morceau entier en mémoire (100 Mio au plus, le double
+    # pendant son déchiffrement).
+    mem_limit: 2g
+    pids_limit: 256
     security_opt:
       - no-new-privileges:true
     cap_drop:

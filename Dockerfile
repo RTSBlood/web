@@ -1,31 +1,34 @@
 # syntax=docker/dockerfile:1
 
+# Image de base fixée par son empreinte (node:24-alpine : Node.js 24.24, Alpine 3.25) : deux constructions du même
+# code partent du même contenu. Dependabot propose les nouvelles versions. Aucun script d'installation n'est exécuté.
+
 # 1. Compilation de l'interface web
-FROM node:24-alpine AS build
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/extension/package.json apps/extension/
-RUN npm ci --no-audit --no-fund
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY apps/web apps/web
 RUN npm run build -w @disbox/web
 
 # 2. Dépendances de production du serveur uniquement (aucune dépendance native)
-FROM node:24-alpine AS deps
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/extension/package.json apps/extension/
-RUN npm ci --omit=dev --workspace=@disbox/server --no-audit --no-fund
+RUN npm ci --ignore-scripts --omit=dev --workspace=@disbox/server --no-audit --no-fund
 
 # 3. Image finale : Node.js exécute directement le TypeScript du serveur
-FROM node:24-alpine
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 # Disbox 3 chiffre ses clés avec ML-KEM-768 (OpenSSL ≥ 3.5) : une image de base trop ancienne doit
 # échouer ici, à la construction, et non au démarrage sur les données de l'utilisateur.
 RUN node -e "require('node:crypto').generateKeyPairSync('ml-kem-768'); require('node:crypto').argon2Sync('argon2id', { message: 'x', nonce: Buffer.alloc(16), memory: 1024, passes: 1, parallelism: 1, tagLength: 32 })"
