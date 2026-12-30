@@ -382,13 +382,15 @@ export class BackupService {
   /** Note un échec à la place de la tentative en cours, s'il y en a une ; en mémoire si la base refuse l'écriture. */
   #recordFailure(driveId: string, now: Date, error: unknown): void {
     const { db } = this.#deps;
-    const reason = failureReason(error);
+    const reason = this.#controller.signal.aborted ? INTERRUPTED : failureReason(error);
     const createdAt = now.toISOString();
     try {
       const { changes } = db.prepare("UPDATE backups SET status = 'failed', error = ? WHERE drive_id = ? AND status = 'running'").run(reason, driveId);
       if (Number(changes) === 0) {
         db.prepare("INSERT INTO backups (drive_id, status, created_at, error) VALUES (?, 'failed', ?, ?)").run(driveId, createdAt, reason);
       }
+      // Seul le dernier échec est utile : un webhook supprimé en ajouterait un par heure.
+      db.prepare("DELETE FROM backups WHERE drive_id = ? AND status = 'failed' AND id < (SELECT max(id) FROM backups WHERE drive_id = ?)").run(driveId, driveId);
       this.#unrecorded.delete(driveId);
     } catch {
       this.#unrecorded.set(driveId, { driveId, createdAt, manifestId: null, size: 0, status: 'failed', error: reason });

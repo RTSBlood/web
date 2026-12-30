@@ -4,6 +4,9 @@
  * Le cookie porte un jeton aléatoire de 256 bits, dont la base ne garde que le SHA-256. Chaque ligne est
  * scellée par une empreinte à clé, dérivée de la clé de données : seules les lignes écrites par Disbox
  * sont acceptées. Aucun secret propre aux sessions n'est rangé sur le disque.
+ *
+ * Quand la base refuse l'écriture (disque plein), une nouvelle session reste en mémoire jusqu'à ce qu'elle
+ * puisse être enregistrée : on peut toujours se connecter pour voir le problème.
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { rmSync } from 'node:fs';
@@ -74,6 +77,8 @@ export class SessionStore {
   readonly #ttlMs: number;
   readonly #idleMs: number;
   readonly #now: () => number;
+  /** Sessions que la base n'a pas encore pu enregistrer, par empreinte de jeton. */
+  readonly #unsaved = new Map<string, Session>();
 
   constructor(deps: SessionStoreDeps) {
     this.#db = deps.db;
@@ -86,10 +91,10 @@ export class SessionStore {
 
   /** Ouvre une session et renvoie le jeton à placer dans le cookie : il n'est connu nulle part ailleurs. */
   create(label: string): string {
-    this.#sweep();
+    tryWrite(() => this.#sweep());
     const token = randomBytes(TOKEN_BYTES).toString('base64url');
     const now = this.#now();
-    this.#insert({
+    this.#save({
       id: randomBytes(12).toString('base64url'),
       tokenHash: hashToken(token),
       label,
@@ -105,7 +110,17 @@ export class SessionStore {
     if (token === undefined || !TOKEN.test(token)) {
       return null;
     }
-    const row = this.#db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(hashToken(token)) as SessionRow | undefined;
+    const tokenHash = hashToken(token);
+    const unsaved = this.#unsaved.get(tokenHash);
+    if (unsaved) {
+      this.#unsaved.delete(tokenHash);
+      if (this.#endOf(unsaved) <= this.#now()) {
+        return null;
+      }
+      this.#save(unsaved);
+      return unsaved;
+    }
+    const row = this.#db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(tokenHash) as SessionRow | undefined;
     if (!row) {
       return null;
     }
@@ -129,11 +144,10 @@ export class SessionStore {
   /** Appareils connectés, le plus récemment utilisé d'abord. */
   list(currentId: string): SessionInfo[] {
     tryWrite(() => this.#sweep());
-    const rows = this.#db.prepare('SELECT * FROM sessions ORDER BY last_used_at DESC, created_at DESC').all() as unknown as SessionRow[];
-    return rows
-      .filter((row) => this.#isSealed(row))
-      .map(toSession)
+    const rows = this.#db.prepare('SELECT * FROM sessions').all() as unknown as SessionRow[];
+    return [...this.#unsaved.values(), ...rows.filter((row) => this.#isSealed(row)).map(toSession)]
       .filter((session) => this.#endOf(session) > this.#now())
+      .sort((a, b) => Date.parse(b.lastUsedAt) - Date.parse(a.lastUsedAt) || Date.parse(b.createdAt) - Date.parse(a.createdAt))
       .map((session) => ({
         id: session.id,
         label: session.label,
@@ -146,18 +160,26 @@ export class SessionStore {
 
   /** Ferme une session et la renvoie ; `null` si elle n'existe pas ou plus. */
   close(id: string): Session | null {
+    for (const [tokenHash, session] of this.#unsaved) {
+      if (session.id === id) {
+        this.#unsaved.delete(tokenHash);
+        return session;
+      }
+    }
     const row = this.#db.prepare('DELETE FROM sessions WHERE id = ? RETURNING *').get(id) as SessionRow | undefined;
     return row ? toSession(row) : null;
   }
 
   /** Ferme toutes les sessions ; renvoie leur nombre. */
   closeAll(): number {
-    return Number(this.#db.prepare('DELETE FROM sessions').run().changes);
+    const unsaved = this.#unsaved.size;
+    this.#unsaved.clear();
+    return unsaved + Number(this.#db.prepare('DELETE FROM sessions').run().changes);
   }
 
   /** Garde ouverte une session après le remplacement de la base (restauration d'une sauvegarde). */
   reopen(session: Session): void {
-    this.#insert(session);
+    this.#save(session);
   }
 
   /**
@@ -176,10 +198,16 @@ export class SessionStore {
     return known === null ? null : closed;
   }
 
-  #insert(session: Session): void {
-    this.#db
-      .prepare('INSERT INTO sessions (id, token_hash, label, created_at, last_used_at, expires_at, seal) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(session.id, session.tokenHash, session.label, session.createdAt, session.lastUsedAt, session.expiresAt, this.#seal(session));
+  #save(session: Session): void {
+    const { id, tokenHash, label, createdAt, lastUsedAt, expiresAt } = session;
+    const saved = tryWrite(() =>
+      this.#db
+        .prepare('INSERT INTO sessions (id, token_hash, label, created_at, last_used_at, expires_at, seal) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(id, tokenHash, label, createdAt, lastUsedAt, expiresAt, this.#seal(session)),
+    );
+    if (!saved) {
+      this.#unsaved.set(tokenHash, session);
+    }
   }
 
   #seal(session: Session): string {
@@ -202,6 +230,11 @@ export class SessionStore {
   /** Retire les sessions terminées. */
   #sweep(): void {
     const now = this.#now();
+    for (const [tokenHash, session] of this.#unsaved) {
+      if (this.#endOf(session) <= now) {
+        this.#unsaved.delete(tokenHash);
+      }
+    }
     const idleLimit = this.#idleMs > 0 ? toIso(now - this.#idleMs) : '';
     this.#db.prepare('DELETE FROM sessions WHERE expires_at <= ? OR last_used_at <= ?').run(toIso(now), idleLimit);
   }

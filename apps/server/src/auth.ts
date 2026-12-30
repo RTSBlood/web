@@ -134,6 +134,11 @@ export class AttemptLimiter {
     this.#now = now;
   }
 
+  /** Fenêtre en cours ; une fin trop lointaine vient d'une horloge qui a reculé depuis. */
+  #isCurrent({ resetAt }: { readonly resetAt: number }, now: number): boolean {
+    return resetAt > now && resetAt <= now + this.#windowMs;
+  }
+
   /** Clés suivies en ce moment. */
   get size(): number {
     return this.#attempts.size;
@@ -145,18 +150,18 @@ export class AttemptLimiter {
     if (!entry) {
       return 0;
     }
-    const remaining = entry.resetAt - this.#now();
-    if (remaining <= 0) {
+    const now = this.#now();
+    if (!this.#isCurrent(entry, now)) {
       this.#attempts.delete(key);
       return 0;
     }
-    return entry.count >= this.#maxAttempts ? remaining : 0;
+    return entry.count >= this.#maxAttempts ? entry.resetAt - now : 0;
   }
 
   fail(key: string): void {
     const now = this.#now();
     const entry = this.#attempts.get(key);
-    if (entry && entry.resetAt > now) {
+    if (entry && this.#isCurrent(entry, now)) {
       entry.count += 1;
       return;
     }
@@ -164,7 +169,7 @@ export class AttemptLimiter {
     // et la plus ancienne si la table est pleine, en s'arrêtant à la première encore utile.
     this.#attempts.delete(key);
     for (const [oldest, value] of this.#attempts) {
-      if (value.resetAt > now && this.#attempts.size < MAX_TRACKED) {
+      if (this.#isCurrent(value, now) && this.#attempts.size < MAX_TRACKED) {
         break;
       }
       this.#attempts.delete(oldest);

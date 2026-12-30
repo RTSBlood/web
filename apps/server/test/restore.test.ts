@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, createPrivateKey } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -202,10 +202,68 @@ describe('restauration d’une sauvegarde', () => {
     try {
       const message = await errorOf(preview({ manifestId }), 409);
       assert.match(message, /ancien format/);
-      assert.match(message, /npm run restore.*--allow-old-format/);
+      assert.match(message, /npm run restore.*--webhook-file=webhook\.txt --allow-old-format/);
       assert.deepEqual(await drivesOf(server), []);
     } finally {
       await server.close();
+    }
+  });
+
+  it('en ligne de commande, demande d’arrêter Disbox avant de remplacer sa base', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const manifestId = publish(discord, makeBackup());
+    const { dir, path } = encryptedFixtureFile(dirs);
+    const running = openDatabase(path, { keys: testKeys() });
+    const before = snapshotFile(path);
+    const run = (): Promise<number | null> =>
+      restoreCommand({
+        args: [discord.url, `--manifest=${manifestId}`, '--confirm', '--force'],
+        env: { DISBOX_MASTER_KEY: MASTER_KEY },
+        config: testConfig({ dataDir: dir, databasePath: path }),
+        fetch: discord.fetch,
+        kdf: TEST_KDF,
+        log: () => undefined,
+      });
+    await assert.rejects(run(), /arrêtez Disbox/);
+    assert.equal(snapshotFile(path), before);
+    running.db.close();
+    assert.equal(await run(), 2);
+  });
+
+  it('en ligne de commande, met de côté une base abîmée avant de la remplacer', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const manifestId = publish(discord, makeBackup());
+    const garbage = Buffer.alloc(8192, 'x');
+    const partial = (path: string): void => {
+      // En-tête et schéma lisibles, mais le reste des pages est abîmé.
+      const bytes = readFileSync(path);
+      bytes.fill(0xff, 5 * 4096);
+      writeFileSync(path, bytes);
+    };
+    for (const spoil of [(path: string) => writeFileSync(path, garbage), partial]) {
+      const { dir, path } = encryptedFixtureFile(dirs);
+      openDatabase(path, { keys: testKeys() }).db.close();
+      rmSync(join(dir, 'backups'), { recursive: true });
+      spoil(path);
+      const before = readFileSync(path);
+      const lines: string[] = [];
+      const run = (...extra: string[]): Promise<number | null> =>
+        restoreCommand({
+          args: [discord.url, `--manifest=${manifestId}`, ...extra],
+          env: { DISBOX_MASTER_KEY: MASTER_KEY },
+          config: testConfig({ dataDir: dir, databasePath: path }),
+          fetch: discord.fetch,
+          kdf: TEST_KDF,
+          log: (line) => void lines.push(line),
+        });
+      assert.equal(await run(), null, 'le résumé se lit sans la base actuelle');
+      await assert.rejects(run('--confirm'), /--force/);
+      assert.deepEqual(readFileSync(path), before);
+      assert.equal(await run('--confirm', '--force'), 2);
+      const [aside = '', ...others] = readdirSync(join(dir, 'backups'));
+      assert.deepEqual(others, []);
+      assert.deepEqual(readFileSync(join(dir, 'backups', aside)), before, 'gardée telle quelle');
+      assert.ok(lines.some((line) => /abîmée.*mise de côté/.test(line) && line.includes(aside)));
     }
   });
 

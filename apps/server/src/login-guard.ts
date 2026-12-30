@@ -113,7 +113,8 @@ export class LoginGuard {
 
   #settle(): void {
     const now = this.#deps.now();
-    this.#failures = Math.max(0, this.#failures - (now - this.#updatedAt) / FORGET_ONE_MS);
+    // Une horloge qui recule ne compte pas comme du temps passé.
+    this.#failures = Math.max(0, this.#failures - Math.max(0, now - this.#updatedAt) / FORGET_ONE_MS);
     this.#updatedAt = now;
     if (this.#failures <= SLOW_FROM) {
       this.#slow = false;

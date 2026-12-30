@@ -338,6 +338,48 @@ describe('cadre de migrations', () => {
     assert.equal(snapshotFile(path), before);
   });
 
+  it('retire une copie de sécurité restée incomplète', () => {
+    const { dir, path } = fileDatabase('v2-plain.sql');
+    const steps: MigrationStep[] = [{ version: 3, description: 'x', up: () => undefined }];
+    const partial = (_db: DatabaseSync, target: string): void => {
+      writeFileSync(target, 'début de copie');
+      throw new Error('database or disk is full');
+    };
+    assert.throws(() => openDatabase(path, { keys: testKeys(), steps, backup: partial }), MigrationError);
+    assert.deepEqual(readdirSync(join(dir, 'backups')), []);
+  });
+
+  it('dit pourquoi la validation a échoué quand SQLite a déjà tout annulé', () => {
+    const db = loadFixture('v2-plain.sql');
+    const before = snapshot(db);
+    const exec = db.exec.bind(db);
+    db.exec = (sql) => {
+      if (sql === 'COMMIT') {
+        exec('ROLLBACK');
+        throw new Error('database or disk is full');
+      }
+      exec(sql);
+    };
+    const steps: MigrationStep[] = [{ version: 50, description: 'étape factice', up: (context) => context.db.exec('DELETE FROM files') }];
+    assert.throws(() => migrate(db, { steps }), (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.match(error.message, /database or disk is full.*Aucune modification/);
+      return true;
+    });
+    assert.equal(snapshot(db), before);
+    db.close();
+  });
+
+  it('dit quoi faire quand le fichier de la base est abîmé', () => {
+    const { path } = fileDatabase('v2-plain.sql');
+    writeFileSync(path, 'x'.repeat(8192));
+    assert.throws(() => openDatabase(path, { keys: testKeys() }), (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.match(error.message, /abîmé.*Sauvegardes et restauration/s);
+      return true;
+    });
+  });
+
   it('refuse une base créée par une version plus récente', () => {
     const db = new DatabaseSync(':memory:');
     db.exec('PRAGMA user_version = 999');

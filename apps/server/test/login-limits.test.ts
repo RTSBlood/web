@@ -130,6 +130,32 @@ describe('limite d’essais de connexion', () => {
     }
   });
 
+  it('garde ses limites quand l’horloge du serveur recule', async () => {
+    let clock = Date.parse('2026-12-01T12:00:00Z');
+    const pauses: number[] = [];
+    const server = await startServer({
+      config: { trustProxy: 1 },
+      now: () => clock,
+      sleep: (ms) => {
+        pauses.push(ms);
+        return Promise.resolve();
+      },
+    });
+    try {
+      for (let essay = 0; essay < 5; essay += 1) {
+        await signIn(server, { address: '203.0.113.9', password: 'faux' });
+      }
+      assert.equal((await signIn(server, { address: '203.0.113.9' })).status, 429);
+      clock -= 24 * 60 * MINUTE;
+      const later = await signIn(server, { address: '203.0.113.9' });
+      assert.ok(later.status === 204 || Number(later.headers.get('retry-after')) <= 300, 'cinq minutes d’attente au plus');
+      assert.equal((await signIn(server, { address: '192.0.2.50' })).status, 204);
+      assert.ok(pauses.every((ms) => ms <= 5_000), `attentes : ${pauses.join(', ')}`);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('suit un nombre borné d’adresses et oublie celles dont la fenêtre est passée', () => {
     let clock = 0;
     const limiter = new AttemptLimiter(5, 5 * MINUTE, () => clock);

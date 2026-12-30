@@ -54,10 +54,6 @@ describe('donnée illisible', () => {
       assert.equal((await server.request(`${base}/files/${broken.id}/preview`)).status, 409);
       assert.equal((await server.request(`${base}/files/${healthy.id}/download`)).status, 200);
       assert.equal((await create(folder.id, 'nouveau.jpg', 'file')).name, 'nouveau.jpg');
-      // Archive du dossier : tout ce qui est lisible.
-      const archive = await json<{ url: string }>(server.request(`${base}/archives`, { method: 'POST', json: { ids: [folder.id] } }), 201);
-      const zip = Buffer.from(await (await server.request(archive.url)).arrayBuffer()).toString('utf8');
-      assert.ok(zip.includes('Photos/intact.jpg') && zip.includes('Photos/nouveau.jpg') && !/illisible/i.test(zip));
 
       const moved = await json<{ item: TrashItem }>(server.request(`${base}/files/${broken.id}/trash`, { method: 'POST' }));
       assert.equal(moved.item.unreadable, true);
@@ -66,6 +62,32 @@ describe('donnée illisible', () => {
       await server.purger.idle();
       assert.deepEqual(await trash(), []);
       assert.equal((await list()).length, 3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('une archive contient tout ce qui est lisible, et dit ce qui manque', async () => {
+    const { server, base, create } = await setup();
+    const archive = async (id: number): Promise<{ omitted: string[]; zip: string }> => {
+      const { url, omitted } = await json<{ url: string; omitted: string[] }>(server.request(`${base}/archives`, { method: 'POST', json: { ids: [id] } }), 201);
+      const response = await server.request(url);
+      assert.equal(response.status, 200);
+      return { omitted, zip: Buffer.from(await response.arrayBuffer()).toString('latin1') };
+    };
+    try {
+      const folder = await create(null, 'Photos', 'directory');
+      await create(folder.id, 'intact.jpg', 'file');
+      assert.deepEqual((await archive(folder.id)).omitted, []);
+      const [name, content, key] = [await create(folder.id, 'nom.jpg', 'file'), await create(folder.id, 'morceaux.jpg', 'file'), await create(folder.id, 'cle.jpg', 'file')];
+      damage(server, 'files', 'name', name.id);
+      server.db.prepare('UPDATE files SET content = ? WHERE id = ?').run(server.cipher.encrypt('files', 'content', content.id, 'pas une liste'), content.id);
+      damage(server, 'files', 'file_key', key.id);
+      const { omitted, zip } = await archive(folder.id);
+      assert.equal(omitted.length, 3);
+      assert.ok(omitted.includes('morceaux.jpg') && omitted.includes('cle.jpg') && omitted.some((label) => /illisible/i.test(label)));
+      assert.ok(zip.includes('Photos/intact.jpg'));
+      assert.ok(!zip.includes('morceaux.jpg') && !zip.includes('cle.jpg') && !/illisible/i.test(zip));
     } finally {
       await server.close();
     }

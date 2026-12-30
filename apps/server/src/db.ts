@@ -1,13 +1,15 @@
-import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName, normalizeName, parseChunks, validateStoredName, type FileType } from '@disbox/shared';
 import type { KeyProvider } from './crypto/at-rest.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
-import { WrongMasterKeyError } from './crypto/master-key.ts';
+import { MasterKeyError, WrongMasterKeyError } from './crypto/master-key.ts';
 import { findPlainValues, sealPlainValues } from './encrypt-database.ts';
 import { BACKUP_REQUIRED_SETTING, PASSKEY_REVIEW_SETTING, REWRITE_SETTING, SettingsRepo } from './settings.ts';
+import { isDamagedDatabase } from './storage-errors.ts';
+import { rollback } from './transaction.ts';
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -531,12 +533,44 @@ function freeCopyPath(directory: string, reason: string, date: Date): string {
   return path;
 }
 
+/** Écrit une copie de la base ; une copie restée incomplète (disque plein) est retirée, pour ne pas passer pour bonne. */
+function writeCopy(db: DatabaseSync, path: string, copy: (db: DatabaseSync, target: string) => void): void {
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    copy(db, path);
+  } catch (error) {
+    rmSync(path, { force: true });
+    throw error;
+  }
+}
+
 /** Copie de sécurité, dans `backups/`, avant une commande qui modifie ou remplace la base ; renvoie son chemin. */
 export function copyDatabase(db: DatabaseSync, dataDir: string, reason: string): string {
   const path = freeCopyPath(join(dataDir, 'backups'), reason, new Date());
-  mkdirSync(dirname(path), { recursive: true });
-  vacuumInto(db, path);
+  writeCopy(db, path, vacuumInto);
   return path;
+}
+
+/**
+ * Pour une commande qui demande que Disbox soit arrêté : quitte le mode WAL, ce que SQLite n'accepte que si aucun
+ * autre programme n'a la base ouverte.
+ */
+export function requireExclusiveUse(db: DatabaseSync): void {
+  const SQLITE_BUSY = 5;
+  let mode: string | undefined;
+  db.exec('PRAGMA busy_timeout = 0');
+  try {
+    ({ journal_mode: mode } = db.prepare('PRAGMA journal_mode = DELETE').get() as { journal_mode: string });
+  } catch (error) {
+    if (((error as { errcode?: number }).errcode ?? 0) % 256 !== SQLITE_BUSY) {
+      throw error;
+    }
+  }
+  if (mode !== 'delete') {
+    throw new MasterKeyError(
+      'La base est utilisée par un autre programme : arrêtez Disbox (docker compose stop disbox), puis recommencez. Rien n’a été modifié.',
+    );
+  }
 }
 
 /**
@@ -598,8 +632,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   if (options.backupDir && existing) {
     backupPath = freeCopyPath(options.backupDir, `v${target}`, date);
     try {
-      mkdirSync(dirname(backupPath), { recursive: true });
-      (options.backup ?? vacuumInto)(db, backupPath);
+      writeCopy(db, backupPath, options.backup ?? vacuumInto);
     } catch (error) {
       throw new MigrationError(
         `Impossible de créer la copie de sécurité avant migration (${backupPath}) : vérifiez l'espace disque et les droits d'écriture. La base n'a pas été modifiée.`,
@@ -672,7 +705,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
     db.exec(`PRAGMA user_version = ${target}`);
     db.exec('COMMIT');
   } catch (error) {
-    db.exec('ROLLBACK');
+    rollback(db);
     const where = step ? `à l'étape ${step.version} (${step.description})` : 'pendant la vérification';
     const reason = error instanceof Error ? error.message : String(error);
     throw new MigrationError(
@@ -729,6 +762,13 @@ export function openDatabase(path: string, options: OpenOptions): Store {
     opened = openConnected(db, path, options);
   } catch (error) {
     db.close();
+    if (isDamagedDatabase(error)) {
+      throw new MigrationError(
+        `Le fichier de la base est abîmé (${path}) : remettez une copie saine, ou restaurez une sauvegarde depuis Discord (README, ` +
+          '« Sauvegardes et restauration »). Rien n’a été modifié.',
+        { cause: error },
+      );
+    }
     throw error;
   }
   if (opened) {
@@ -738,7 +778,7 @@ export function openDatabase(path: string, options: OpenOptions): Store {
   // par exemple une clé générée au premier démarrage avant que DISBOX_MASTER_KEY soit renseignée :
   // rien n'y est à perdre, la base est mise de côté et recréée avec la clé fournie.
   db.close();
-  const aside = setAsideDatabase(path, options.now?.() ?? new Date());
+  const aside = setAsideDatabase(path, 'changement-de-cle', options.now?.() ?? new Date());
   options.onSetAside?.(aside);
   return openDatabase(path, options);
 }
@@ -749,8 +789,8 @@ function isEmptyInstallation(db: DatabaseSync): boolean {
 }
 
 /** Déplace la base (et ses fichiers WAL) dans `backups/` ; renvoie le nouveau chemin. */
-function setAsideDatabase(path: string, date: Date): string {
-  const target = freeCopyPath(join(dirname(path), 'backups'), 'changement-de-cle', date);
+export function setAsideDatabase(path: string, reason: string, date = new Date()): string {
+  const target = freeCopyPath(join(dirname(path), 'backups'), reason, date);
   mkdirSync(dirname(target), { recursive: true });
   renameSync(path, target);
   for (const suffix of ['-wal', '-shm']) {
@@ -770,10 +810,11 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
     db.exec('PRAGMA journal_mode = WAL');
   }
   const keyringExists = hasKeyring(db);
-  if (keyringExists && schemaVersion(db) < FIRST_KEYRING_SCHEMA) {
+  if (keyringExists !== isEncryptedSchema(schemaVersion(db))) {
     throw new MigrationError(
-      'La base est incohérente : elle a un trousseau, mais annonce un schéma sans chiffrement. Elle a été modifiée hors de ' +
-        'Disbox : remettez une copie saine. Rien n’a été modifié.',
+      `La base est incohérente : ${
+        keyringExists ? 'elle a un trousseau, mais annonce un schéma sans chiffrement' : 'elle est chiffrée, mais son trousseau a disparu'
+      }. Elle a été modifiée hors de Disbox : remettez une copie saine. Rien n’a été modifié.`,
     );
   }
   const provider = typeof options.keys === 'function' ? options.keys(keyringExists) : options.keys;

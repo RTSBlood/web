@@ -9,6 +9,7 @@ import { MigrationError } from './db.ts';
 import { createLogger } from './logger.ts';
 import { removeLegacySessionSecret } from './sessions.ts';
 import { openStore, type OpenedStore } from './store.ts';
+import { removeTemporaryCopies } from './temporary-files.ts';
 
 // Base, copies et fichiers temporaires : réservés au compte qui exécute Disbox.
 process.umask(0o077);
@@ -53,6 +54,7 @@ try {
 }
 const { db } = store;
 removeLegacySessionSecret(config.dataDir, logger);
+removeTemporaryCopies(config.dataDir);
 const app = createApp({
   config,
   db,

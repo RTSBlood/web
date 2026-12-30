@@ -13,6 +13,7 @@ import { HttpError } from './errors.ts';
 import { citedMessageIds, unreadableName, type FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
 import { PURGE_SUSPENDED_SETTING, SettingsRepo } from './settings.ts';
+import { rollbackTo } from './transaction.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -64,8 +65,7 @@ export class TrashRepo {
       this.#db.prepare('UPDATE files SET original_parent_id = parent_id, parent_id = NULL WHERE user_id = ? AND id = ?').run(driveId, id);
       this.#db.exec('RELEASE trash');
     } catch (error) {
-      this.#db.exec('ROLLBACK TO trash');
-      this.#db.exec('RELEASE trash');
+      rollbackTo(this.#db, 'trash');
       throw error;
     }
     return this.#item(driveId, id);
@@ -117,8 +117,7 @@ export class TrashRepo {
         .run(driveId, rootId);
       this.#db.exec('RELEASE restore');
     } catch (error) {
-      this.#db.exec('ROLLBACK TO restore');
-      this.#db.exec('RELEASE restore');
+      rollbackTo(this.#db, 'restore');
       throw error;
     }
     const [file] = this.#files.list(driveId).filter((entry) => entry.id === rootId);
@@ -243,6 +242,10 @@ export class TrashPurger {
 
   /** L'utilisateur a vérifié la base restaurée : les suppressions reprennent. */
   resume(): void {
+    if (this.#deps.retentionDays === 0) {
+      // Sans durée de conservation, ce qui est resté à la corbeille pendant la suspension part maintenant.
+      this.#deps.db.prepare("UPDATE files SET status = 'deleting' WHERE deleted_at IS NOT NULL").run();
+    }
     this.#settings.remove(PURGE_SUSPENDED_SETTING);
     this.schedule();
   }

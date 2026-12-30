@@ -56,9 +56,11 @@ function logMigration(logger: Logger, report: MigrationReport): void {
 }
 
 const plainValuesWarning = (count: number): string =>
-  (count > 1 ? `${count} valeurs de la base ne sont pas chiffrées` : 'Une valeur de la base n’est pas chiffrée') +
-  ' : elles n’ont pas été écrites par Disbox, qui ne les lit pas. Pour les examiner, puis les chiffrer si vous les ' +
-  'reconnaissez : npm run db:repair -w @disbox/server (voir le README).';
+  (count > 1
+    ? `${count} valeurs de la base ne sont pas chiffrées : elles n’ont pas été écrites par Disbox, qui ne les lit pas. Pour les ` +
+      'examiner, puis les chiffrer si vous les reconnaissez'
+    : 'Une valeur de la base n’est pas chiffrée : elle n’a pas été écrite par Disbox, qui ne la lit pas. Pour l’examiner, puis ' +
+      'la chiffrer si vous la reconnaissez') + ' : npm run db:repair -w @disbox/server (voir le README).';
 
 /**
  * Ouverture complète de la base au démarrage (serveur et outils en ligne de commande) : contrôle de

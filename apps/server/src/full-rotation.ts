@@ -16,9 +16,10 @@ import type { Config } from './config.ts';
 import { FIELD_PREFIX, FieldCipher, FieldDecryptionError, isSealedField, type RowId } from './crypto/envelope.ts';
 import { replaceKeyring, unlockKeyring } from './crypto/keyring.ts';
 import { DEFAULT_KDF, MasterKeyError, findMasterKey, readMasterKeyText, type KdfParams, type MasterKeySource } from './crypto/master-key.ts';
-import { SCHEMA_VERSION, copyDatabase, fileSchemaVersion, quickCheck, rewriteOnce } from './db.ts';
+import { SCHEMA_VERSION, copyDatabase, fileSchemaVersion, quickCheck, requireExclusiveUse, rewriteOnce } from './db.ts';
 import { forgetSessions } from './sessions.ts';
 import { BACKUP_REQUIRED_SETTING, REWRITE_SETTING, SettingsRepo } from './settings.ts';
+import { rollback } from './transaction.ts';
 
 export interface FullRotationOptions {
   readonly config: Config;
@@ -170,25 +171,6 @@ function countValuesOf(db: DatabaseSync, keyIds: readonly string[]): number {
   return total;
 }
 
-/** Quitte le mode WAL : SQLite ne l'accepte que si aucun autre programme n'a la base ouverte. */
-function requireExclusiveUse(db: DatabaseSync): void {
-  const SQLITE_BUSY = 5;
-  let mode: string | undefined;
-  db.exec('PRAGMA busy_timeout = 0');
-  try {
-    ({ journal_mode: mode } = db.prepare('PRAGMA journal_mode = DELETE').get() as { journal_mode: string });
-  } catch (error) {
-    if (((error as { errcode?: number }).errcode ?? 0) % 256 !== SQLITE_BUSY) {
-      throw error;
-    }
-  }
-  if (mode !== 'delete') {
-    throw new MasterKeyError(
-      'La base est utilisée par un autre programme : arrêtez Disbox (docker compose stop disbox), puis recommencez. Rien n’a été modifié.',
-    );
-  }
-}
-
 interface Rotated {
   readonly keyId: string;
   readonly values: number;
@@ -226,7 +208,7 @@ function rotateInTransaction(db: DatabaseSync, from: FieldCipher, before: Inspec
     db.exec('COMMIT');
     return { keyId: created.id, values: after.values };
   } catch (error) {
-    db.exec('ROLLBACK');
+    rollback(db);
     const reason = error instanceof Error ? error.message : String(error);
     throw new MasterKeyError(`La rotation a échoué : ${reason}. Aucune modification n’a été enregistrée.`, { cause: error });
   }

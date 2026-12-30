@@ -31,6 +31,7 @@ import {
   type SerializedKeyPair,
 } from './hybrid-kem.ts';
 import { DEFAULT_KDF, MasterKeyError, WrongMasterKeyError, deriveKek, isKdfParams, newKdfParams, type KdfParams } from './master-key.ts';
+import { rollback } from '../transaction.ts';
 
 export const CREATE_KEYRING = `
 CREATE TABLE IF NOT EXISTS keyring (
@@ -377,7 +378,7 @@ export function rewrapKeyring(
     db.exec('COMMIT');
     return keys.size;
   } catch (error) {
-    db.exec('ROLLBACK');
+    rollback(db);
     throw error;
   }
 }

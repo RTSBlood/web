@@ -327,6 +327,18 @@ export class FilesRepo {
     this.#db.prepare('DELETE FROM files WHERE user_id = ? AND id = ?').run(driveId, id);
   }
 
+  /** Ce qu'il faut pour lire un fichier, ou `null` si une de ses données chiffrées est illisible. */
+  tryOpen(driveId: string, id: number): { readonly detail: FileDetail; readonly fileKey: Buffer | null } | null {
+    try {
+      return { detail: this.detail(driveId, id), fileKey: this.fileKey(driveId, id) };
+    } catch (error) {
+      if (error instanceof HttpError && error.code === 'CONFLICT') {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   /** Clé de chiffrement du contenu d'un fichier, ou `null` s'il est en clair sur Discord. */
   fileKey(driveId: string, id: number): Buffer | null {
     const row = this.#db.prepare('SELECT file_key FROM files WHERE user_id = ? AND id = ? AND deleted_at IS NULL').get(driveId, id) as

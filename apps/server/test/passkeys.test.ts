@@ -328,6 +328,26 @@ describe('passkeys', () => {
     }
   });
 
+  it('permet encore de se connecter quand la base refuse l’écriture', async () => {
+    const { server, owner, identity } = await setup();
+    try {
+      const key = new SoftwareAuthenticator();
+      assert.equal((await register(owner, key, identity)).status, 201);
+      server.db.exec('PRAGMA query_only = ON');
+      const refused = await register(owner, new SoftwareAuthenticator(), identity, 'Autre téléphone');
+      assert.equal(refused.status, 500);
+      assert.match(await errorOf(refused), /place libre/);
+      const browser = new TestBrowser(server);
+      assert.equal((await signIn(browser, key, identity)).status, 204);
+      assert.equal((await browser.request('/api/drives')).status, 200);
+      server.db.exec('PRAGMA query_only = OFF');
+      assert.equal((await signIn(new TestBrowser(server), key, identity)).status, 204);
+    } finally {
+      server.db.exec('PRAGMA query_only = OFF');
+      await server.close();
+    }
+  });
+
   it('invite à relire les clés d’accès après la mise à jour, une seule fois', async () => {
     const { path } = encryptedFixtureFile(dirs);
     const { server, owner } = await setup({ store: openDatabase(path, { keys: testKeys() }) });
@@ -340,6 +360,16 @@ describe('passkeys', () => {
       assert.equal(await review(), false);
     } finally {
       await server.close();
+    }
+    // Toutes les clés reprises ont été supprimées : il n'y a plus rien à relire.
+    const { path: other } = encryptedFixtureFile(dirs);
+    const emptied = await setup({ store: openDatabase(other, { keys: testKeys() }) });
+    try {
+      const { id } = emptied.server.db.prepare('SELECT id FROM passkeys').get() as { id: string };
+      assert.equal((await emptied.owner.request(`/api/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE', json: { password: PASSWORD } })).status, 204);
+      assert.equal((await json<PasskeyOverview>(await emptied.owner.request('/api/passkeys'))).reviewNeeded, false);
+    } finally {
+      await emptied.server.close();
     }
     const fresh = await setup();
     try {

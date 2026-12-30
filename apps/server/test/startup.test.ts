@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,6 +84,21 @@ describe('démarrage du serveur', () => {
       for (const file of files) {
         assert.equal(statSync(join(dataDir, file)).mode & 0o077, 0, file);
       }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('efface au démarrage les copies temporaires laissées par un arrêt brutal, et rien d’autre', async () => {
+    const dataDir = newDataDir();
+    const temporary = join(dataDir, 'tmp');
+    mkdirSync(temporary);
+    for (const name of ['instantane-20261230-101500-7.db', 'restauration-0123456789abcdef.db', 'restauration-0123456789abcdef.db-journal', 'notes.txt']) {
+      writeFileSync(join(temporary, name), 'x');
+    }
+    const server = await startProcess(dataDir);
+    try {
+      assert.deepEqual(readdirSync(temporary), ['notes.txt']);
     } finally {
       await server.stop();
     }

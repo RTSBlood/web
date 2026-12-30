@@ -25,6 +25,7 @@ import type { PasskeyInfo } from '@disbox/shared';
 import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError, validationError } from './errors.ts';
 import { PASSKEY_REVIEW_SETTING, SettingsRepo } from './settings.ts';
+import { storageProblem, tryWrite } from './storage-errors.ts';
 import type { Site } from './site.ts';
 
 const CHALLENGE_TTL_MS = 5 * 60_000;
@@ -194,6 +195,10 @@ export class PasskeyService {
     if (Number(result.changes) === 0) {
       throw new HttpError('NOT_FOUND', 'Clé d’accès introuvable.');
     }
+    if (this.#db.prepare('SELECT 1 FROM passkeys LIMIT 1').get() === undefined) {
+      // Plus aucune clé reprise : la liste n'est plus à relire.
+      this.#settings.remove(PASSKEY_REVIEW_SETTING);
+    }
   }
 
   #userId(): string {
@@ -288,6 +293,9 @@ export class PasskeyService {
           now,
         );
     } catch (error) {
+      if (storageProblem(error) !== null) {
+        throw error;
+      }
       throw new HttpError('CONFLICT', 'Cette clé d’accès est déjà enregistrée.', { cause: error });
     }
     return { id: info.credential.id, name: label, createdAt: now, lastUsedAt: null, backedUp: info.credentialBackedUp, unreadable: false };
@@ -349,14 +357,13 @@ export class PasskeyService {
       if (!verification.authenticationInfo.userVerified) {
         return 'unverified';
       }
-      this.#db
-        .prepare('UPDATE passkeys SET counter = ?, last_used_at = ?, backed_up = ? WHERE id = ?')
-        .run(
-          verification.authenticationInfo.newCounter,
-          new Date(this.#now()).toISOString(),
-          verification.authenticationInfo.credentialBackedUp ? 1 : 0,
-          row.id,
-        );
+      const { newCounter, credentialBackedUp } = verification.authenticationInfo;
+      // Un disque plein n'empêche pas de se connecter : le compteur suivant restera plus grand que celui-ci.
+      tryWrite(() =>
+        this.#db
+          .prepare('UPDATE passkeys SET counter = ?, last_used_at = ?, backed_up = ? WHERE id = ?')
+          .run(newCounter, new Date(this.#now()).toISOString(), credentialBackedUp ? 1 : 0, row.id),
+      );
       return 'ok';
     } catch {
       return 'invalid';

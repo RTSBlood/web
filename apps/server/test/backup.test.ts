@@ -214,6 +214,46 @@ describe('sauvegardes chiffrées sur Discord', () => {
     }
   });
 
+  it('ne garde que le dernier échec de chaque disque', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    let clock = Date.parse('2026-12-20T10:00:00Z');
+    const { instance } = await server(discord, { now: () => clock });
+    try {
+      await addDrive(instance);
+      await backupNow(instance);
+      const { manifestId } = (await overview(instance)).drives[0]?.last ?? {};
+      instance.db.prepare('UPDATE keyring SET created_at = ?').run('2020-01-01T00:00:00.000Z');
+      for (let round = 0; round < 3; round += 1) {
+        clock += 3_600_000;
+        await instance.backups.run({ force: true });
+      }
+      const rows = instance.db.prepare('SELECT status, manifest_id, created_at FROM backups ORDER BY id').all() as Record<string, string | null>[];
+      assert.deepEqual(rows.map((row) => row.status), ['complete', 'failed']);
+      assert.equal(rows[0]?.manifest_id, manifestId, 'sauvegarde réussie gardée');
+      assert.equal(rows[1]?.created_at, new Date(clock).toISOString());
+    } finally {
+      await instance.close();
+    }
+  });
+
+  it('dit en français qu’une sauvegarde a été interrompue par l’arrêt du serveur', async () => {
+    const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
+    const { instance } = await server(discord);
+    try {
+      await addDrive(instance);
+      discord.latencyMs = 200;
+      const running = instance.backups.run({ force: true });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      instance.backups.stop();
+      await running;
+      const last = (await overview(instance)).drives[0]?.last;
+      assert.equal(last?.status, 'failed');
+      assert.match(last?.error ?? '', /arrêt du serveur/);
+    } finally {
+      await instance.close();
+    }
+  });
+
   it('garde une sauvegarde terminée même si le nettoyage des anciennes échoue', async () => {
     const discord = new FakeDiscord(WEBHOOK_ID, WEBHOOK_TOKEN);
     let clock = Date.parse('2026-12-20T10:00:00Z');

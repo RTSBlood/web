@@ -35,7 +35,7 @@ import { OldBackupFormatError } from './crypto/backup-format.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
 import { WrongMasterKeyError } from './crypto/master-key.ts';
 import { fileSchemaVersion, isEncryptedSchema, schemaVersion } from './db.ts';
-import { ArchiveTokens, archiveItems, archiveName, readArchiveIds, selectedRoots } from './archives.ts';
+import { ArchiveTokens, archiveName, buildArchive, readArchiveIds, type Archive } from './archives.ts';
 import { deviceLabel } from './device-label.ts';
 import { contentDisposition, responseSink, sendFileDownload } from './download.ts';
 import { DrivesRepo } from './drives-repo.ts';
@@ -57,7 +57,7 @@ import { PASSKEYS_NEED_ORIGIN, PasskeyService, passkeyRefusal } from './passkeys
 import { prepareRestore, type PreparedRestore } from './restore.ts';
 import { SessionStore } from './sessions.ts';
 import { Site } from './site.ts';
-import { storageProblem } from './storage-errors.ts';
+import { storageProblem, tryWrite } from './storage-errors.ts';
 import { TrashPurger, TrashRepo } from './trash.ts';
 import { readPositiveId } from './validate.ts';
 import { ZipWriter, archiveSize, writeArchive } from './zip.ts';
@@ -201,9 +201,11 @@ export function createApp({
     return count === 0
       ? []
       : [
-          (count > 1 ? `${count} clés d’accès ignorées` : 'Une clé d’accès ignorée') +
-            ' : ligne abîmée, ou non enregistrée par ce Disbox. Paramètres → Clés d’accès : supprimez-la, puis ajoutez-la à nouveau si ' +
-            'c’est la vôtre.',
+          count > 1
+            ? `${count} clés d’accès ignorées : lignes abîmées, ou non enregistrées par ce Disbox. Paramètres → Clés d’accès : ` +
+              'supprimez-les, puis ajoutez à nouveau celles qui sont à vous.'
+            : 'Une clé d’accès ignorée : ligne abîmée, ou non enregistrée par ce Disbox. Paramètres → Clés d’accès : ' +
+              'supprimez-la, puis ajoutez-la à nouveau si c’est la vôtre.',
         ];
   };
   for (const warning of ignoredPasskeysWarning()) {
@@ -282,7 +284,7 @@ export function createApp({
     const secure = site.isSecure(req);
     const previous = sessions.find(sessionTokenOf(req, secure));
     if (previous) {
-      sessions.close(previous.id);
+      tryWrite(() => sessions.close(previous.id));
     }
     const device = deviceLabel(req.get('user-agent'));
     setSessionCookie(res, sessions.create(device), secure, config.sessionTtlMs);
@@ -555,7 +557,12 @@ export function createApp({
   api.get('/drives/:driveId/files', (req, res) => {
     const id = driveParam(req);
     drives.get(id);
-    res.json({ files: files.list(id), trashCount: trash.count(id), damaged: integrity.damagedFiles(id) });
+    res.json({
+      files: files.list(id),
+      trashCount: trash.count(id),
+      damaged: integrity.damagedFiles(id),
+      purgeSuspended: purger.suspendedSince !== null,
+    });
   });
 
   api.post('/drives/:driveId/files', (req, res) => {
@@ -609,15 +616,23 @@ export function createApp({
     });
   });
 
-  /** Prépare une archive ZIP (dossier ou sélection) ; le navigateur la télécharge ensuite par un lien. */
+  const archiveOf = (driveId: string, ids: readonly number[], signal: AbortSignal): Archive => {
+    const client = clientFor(driveId);
+    return buildArchive(files, driveId, ids, (fileKey) => ({ client, fetch: fetchImpl, logger, fileKey }), signal);
+  };
+
+  /**
+   * Prépare une archive ZIP (dossier ou sélection) ; le navigateur la télécharge ensuite par un lien.
+   * `omitted` : fichiers illisibles, absents de l'archive.
+   */
   api.post('/drives/:driveId/archives', (req, res) => {
     const driveId = driveParam(req);
     drives.get(driveId);
     const ids = readArchiveIds(req.body);
-    const roots = selectedRoots(files.list(driveId), ids);
+    const { roots, omitted } = archiveOf(driveId, ids, new AbortController().signal);
     const name = archiveName(roots, new Date(now()));
     const token = archives.create(driveId, ids, name);
-    res.status(201).json({ name, url: `/api/drives/${driveId}/archives/${token}/download` });
+    res.status(201).json({ name, url: `/api/drives/${driveId}/archives/${token}/download`, omitted });
   });
 
   /**
@@ -634,8 +649,7 @@ export function createApp({
       }
     });
     const { signal } = controller;
-    const client = clientFor(driveId);
-    const items = archiveItems(files, driveId, pending.ids, (fileKey) => ({ client, fetch: fetchImpl, logger, fileKey }), signal);
+    const { items } = archiveOf(driveId, pending.ids, signal);
     const size = await archiveSize(items);
     res.status(200);
     res.setHeader('Content-Type', 'application/zip');
@@ -717,8 +731,9 @@ export function createApp({
     if (error instanceof OldBackupFormatError) {
       return new HttpError(
         'CONFLICT',
-        `${message} Si vous êtes sûr qu’elle vient de vous, restaurez-la avec la commande : npm run restore -w @disbox/server -- ` +
-          '"<URL du webhook>" --allow-old-format (README, « Sauvegardes et restauration »).',
+        `${message} Si vous êtes sûr qu’elle vient de vous, écrivez l’URL du webhook dans webhook.txt, puis relisez la sauvegarde ` +
+          'avec la commande : npm run restore -w @disbox/server -- --webhook-file=webhook.txt --allow-old-format ' +
+          '(README, « Sauvegardes et restauration »).',
         { cause: error },
       );
     }
@@ -844,8 +859,8 @@ export function createApp({
     if (purger.suspendedSince !== null) {
       throw new HttpError(
         'CONFLICT',
-        'Les suppressions définitives sont suspendues depuis la restauration de la base. Vérifiez vos fichiers, puis reprenez-les ' +
-          'dans Paramètres → Sauvegardes.',
+        'Les suppressions définitives sont suspendues depuis la restauration de la base. Vérifiez vos fichiers, puis reprenez ' +
+          'les suppressions dans Paramètres → Sauvegardes.',
       );
     }
   };

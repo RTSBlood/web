@@ -68,7 +68,7 @@ export function archiveName(entries: readonly FileEntry[], now: Date): string {
 }
 
 /** Éléments sélectionnés, après retrait de ceux déjà compris dans un dossier sélectionné. */
-export function selectedRoots(files: readonly FileEntry[], ids: readonly number[]): FileEntry[] {
+function selectedRoots(files: readonly FileEntry[], ids: readonly number[]): FileEntry[] {
   const byId = new Map(files.map((file) => [file.id, file]));
   const selected = new Set(ids);
   const roots: FileEntry[] = [];
@@ -93,17 +93,25 @@ export function selectedRoots(files: readonly FileEntry[], ids: readonly number[
   return roots;
 }
 
+export interface Archive {
+  /** Éléments sélectionnés, sans ceux déjà compris dans un dossier sélectionné. */
+  readonly roots: readonly FileEntry[];
+  readonly items: readonly ArchiveItem[];
+  /** Noms des fichiers laissés de côté parce que leurs métadonnées sont illisibles. */
+  readonly omitted: readonly string[];
+}
+
 /**
- * Arborescence à mettre dans le ZIP : dossiers (vides compris) et fichiers complets, noms rendus
- * compatibles avec Windows et départagés. Les envois inachevés et les fichiers illisibles sont ignorés.
+ * Contenu du ZIP : dossiers (vides compris) et fichiers complets, noms rendus compatibles avec Windows et
+ * départagés. Les envois inachevés sont ignorés ; les fichiers illisibles aussi, et leurs noms sont donnés.
  */
-export function archiveItems(
+export function buildArchive(
   repo: FilesRepo,
   driveId: string,
   ids: readonly number[],
   deps: (fileKey: Buffer | null) => DownloadDeps,
   signal: AbortSignal,
-): ArchiveItem[] {
+): Archive {
   const files = repo.list(driveId);
   // Par ancienneté : en cas d'homonymes après nettoyage, le plus ancien garde son nom.
   const children = Map.groupBy(
@@ -111,11 +119,11 @@ export function archiveItems(
     (file) => file.parentId ?? 0,
   );
   const items: ArchiveItem[] = [];
+  const omitted: string[] = [];
   const visit = (entry: FileEntry, prefix: string, taken: Set<string>): void => {
-    const name = uniqueLocalName(entry.name, taken);
     const modified = new Date(entry.updatedAt);
     if (entry.type === 'directory') {
-      const path = `${prefix}${name}/`;
+      const path = `${prefix}${uniqueLocalName(entry.name, taken)}/`;
       items.push({ kind: 'directory', path, modified });
       const inner = new Set<string>();
       for (const child of children.get(entry.id) ?? []) {
@@ -123,22 +131,27 @@ export function archiveItems(
       }
       return;
     }
-    if (entry.status !== 'complete' || entry.unreadable) {
+    if (entry.status !== 'complete') {
       return;
     }
-    const detail = repo.detail(driveId, entry.id);
-    const fileKey = detail.encryption === null ? null : repo.fileKey(driveId, entry.id);
+    const readable = repo.tryOpen(driveId, entry.id);
+    if (!readable) {
+      omitted.push(entry.name);
+      return;
+    }
+    const { detail, fileKey } = readable;
     items.push({
       kind: 'file',
-      path: `${prefix}${name}`,
+      path: `${prefix}${uniqueLocalName(entry.name, taken)}`,
       modified,
       size: knownPlainSize(detail),
       write: (sink) => fileReader(detail, null, deps(fileKey), signal).pipe(sink),
     });
   };
+  const roots = selectedRoots(files, ids);
   const rootNames = new Set<string>();
-  for (const root of selectedRoots(files, ids).toSorted((a, b) => a.id - b.id)) {
+  for (const root of roots.toSorted((a, b) => a.id - b.id)) {
     visit(root, '', rootNames);
   }
-  return items;
+  return { roots, items, omitted };
 }

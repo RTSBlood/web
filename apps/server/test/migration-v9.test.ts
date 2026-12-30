@@ -157,6 +157,23 @@ describe('mise à jour d’une base chiffrée de Disbox 3.0 (schéma 8 → 9)', 
     });
   });
 
+  it('refuse une base chiffrée dont le trousseau a disparu, sans en créer un autre', () => {
+    for (const statement of ['DELETE FROM keyring', 'DROP TABLE keyring']) {
+      const { path } = encryptedFixtureFile(dirs);
+      openDatabase(path, { keys: testKeys() }).db.close();
+      const db = new DatabaseSync(path);
+      db.exec(statement);
+      db.close();
+      const before = snapshotFile(path);
+      assert.throws(() => openDatabase(path, { keys: testKeys() }), (error: unknown) => {
+        assert.ok(error instanceof MigrationError);
+        assert.match(error.message, /trousseau.*remettez une copie saine/s);
+        return true;
+      });
+      assert.equal(snapshotFile(path), before);
+    }
+  });
+
   it('refuse une base dont le schéma annoncé ne correspond pas à son trousseau', () => {
     const { path } = encryptedFixtureFile(dirs);
     // Trousseau d'avant la migration dans une base au schéma courant.

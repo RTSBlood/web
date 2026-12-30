@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
-import type { BackupOverview, BackupState, DriveSummary, FileEntry, IntegrityReport } from '@disbox/shared';
+import type { BackupOverview, BackupState, DriveSummary, FileEntry, IntegrityReport, SessionInfo } from '@disbox/shared';
 import { openDatabase } from '../src/db.ts';
 import { createLogger } from '../src/logger.ts';
 import { storageProblem } from '../src/storage-errors.ts';
 import { FakeDiscord } from './fake-discord.ts';
-import { MASTER_KEY, WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, startServer, testKeys } from './helpers.ts';
+import { MASTER_KEY, PASSWORD, WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, cookieFrom, startServer, testKeys } from './helpers.ts';
 
 const HOUR = 3_600_000;
 
@@ -177,6 +177,36 @@ describe('pannes de stockage', () => {
       const refused = await server.request(`${base}/files`, { method: 'POST', json: { parentId: null, name: 'x', type: 'directory' } });
       assert.equal(refused.status, 500);
       assert.match(((await refused.json()) as { error: { message: string } }).error.message, /base de données/);
+    } finally {
+      setReadOnly(server.db, false);
+      await server.close();
+    }
+  });
+
+  it('permet encore de se connecter, de voir sa session et de la fermer', async () => {
+    const { server } = await setup();
+    const call = (path: string, init: RequestInit = {}): Promise<Response> => fetch(`${server.url}${path}`, init);
+    const signIn = async (): Promise<string> => {
+      const response = await call('/api/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: PASSWORD }) });
+      assert.equal(response.status, 204, await response.clone().text());
+      return cookieFrom(response, 'disbox_session') ?? '';
+    };
+    const sessionsOf = async (cookie: string): Promise<SessionInfo[]> =>
+      ((await (await call('/api/sessions', { headers: { cookie } })).json()) as { sessions: SessionInfo[] }).sessions;
+    try {
+      setReadOnly(server.db, true);
+      const cookie = await signIn();
+      assert.equal((await call('/api/drives', { headers: { cookie } })).status, 200);
+      const [mine, ...others] = (await sessionsOf(cookie)).toSorted((a, b) => Number(b.current) - Number(a.current));
+      assert.equal(mine?.current, true);
+      assert.equal(others.length, 1, 'la session d’avant la panne est toujours là');
+      assert.equal((await call('/api/session', { method: 'DELETE', headers: { cookie } })).status, 204);
+      assert.equal((await call('/api/drives', { headers: { cookie } })).status, 401);
+
+      const again = await signIn();
+      setReadOnly(server.db, false);
+      assert.equal((await call('/api/sessions', { method: 'DELETE', headers: { cookie: again } })).status, 204);
+      assert.equal((await call('/api/drives', { headers: { cookie: again } })).status, 401, '« Déconnecter tous les appareils » la ferme aussi');
     } finally {
       setReadOnly(server.db, false);
       await server.close();

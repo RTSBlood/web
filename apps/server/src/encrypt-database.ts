@@ -7,6 +7,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { nextAvailableName } from '@disbox/shared';
 import { isSealedField, type FieldCipher } from './crypto/envelope.ts';
+import { rollback } from './transaction.ts';
 
 export interface SealOptions {
   /** Migration depuis une base en clair : aucune valeur n'est considérée comme déjà chiffrée. */
@@ -217,7 +218,7 @@ export function repairPlainValues(db: DatabaseSync, cipher: FieldCipher, skip: (
     db.exec('COMMIT');
     return result;
   } catch (error) {
-    db.exec('ROLLBACK');
+    rollback(db);
     throw error;
   }
 }
