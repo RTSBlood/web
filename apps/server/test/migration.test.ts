@@ -241,6 +241,76 @@ describe('cadre de migrations', () => {
     db.close();
   });
 
+  it('exécute les travaux d’après-validation hors transaction, une fois la base validée', () => {
+    const db = loadFixture('v2-plain.sql');
+    const versions: number[] = [];
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape avec travail différé',
+        up(context) {
+          context.db.exec('CREATE TABLE trace (x)');
+          context.afterCommit('réécriture de la base', () => {
+            versions.push(schemaVersion(context.db));
+            // Interdit dans une transaction : la preuve que la validation a déjà eu lieu.
+            context.db.exec('VACUUM');
+          });
+        },
+      },
+    ];
+    const report = migrate(db, { steps });
+    assert.deepEqual(versions, [9], 'exécuté une fois, au schéma cible');
+    assert.deepEqual(report?.warnings, []);
+    db.close();
+  });
+
+  it('signale un travail d’après-validation en échec sans remettre en cause la migration', () => {
+    const db = loadFixture('v2-plain.sql');
+    const done: string[] = [];
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape avec travaux différés',
+        up(context) {
+          context.db.exec('CREATE TABLE trace (x)');
+          context.afterCommit('réécriture de la base', () => {
+            throw new Error('espace disque insuffisant');
+          });
+          context.afterCommit('travail suivant', () => done.push('fait'));
+        },
+      },
+    ];
+    const report = migrate(db, { steps });
+    assert.equal(schemaVersion(db), 9, 'base migrée et validée');
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'trace'").get());
+    assert.equal(report?.warnings.length, 1);
+    assert.match(report?.warnings[0] ?? '', /réécriture de la base.*espace disque insuffisant/);
+    assert.deepEqual(done, ['fait'], 'les autres travaux ont lieu');
+    db.close();
+  });
+
+  it('n’exécute aucun travail d’après-validation si la migration est annulée', () => {
+    const db = loadFixture('v2-plain.sql');
+    const before = snapshot(db);
+    const done: string[] = [];
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape refusée',
+        up(context) {
+          context.afterCommit('travail différé', () => done.push('fait'));
+          context.check('contrôle', () => {
+            throw new Error('refus');
+          });
+        },
+      },
+    ];
+    assert.throws(() => migrate(db, { steps }), /vérification « contrôle » : refus/);
+    assert.deepEqual(done, []);
+    assert.equal(snapshot(db), before);
+    db.close();
+  });
+
   it('refuse de migrer si les références de dossiers sont cassées', () => {
     const db = loadFixture('v2-plain.sql');
     const steps: MigrationStep[] = [

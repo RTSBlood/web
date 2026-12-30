@@ -37,6 +37,9 @@ function logMigration(logger: Logger, report: MigrationReport): void {
     report.stats.converted > 0 ? `${count.format(report.stats.converted)} éléments convertis ou renommés` : null,
   ].filter((detail) => detail !== null);
   logger.info(`Migration v${report.from} → v${report.to} réussie${details.length > 0 ? ` (${details.join(', ')})` : ''}`);
+  for (const warning of report.warnings) {
+    logger.warn(warning);
+  }
   if (report.backupPath) {
     logger.warn(
       `Copie de la base d'avant migration : ${report.backupPath}. Elle n'est pas chiffrée (elle contient les webhooks ` +

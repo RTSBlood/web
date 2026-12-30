@@ -184,6 +184,11 @@ export interface MigrationContext {
   row(): void;
   /** Vérification exécutée après toutes les étapes, avant `COMMIT` ; lever une erreur annule tout. */
   check(label: string, verify: () => void): void;
+  /**
+   * Travail exécuté après `COMMIT`, hors transaction (réécriture du fichier, par exemple). La base est
+   * alors déjà migrée et valide : un échec donne un avertissement, jamais un arrêt.
+   */
+  afterCommit(label: string, run: () => void): void;
   /** Chiffreur de la base (crée le trousseau au besoin, dans la transaction). */
   cipher(): FieldCipher;
 }
@@ -407,6 +412,8 @@ export interface MigrationReport {
   /** Copie de la base d'avant migration (non chiffrée), ou `null` pour une base neuve. */
   readonly backupPath: string | null;
   readonly stats: MigrationStats;
+  /** Travaux d'après-validation qui ont échoué : la base est migrée et utilisable malgré tout. */
+  readonly warnings: readonly string[];
 }
 
 export function schemaVersion(db: DatabaseSync): number {
@@ -443,7 +450,8 @@ function quickCheck(db: DatabaseSync): void {
 /**
  * Amène la base au schéma courant. Base existante : copie de sécurité d'abord, puis toutes les
  * étapes dans une seule transaction, vérifiées avant `COMMIT`. Au moindre échec : `ROLLBACK`
- * et `MigrationError`, la base reste identique. Renvoie `null` si rien n'était à faire.
+ * et `MigrationError`, la base reste identique. Les travaux d'après-validation viennent ensuite ; un
+ * échec y est seulement signalé dans le rapport. Renvoie `null` si rien n'était à faire.
  */
 export function migrate(db: DatabaseSync, options: MigrateOptions = {}): MigrationReport | null {
   const steps = options.steps ?? MIGRATIONS;
@@ -482,6 +490,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   const stats: MigrationStats = { converted: 0, encrypted: 0 };
   let cipher: FieldCipher | undefined;
   const checks: { label: string; verify: () => void }[] = [];
+  const deferred: { label: string; run: () => void }[] = [];
   let rows = 0;
   const context: MigrationContext = {
     db,
@@ -495,6 +504,9 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
     },
     check(label, verify) {
       checks.push({ label, verify });
+    },
+    afterCommit(label, run) {
+      deferred.push({ label, run });
     },
     cipher() {
       if (!options.keys) {
@@ -541,7 +553,17 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
       db.exec('PRAGMA foreign_keys = ON');
     }
   }
-  return { from, to: target, backupPath, stats };
+
+  const warnings: string[] = [];
+  for (const { label, run } of deferred) {
+    try {
+      run();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      warnings.push(`Migration réussie, mais ce travail complémentaire a échoué : ${label} (${reason}). La base est utilisable.`);
+    }
+  }
+  return { from, to: target, backupPath, stats, warnings };
 }
 
 export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> {
