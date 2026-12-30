@@ -63,9 +63,9 @@ interface Inspection {
   readonly values: number;
   /** Empreinte de toutes les valeurs une fois déchiffrées : elle ne change pas avec les clés. */
   readonly digest: string;
-  /** Valeurs en clair. */
+  /** Valeurs en clair, que la commande de réparation sait traiter. */
   readonly plain: number;
-  /** Lignes dont une valeur ne se relit pas. */
+  /** Lignes dont une valeur ne se relit pas, à supprimer dans Disbox (clé d'accès non scellée comprise). */
   readonly unreadable: readonly string[];
   /** Noms dont l'empreinte n'est pas celle de la clé active. */
   readonly foreignHmacs: number;
@@ -91,7 +91,7 @@ function inspect(db: DatabaseSync, cipher: FieldCipher): Inspection {
         if (typeof value !== 'string') {
           continue;
         }
-        if (!isSealedField(value)) {
+        if (!isSealedField(value) && table !== 'passkeys') {
           plain += 1;
           continue;
         }
@@ -118,15 +118,15 @@ function inspect(db: DatabaseSync, cipher: FieldCipher): Inspection {
 function requireHealthy({ plain, unreadable }: Inspection): void {
   if (plain > 0) {
     throw new MasterKeyError(
-      `${count(plain, 'valeur de la base n’est pas chiffrée', 'valeurs de la base ne sont pas chiffrées')} : examinez-les d’abord avec ` +
+      `${count(plain, 'valeur de la base n’est pas chiffrée', 'valeurs de la base ne sont pas chiffrées')} : commencez par la commande ` +
         'npm run db:repair -w @disbox/server. Rien n’a été modifié.',
     );
   }
   if (unreadable.length > 0) {
     const listed = unreadable.slice(0, MAX_LISTED).join(', ') + (unreadable.length > MAX_LISTED ? '…' : '');
     throw new MasterKeyError(
-      `${count(unreadable.length, 'ligne de la base est illisible', 'lignes de la base sont illisibles')} (${listed}) : supprimez ces éléments ` +
-        'dans Disbox, corbeille comprise, puis recommencez. Rien n’a été modifié.',
+      `${count(unreadable.length, 'ligne de la base est illisible', 'lignes de la base sont illisibles')} (${listed}) : supprimez dans Disbox ` +
+        'ce qui y est signalé comme illisible ou ignoré, corbeille comprise, puis recommencez. Rien n’a été modifié.',
     );
   }
 }

@@ -209,6 +209,15 @@ describe('rotation complète des clés', () => {
     setName(`${name.slice(0, -4)}AAAA`);
     assert.throws(() => rotate(), new RegExp(`illisible[\\s\\S]*n° ${id}`));
     setName(name);
+    // Une clé d'accès abîmée ou non scellée se supprime dans Paramètres : la commande de réparation ne la traite pas.
+    const { public_key: publicKey } = running.db.prepare('SELECT public_key FROM passkeys').get() as { public_key: string };
+    running.db.prepare('UPDATE passkeys SET public_key = ?').run('valeur en clair');
+    assert.throws(() => rotate(), (error: unknown) => {
+      assert.match(String(error), /illisible[\s\S]*clé d’accès/);
+      assert.doesNotMatch(String(error), /db:repair/);
+      return true;
+    });
+    running.db.prepare('UPDATE passkeys SET public_key = ?').run(publicKey);
     running.db.close();
     assert.equal(snapshotFile(path), before);
     assert.match(rotate(), /terminée/);
