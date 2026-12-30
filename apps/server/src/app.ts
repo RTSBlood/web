@@ -152,6 +152,8 @@ export function createApp({
   const sessions = new SessionStore({ db, cipher, ttlMs: config.sessionTtlMs, idleMs: config.sessionIdleMs, now });
   sessions.syncPassword(config.password);
   const loginAttempts = new AttemptLimiter(5, 5 * 60_000, now);
+  // La page de connexion demande un défi à chaque chargement : limite plus large que celle du mot de passe.
+  const challengeRequests = new AttemptLimiter(30, 60_000, now);
   const clients = new Map<string, DiscordWebhookClient>();
   const archives = new ArchiveTokens(now);
   const passkeys = new PasskeyService({ db, publicOrigin: config.publicOrigin, now, ...(webauthn ? { verifier: webauthn } : {}) });
@@ -259,6 +261,13 @@ export function createApp({
 
   /** Connexion par passkey : défi, puis vérification (même limiteur et même cookie que le mot de passe). */
   api.post('/session/passkey/options', async (req, res) => {
+    const key = req.ip ?? 'inconnu';
+    const waitMs = challengeRequests.blockedFor(key);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+      throw new HttpError('RATE_LIMITED', 'Trop de demandes : réessayez dans une minute.');
+    }
+    challengeRequests.fail(key);
     res.json(await passkeys.authenticationOptions(req));
   });
 

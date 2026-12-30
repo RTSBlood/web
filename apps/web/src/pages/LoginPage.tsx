@@ -15,7 +15,16 @@ import { useField } from '../components/TextField.tsx';
  * avec `mediation: 'conditional'`), puis vérification. Renvoie `false` si l'utilisateur a annulé.
  */
 async function signInWithPasskey(signal: AbortSignal, conditional: boolean): Promise<boolean> {
-  const options = await api.passkeyLoginOptions();
+  let options: Record<string, unknown>;
+  try {
+    options = await api.passkeyLoginOptions();
+  } catch (error) {
+    // Suggestion que personne n'a demandée : plus de clé enregistrée (404) ou trop de chargements (429), rien à signaler.
+    if (conditional && error instanceof ApiError && (error.status === 404 || error.status === 429)) {
+      return false;
+    }
+    throw error;
+  }
   const publicKey = parseRequestOptions(options);
   let credential: Credential | null;
   try {
@@ -46,6 +55,8 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
   const [shown, setShown] = useState(false);
   const [pending, setPending] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  /** Change à chaque invite explicite annulée, pour réarmer la suggestion dans le champ. */
+  const [suggestion, setSuggestion] = useState(0);
   const passwordRef = useRef<HTMLInputElement>(null);
   const conditional = useRef<AbortController | null>(null);
   const password = useField('', (value) => (value === '' ? 'Saisissez le mot de passe.' : null), passwordRef);
@@ -70,7 +81,7 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
       }
     });
     return () => controller.abort();
-  }, [canUsePasskey, onLoggedIn]);
+  }, [canUsePasskey, onLoggedIn, suggestion]);
 
   return (
     <main id="contenu" className="auth-page" tabIndex={-1}>
@@ -148,6 +159,7 @@ export function LoginPage({ onLoggedIn, passkeys }: { onLoggedIn: () => void; pa
                       onLoggedIn();
                     } else {
                       setPending(false);
+                      setSuggestion((count) => count + 1);
                     }
                   })
                   .catch((error: unknown) => {

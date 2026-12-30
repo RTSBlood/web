@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { describe, it } from 'node:test';
-import type { WebAuthnVerifier } from '../src/passkeys.ts';
-import { PASSWORD, startServer, type TestServer } from './helpers.ts';
+import type { Request } from 'express';
+import { PasskeyService, type WebAuthnVerifier } from '../src/passkeys.ts';
+import { PASSWORD, memoryStore, startServer, type TestServer } from './helpers.ts';
 
 /** Doublure de @simplewebauthn/server : vérifie le défi et une « signature » convenue. */
 function fakeVerifier() {
@@ -143,6 +144,60 @@ describe('passkeys', () => {
       assert.equal((await signIn(server, id)).status, 404, 'clé supprimée');
     } finally {
       await server.close();
+    }
+  });
+
+  it('ne propose aucun défi tant qu’aucune clé d’accès n’est enregistrée', async () => {
+    const { server } = await setup();
+    try {
+      const challenge = (): Promise<Response> => fetch(`${server.url}/api/session/passkey/options`, { method: 'POST' });
+      assert.equal((await challenge()).status, 404);
+      await server.login();
+      const id = await register(server);
+      assert.equal((await challenge()).status, 200);
+      await server.request(`/api/passkeys/${id}`, { method: 'DELETE' });
+      assert.equal((await challenge()).status, 404, 'dernière clé supprimée');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('limite les demandes de défi à 30 par minute et par adresse', async () => {
+    let clock = Date.parse('2026-12-01T00:00:00Z');
+    const server = await startServer({ webauthn: fakeVerifier().verifier, now: () => clock });
+    try {
+      await server.login();
+      await register(server);
+      const challenge = (): Promise<Response> => fetch(`${server.url}/api/session/passkey/options`, { method: 'POST' });
+      for (let count = 0; count < 30; count += 1) {
+        assert.equal((await challenge()).status, 200, `demande ${count + 1}`);
+      }
+      const blocked = await challenge();
+      assert.equal(blocked.status, 429);
+      assert.ok(Number(blocked.headers.get('retry-after')) > 0);
+      clock += 60_001;
+      assert.equal((await challenge()).status, 200, 'une minute plus tard');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('garde un nombre borné de défis et oublie ceux qui ont expiré', async () => {
+    let clock = Date.parse('2026-12-01T00:00:00Z');
+    const { db } = memoryStore();
+    try {
+      db.exec("INSERT INTO passkeys (id, public_key, name, created_at) VALUES ('cle', 'x', 'Clé', '2026-12-01T00:00:00.000Z')");
+      const service = new PasskeyService({ db, publicOrigin: null, verifier: fakeVerifier().verifier, now: () => clock });
+      const request = { hostname: 'localhost', protocol: 'http', get: () => 'localhost', headers: {} } as unknown as Request;
+      for (let count = 0; count < 1_200; count += 1) {
+        await service.authenticationOptions(request);
+      }
+      assert.equal(service.pendingChallenges, 1_000);
+      clock += 5 * 60_000 + 1;
+      await service.authenticationOptions(request);
+      assert.equal(service.pendingChallenges, 1, 'seul le nouveau défi reste');
+    } finally {
+      db.close();
     }
   });
 

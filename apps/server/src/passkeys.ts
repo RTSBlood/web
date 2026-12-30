@@ -1,7 +1,7 @@
 /**
  * Connexion par passkey (WebAuthn), en plus du mot de passe qui reste toujours disponible.
  * Un seul utilisateur : identifiant aléatoire rangé dans `settings`. Défis en mémoire, à usage
- * unique, valables 5 minutes. L'identité du site (rpID, origine) vient de DISBOX_PUBLIC_ORIGIN si
+ * unique, valables 5 minutes, en nombre borné. L'identité du site (rpID, origine) vient de DISBOX_PUBLIC_ORIGIN si
  * elle est définie, sinon de la requête (derrière un proxy, avec DISBOX_TRUST_PROXY).
  */
 import { randomBytes } from 'node:crypto';
@@ -19,6 +19,8 @@ import { HttpError, validationError } from './errors.ts';
 import { SettingsRepo } from './settings.ts';
 
 const CHALLENGE_TTL_MS = 5 * 60_000;
+/** Défis gardés en même temps : bien au-delà d'un usage normal, chaque page de connexion en demande un. */
+const MAX_CHALLENGES = 1_000;
 const USER_ID_SETTING = 'passkeys.userId';
 
 /** Fonctions de @simplewebauthn/server, remplaçables par des doublures dans les tests. */
@@ -98,6 +100,11 @@ export class PasskeyService {
     return { rpID: req.hostname, origin: `${req.protocol}://${req.get('host') ?? req.hostname}` };
   }
 
+  /** Défis en attente d'une réponse. */
+  get pendingChallenges(): number {
+    return this.#challenges.size;
+  }
+
   count(): number {
     return (this.#db.prepare('SELECT count(*) AS n FROM passkeys').get() as { n: number }).n;
   }
@@ -138,10 +145,12 @@ export class PasskeyService {
 
   #remember(challenge: string, purpose: Purpose): void {
     const now = this.#now();
+    // Même durée pour tous : l'ordre d'insertion est l'ordre d'expiration, on s'arrête au premier encore valable.
     for (const [key, value] of this.#challenges) {
-      if (value.expires < now) {
-        this.#challenges.delete(key);
+      if (value.expires >= now && this.#challenges.size < MAX_CHALLENGES) {
+        break;
       }
+      this.#challenges.delete(key);
     }
     this.#challenges.set(challenge, { purpose, expires: now + CHALLENGE_TTL_MS });
   }
@@ -219,6 +228,9 @@ export class PasskeyService {
   }
 
   async authenticationOptions(req: Request): Promise<unknown> {
+    if (this.count() === 0) {
+      throw new HttpError('NOT_FOUND', 'Aucune clé d’accès n’est enregistrée sur ce Disbox : utilisez le mot de passe.');
+    }
     const { rpID } = this.relyingParty(req);
     // Liste vide : le navigateur propose les clés d'accès découvrables de ce site.
     const options = await this.#verifier.generateAuthenticationOptions({ rpID, userVerification: 'preferred' });
