@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Readable } from 'node:stream';
 import { DiscordWebhookClient, isSnowflake, parseWebhookUrl } from '@disbox/shared';
@@ -8,7 +7,7 @@ import type { Config } from './config.ts';
 import { MasterKeyring } from './crypto/at-rest.ts';
 import { OldBackupFormatError } from './crypto/backup-format.ts';
 import { MasterKeyError, findMasterKey, type KdfParams } from './crypto/master-key.ts';
-import { copyNotice, openDatabase, schemaVersion } from './db.ts';
+import { copyDatabase, copyNotice, openDatabase, schemaVersion } from './db.ts';
 import { prepareRestore, type PreparedRestore } from './restore.ts';
 import { optionOf, readWebhookArgument } from './secret-input.ts';
 
@@ -52,18 +51,13 @@ function usedRows(path: string): number {
 
 /** Copie de sécurité de la base que la restauration va remplacer. */
 function copyCurrentDatabase(config: Config, log: (line: string) => void): void {
-  const dir = join(config.dataDir, 'backups');
-  mkdirSync(dir, { recursive: true });
-  const copy = join(dir, `disbox-avant-restauration-${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}.db`);
   const db = new DatabaseSync(config.databasePath);
-  let schema: number;
   try {
-    schema = schemaVersion(db);
-    db.prepare('VACUUM INTO ?').run(copy);
+    const copy = copyDatabase(db, config.dataDir, 'restauration');
+    log(`Copie de sécurité de la base actuelle : ${copy}. ${copyNotice(schemaVersion(db))} une fois la restauration vérifiée.`);
   } finally {
     db.close();
   }
-  log(`Copie de sécurité de la base actuelle : ${copy}. ${copyNotice(schema)} une fois la restauration vérifiée.`);
 }
 
 function describe({ summary }: PreparedRestore, manifestId: string, log: (line: string) => void): void {

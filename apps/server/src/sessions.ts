@@ -207,6 +207,12 @@ export class SessionStore {
   }
 }
 
+/** Après une rotation complète des clés, les sceaux d'avant ne valent plus rien : tout repart de zéro. */
+export function forgetSessions(db: DatabaseSync): void {
+  db.exec('DELETE FROM sessions');
+  new SettingsRepo(db).remove(PASSWORD_PROOF_SETTING);
+}
+
 /** Les versions précédentes rangeaient un secret de session dans le dossier de données : il ne sert plus. */
 export function removeLegacySessionSecret(dataDir: string, logger: Logger): void {
   const path = join(dataDir, 'session-secret');

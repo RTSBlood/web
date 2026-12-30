@@ -214,6 +214,31 @@ export interface CreateKeyOptions {
   readonly kdf?: Omit<KdfParams, 'salt'>;
 }
 
+/** Identifiant de la clé suivante : jamais celui d'une clé qui a déjà servi. */
+const nextKeyId = (rows: readonly KeyringRow[]): string => `k${Math.max(0, ...rows.map((row) => Number(row.id.slice(1)) || 0)) + 1}`;
+
+/** Ajoute une clé active entièrement neuve : clés privées, clé de données et secret d'origine. */
+function insertNewKey(db: DatabaseSync, id: string, kekFor: (kdf: string, id: string) => Buffer, options: CreateKeyOptions): UnlockedKey {
+  const kdf = newKdfParams(options.kdf ?? DEFAULT_KDF);
+  const { publicKey, privateKey } = generateHybridKeyPair();
+  const dek = randomBytes(32);
+  const originSecret = randomBytes(32);
+  const row: Omit<KeyringRow, 'private_key_enc'> = {
+    id,
+    status: 'active',
+    kem: HYBRID_KEM,
+    kdf: JSON.stringify(kdf),
+    public_key: JSON.stringify(exportPublicKey(publicKey)),
+    dek_wrapped: wrapDek(publicKey, id, dek),
+    created_at: options.now,
+  };
+  db.prepare(
+    `INSERT INTO keyring (id, status, kem, kdf, public_key, private_key_enc, dek_wrapped, created_at)
+     VALUES (:id, :status, :kem, :kdf, :public_key, :private_key_enc, :dek_wrapped, :created_at)`,
+  ).run({ ...row, private_key_enc: sealPrivateKey(kekFor(row.kdf, id), row, privateKey, originSecret) });
+  return { id, status: 'active', kem: HYBRID_KEM, kdf, publicKey, privateKey, bound: true, originSecret, dek, createdAt: options.now };
+}
+
 /**
  * Crée la première clé du trousseau (ou une nouvelle clé active, les autres passant en retrait). La clé
  * maîtresse doit ouvrir les clés déjà présentes : leur état change, donc leur preuve aussi.
@@ -227,26 +252,18 @@ export function createKeyEntry(db: DatabaseSync, secret: Buffer, options: Create
       const { privateKey, originSecret } = unlockRow(row, kekFor, 'any');
       retire.run(sealPrivateKey(kekFor(row.kdf, row.id), { ...row, status: 'retired' }, privateKey, originSecret), row.id);
     }
-    const id = `k${rows.length + 1}`;
-    const kdf = newKdfParams(options.kdf ?? DEFAULT_KDF);
-    const { publicKey, privateKey } = generateHybridKeyPair();
-    const dek = randomBytes(32);
-    const originSecret = randomBytes(32);
-    const row: Omit<KeyringRow, 'private_key_enc'> = {
-      id,
-      status: 'active',
-      kem: HYBRID_KEM,
-      kdf: JSON.stringify(kdf),
-      public_key: JSON.stringify(exportPublicKey(publicKey)),
-      dek_wrapped: wrapDek(publicKey, id, dek),
-      created_at: options.now,
-    };
-    db.prepare(
-      `INSERT INTO keyring (id, status, kem, kdf, public_key, private_key_enc, dek_wrapped, created_at)
-       VALUES (:id, :status, :kem, :kdf, :public_key, :private_key_enc, :dek_wrapped, :created_at)`,
-    ).run({ ...row, private_key_enc: sealPrivateKey(kekFor(row.kdf, id), row, privateKey, originSecret) });
-    return { id, status: 'active', kem: HYBRID_KEM, kdf, publicKey, privateKey, bound: true, originSecret, dek, createdAt: options.now };
+    return insertNewKey(db, nextKeyId(rows), kekFor, options);
   });
+}
+
+/**
+ * Rotation complète : une clé neuve, sous une autre clé maîtresse, remplace tout le trousseau. À appeler dans une
+ * transaction qui rechiffre aussi toutes les valeurs : elles seraient illisibles sans les anciennes clés.
+ */
+export function replaceKeyring(db: DatabaseSync, secret: Buffer, options: CreateKeyOptions): UnlockedKey {
+  const id = nextKeyId(readRows(db));
+  db.exec('DELETE FROM keyring');
+  return withKeks(secret, (kekFor) => insertNewKey(db, id, kekFor, options));
 }
 
 /**

@@ -3,12 +3,11 @@
  * chiffre. Disbox ne le fait jamais de lui-même : ces valeurs ont été écrites hors de Disbox, c'est à
  * l'administrateur de dire s'il les reconnaît.
  */
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import type { Config } from './config.ts';
 import { MasterKeyring } from './crypto/at-rest.ts';
 import { MasterKeyError, findMasterKey } from './crypto/master-key.ts';
-import { SCHEMA_VERSION, copyNotice, fileSchemaVersion, openDatabase } from './db.ts';
+import { SCHEMA_VERSION, copyDatabase, copyNotice, fileSchemaVersion, openDatabase } from './db.ts';
 import { isWebhookOf } from './drives-repo.ts';
 import { countMissingNameHmacs, findPlainValues, repairPlainValues, type PlainValue } from './encrypt-database.ts';
 
@@ -83,10 +82,7 @@ export function repairCommand({ args, env, config, log }: RepairOptions): void {
       return;
     }
 
-    const directory = join(config.dataDir, 'backups');
-    mkdirSync(directory, { recursive: true });
-    const copy = join(directory, `disbox-avant-reparation-${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}.db`);
-    db.prepare('VACUUM INTO ?').run(copy);
+    const copy = copyDatabase(db, config.dataDir, 'reparation');
     log(`Copie de sécurité : ${copy}. ${copyNotice(schema)} une fois la réparation vérifiée.`);
     const { encrypted, renamed } = repairPlainValues(db, cipher, isForeignWebhook);
     log(

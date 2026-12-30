@@ -233,7 +233,23 @@ du terminal.
 **Ce que change une nouvelle clé.** Le changement ne rechiffre aucune donnée : il ré-enveloppe les clés privées, puis il
 suffit de remplacer la valeur et de redémarrer. L'ancienne clé n'ouvre plus la base, ni les sauvegardes faites ensuite. Mais
 une copie de la base ou une sauvegarde **d'avant** s'ouvre toujours avec elle, et la clé de données qu'elle contient sert
-encore. Si l'ancienne clé a pu être vue par quelqu'un d'autre, supprimez aussi ces copies et ces sauvegardes.
+encore. Si l'ancienne clé a pu être vue par quelqu'un d'autre, faites une rotation complète.
+
+**Rotation complète.** Une clé de données neuve remplace l'ancienne, et tout ce que la base contient de chiffré est
+rechiffré. Une copie de sécurité est faite avant, et rien n'est enregistré si la moindre valeur ne se relit pas. Disbox
+doit être arrêté :
+
+```sh
+npm run key:rotate -w @disbox/server -- --new-key-file=nouvelle-cle.txt --full             # contrôle, sans rien modifier
+npm run key:rotate -w @disbox/server -- --new-key-file=nouvelle-cle.txt --full --confirm   # rotation
+```
+
+Avec Docker : `docker compose stop disbox`, puis
+`docker compose run --rm -T disbox node --disable-warning=ExperimentalWarning apps/server/src/cli/key-rotate.ts --new-key-file=- --full --confirm < nouvelle-cle.txt`.
+Mettez ensuite la nouvelle clé dans `.env` et redémarrez : toutes les sessions ont été fermées, et une sauvegarde neuve part
+au bout d'une minute. Une fois tout vérifié, supprimez ce que l'ancienne clé ouvre encore : copies du dossier `backups/` et
+anciennes sauvegardes du salon Discord (la commande rappelle comment). Limite : la clé propre à chaque fichier ne change
+qu'en renvoyant le fichier.
 
 ## Créer le webhook Discord
 

@@ -520,6 +520,25 @@ function vacuumInto(db: DatabaseSync, target: string): void {
   db.prepare('VACUUM INTO ?').run(target);
 }
 
+/** Chemin encore libre pour une copie de la base : `disbox-avant-<motif>-<date>.db`. */
+function freeCopyPath(directory: string, reason: string, date: Date): string {
+  const base = join(directory, `disbox-avant-${reason}-${timestamp(date)}`);
+  let path = `${base}.db`;
+  // Deux démarrages dans la même seconde (redémarrage automatique après un échec) : nom suivant.
+  for (let index = 2; existsSync(path); index += 1) {
+    path = `${base}-${index}.db`;
+  }
+  return path;
+}
+
+/** Copie de sécurité, dans `backups/`, avant une commande qui modifie ou remplace la base ; renvoie son chemin. */
+export function copyDatabase(db: DatabaseSync, dataDir: string, reason: string): string {
+  const path = freeCopyPath(join(dataDir, 'backups'), reason, new Date());
+  mkdirSync(dirname(path), { recursive: true });
+  vacuumInto(db, path);
+  return path;
+}
+
 /**
  * Réécrit la base : seules les données actuelles restent dans le fichier, sans les pages libérées par
  * d'anciennes modifications, puis le journal WAL est vidé. Hors transaction ; demande de la place disque.
@@ -532,8 +551,8 @@ function rewriteDatabase(db: DatabaseSync): void {
   }
 }
 
-/** Réécriture demandée par une migration ; la demande n'est retirée qu'en cas de réussite. */
-function rewriteOnce(db: DatabaseSync, rewrite: MigrateOptions['rewrite']): void {
+/** Réécriture demandée par une migration ou une rotation des clés ; la demande n'est retirée qu'en cas de réussite. */
+export function rewriteOnce(db: DatabaseSync, rewrite: MigrateOptions['rewrite']): void {
   (rewrite ?? rewriteDatabase)(db);
   new SettingsRepo(db).remove(REWRITE_SETTING);
 }
@@ -541,7 +560,8 @@ function rewriteOnce(db: DatabaseSync, rewrite: MigrateOptions['rewrite']): void
 const hasSettings = (db: DatabaseSync): boolean =>
   db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get() !== undefined;
 
-function quickCheck(db: DatabaseSync): void {
+/** Références entre lignes et structure du fichier ; lève une erreur au premier défaut. */
+export function quickCheck(db: DatabaseSync): void {
   const problems = db.prepare('PRAGMA foreign_key_check').all();
   if (problems.length > 0) {
     throw new Error(`${problems.length} référence(s) de dossier parent invalide(s)`);
@@ -576,12 +596,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   const existing = !isEmptyDatabase(db);
   let backupPath: string | null = null;
   if (options.backupDir && existing) {
-    const base = join(options.backupDir, `disbox-avant-v${target}-${timestamp(date)}`);
-    backupPath = `${base}.db`;
-    // Deux démarrages dans la même seconde (redémarrage automatique après un échec) : nom suivant.
-    for (let index = 2; existsSync(backupPath); index += 1) {
-      backupPath = `${base}-${index}.db`;
-    }
+    backupPath = freeCopyPath(options.backupDir, `v${target}`, date);
     try {
       mkdirSync(dirname(backupPath), { recursive: true });
       (options.backup ?? vacuumInto)(db, backupPath);
@@ -735,11 +750,7 @@ function isEmptyInstallation(db: DatabaseSync): boolean {
 
 /** Déplace la base (et ses fichiers WAL) dans `backups/` ; renvoie le nouveau chemin. */
 function setAsideDatabase(path: string, date: Date): string {
-  const base = join(dirname(path), 'backups', `disbox-avant-changement-de-cle-${timestamp(date)}`);
-  let target = `${base}.db`;
-  for (let index = 2; existsSync(target); index += 1) {
-    target = `${base}-${index}.db`;
-  }
+  const target = freeCopyPath(join(dirname(path), 'backups'), 'changement-de-cle', date);
   mkdirSync(dirname(target), { recursive: true });
   renameSync(path, target);
   for (const suffix of ['-wal', '-shm']) {

@@ -147,7 +147,8 @@ export function rotateMasterKey(db: DatabaseSync, env: NodeJS.ProcessEnv, dataDi
 const ROTATION_SCOPE = [
   'Ce que ce changement protège : l’ancienne clé n’ouvre plus cette base, ni les sauvegardes faites à partir de maintenant.',
   'Ce qu’il ne protège pas : une copie de la base ou une sauvegarde d’avant s’ouvre toujours avec l’ancienne clé, et la clé de ' +
-    'données qu’elle contient sert encore. Si l’ancienne clé a pu fuiter, supprimez aussi ces copies et ces sauvegardes.',
+    'données qu’elle contient sert encore. Si l’ancienne clé a pu fuiter, faites plutôt une rotation complète (la même commande avec ' +
+    '--full, serveur arrêté), puis supprimez ces copies et ces sauvegardes.',
 ];
 
 export function rotateInstructions(result: RotateResult): string {
