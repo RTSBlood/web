@@ -8,7 +8,7 @@ import type { SessionInfo } from '@disbox/shared';
 import { contentFingerprint } from '../src/backup.ts';
 import { openDatabase } from '../src/db.ts';
 import { deviceLabel } from '../src/device-label.ts';
-import { PASSWORD, cookieFrom, startServer, testKeys, type TestServer } from './helpers.ts';
+import { PASSWORD, TestBrowser, cookieFrom, startServer, testKeys, type TestServer } from './helpers.ts';
 import { snapshot } from './migration-helpers.ts';
 
 const HOUR = 3_600_000;
@@ -93,24 +93,45 @@ describe('sessions', () => {
     }
   });
 
-  it('fait oublier cookies et cache au navigateur à la déconnexion, et garde ses préférences', async () => {
-    const server = await startServer();
+  it('fait oublier au navigateur les cookies et le cache de Disbox à la déconnexion, et rien d’autre', async () => {
+    const server = await startServer({ config: { trustProxy: 1 } });
     try {
-      const clearing = async (path: string): Promise<string | null> => {
-        const cookie = await signIn(server, CHROME_WINDOWS);
-        const response = await fetch(`${server.url}${path}`, { method: 'DELETE', headers: { cookie } });
-        assert.equal(response.status, 204);
-        return response.headers.get('clear-site-data');
-      };
-      assert.equal(await clearing('/api/session'), '"cookies", "cache"');
-      assert.equal(await clearing('/api/sessions'), '"cookies", "cache"');
+      const https = { 'x-forwarded-for': '203.0.113.7', 'x-forwarded-proto': 'https' };
+      for (const [prefix, headers] of [
+        ['', {}],
+        ['__Host-', https],
+      ] as const) {
+        const names = ['disbox_session', 'disbox_device', 'disbox_passkey'].map((name) => `${prefix}${name}`);
+        for (const route of ['/api/session', '/api/sessions', '/api/sessions/:current']) {
+          const browser = new TestBrowser(server, headers);
+          await browser.request('/api/session/passkey/options', { method: 'POST' });
+          await browser.login();
+          assert.deepEqual(names.filter((name) => !browser.cookie(name)), [], 'les trois cookies sont posés');
+
+          const { sessions } = (await (await browser.request('/api/sessions')).json()) as { sessions: SessionInfo[] };
+          const path = route.replace(':current', sessions.find((session) => session.current)?.id ?? '-');
+          const response = await browser.request(path, { method: 'DELETE' });
+          assert.equal(response.status, 204);
+          // Ni `"cookies"`, qui vaut pour tout le domaine (autres services compris), ni `"storage"` (préférences).
+          assert.equal(response.headers.get('clear-site-data'), '"cache"', route);
+          assert.deepEqual(names.filter((name) => browser.cookie(name)), [], `${route} : aucun cookie de Disbox ne reste`);
+          for (const header of response.headers.getSetCookie()) {
+            // Un navigateur n'efface un cookie `__Host-` qu'avec `Secure`, le chemin `/` et sans `Domain`.
+            assert.match(header, /^(?:__Host-)?disbox_\w+=; Path=\/; Expires=Thu, 01 Jan 1970 00:00:00 GMT;/);
+            assert.equal(header.includes('; Secure'), header.startsWith('__Host-'), header);
+            assert.doesNotMatch(header, /Domain/i);
+          }
+        }
+      }
 
       const mine = await signIn(server, CHROME_WINDOWS);
       const other = await signIn(server, FIREFOX_LINUX);
-      const target = (await listOf(server, mine)).find((session) => !session.current)?.id ?? '';
+      const target = (await listOf(server, mine)).find((session) => session.label === 'Firefox sur Linux')?.id ?? '';
       const closed = await fetch(`${server.url}/api/sessions/${target}`, { method: 'DELETE', headers: { cookie: mine } });
       assert.equal(closed.headers.get('clear-site-data'), null, 'autre appareil : ce navigateur garde tout');
+      assert.deepEqual(closed.headers.getSetCookie(), []);
       assert.equal(await statusOf(server, other), 401);
+      assert.equal(await statusOf(server, mine), 200);
     } finally {
       await server.close();
     }

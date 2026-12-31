@@ -10,6 +10,9 @@ const DEVICE_COOKIE = 'disbox_device';
 const DEVICE_COOKIE_AGE_MS = 365 * 86_400_000;
 const CEREMONY_COOKIE = 'disbox_passkey';
 const CEREMONY_COOKIE_AGE_MS = 5 * 60_000;
+/** Tous les cookies de Disbox : `setCookie` n'en accepte pas d'autre, et la déconnexion les efface tous. */
+const COOKIES = [SESSION_COOKIE, DEVICE_COOKIE, CEREMONY_COOKIE] as const;
+type DisboxCookie = (typeof COOKIES)[number];
 const RANDOM_ID = /^[\w-]{22}$/;
 const randomId = (): string => randomBytes(16).toString('base64url');
 
@@ -17,9 +20,9 @@ const randomId = (): string => randomBytes(16).toString('base64url');
  * Le préfixe `__Host-` impose HTTPS, le chemin `/` et cet hôte seul : c'est le seul nom accepté quand le
  * visiteur est en HTTPS. En HTTP (réseau local, boucle locale), on garde un nom simple.
  */
-const cookieName = (name: string, secure: boolean): string => (secure ? `__Host-${name}` : name);
+const cookieName = (name: DisboxCookie, secure: boolean): string => (secure ? `__Host-${name}` : name);
 
-function setCookie(res: Response, name: string, value: string, secure: boolean, maxAgeMs: number): void {
+function setCookie(res: Response, name: DisboxCookie, value: string, secure: boolean, maxAgeMs: number): void {
   res.cookie(cookieName(name, secure), value, { httpOnly: true, sameSite: 'strict', secure, path: '/', maxAge: maxAgeMs });
 }
 
@@ -57,14 +60,17 @@ export function setSessionCookie(res: Response, token: string, secure: boolean, 
 }
 
 /**
- * Déconnexion : le navigateur oublie la session, tous les cookies du site et son cache. Les préférences
+ * Déconnexion : le navigateur oublie les cookies et le cache de Disbox. Les cookies sont effacés par leur nom, car
+ * la directive `"cookies"` de `Clear-Site-Data` vaut pour tout le domaine, autres services compris. Les préférences
  * (thème, réglages de téléchargement), rangées dans le stockage local, restent.
  */
 export function signOutBrowser(res: Response): void {
-  res.setHeader('Clear-Site-Data', '"cookies", "cache"');
-  // Navigateurs sans Clear-Site-Data, et accès en HTTP simple où il est ignoré.
-  for (const secure of [true, false]) {
-    res.clearCookie(cookieName(SESSION_COOKIE, secure), { path: '/', secure, httpOnly: true, sameSite: 'strict' });
+  res.setHeader('Clear-Site-Data', '"cache"');
+  for (const name of COOKIES) {
+    // Avec et sans préfixe : le même navigateur a pu passer par HTTP, puis par HTTPS.
+    for (const secure of [true, false]) {
+      res.clearCookie(cookieName(name, secure), { path: '/', secure, httpOnly: true, sameSite: 'strict' });
+    }
   }
 }
 

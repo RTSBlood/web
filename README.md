@@ -411,9 +411,8 @@ L'extension ne collecte ni ne transmet aucune donnée.
   (adresse IPv4, bloc `/64` en IPv6) ; les réponses ralentissent quand les échecs se multiplient.
 - **Sessions** gardées par le serveur : **Paramètres → Appareils connectés** les liste et les ferme, une par une ou
   toutes. Changer `DISBOX_PASSWORD` les ferme toutes au démarrage suivant. Le cookie ne contient qu'un jeton aléatoire
-  (`HttpOnly`, `SameSite=Strict`, préfixe `__Host-` en HTTPS). La déconnexion efface aussi les cookies et le cache
-  (`Clear-Site-Data`) ; les navigateurs effacent alors les cookies de tout le domaine : un autre service sur le même
-  domaine peut demander de se reconnecter.
+  (`HttpOnly`, `SameSite=Strict`, préfixe `__Host-` en HTTPS). La déconnexion efface aussi du navigateur les cookies et
+  le cache de Disbox ; vos préférences et les autres services du même domaine ne sont pas touchés.
 - Base chiffrée et authentifiée (voir plus haut) ; contenu des nouveaux fichiers chiffré avant Discord ; morceaux vérifiés
   avant d'être livrés ; sauvegardes dont l'origine est vérifiée avant toute restauration.
 - API refusée aux autres sites (Fetch Metadata, origine des écritures, JSON obligatoire), CSP stricte sans aucun script

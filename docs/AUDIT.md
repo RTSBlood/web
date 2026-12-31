@@ -553,7 +553,7 @@ tests du comportement voulu (`apps/server/test`, `packages/shared/test`, `apps/w
 
 | Domaine | Mesures | Fichiers principaux |
 |---|---|---|
-| **Sessions** | Rangées dans la base : jeton aléatoire de 256 bits dont seule l'empreinte est gardée, ligne scellée par une sous-clé de la clé de données. Liste des appareils connectés, fermeture un par un ou tous ensemble, limite d'inactivité, fermeture générale quand le mot de passe change. Aucun secret de session sur le disque. À la déconnexion, `Clear-Site-Data` (cookies et cache). | `sessions.ts`, `auth.ts`, `SessionSettings.tsx` |
+| **Sessions** | Rangées dans la base : jeton aléatoire de 256 bits dont seule l'empreinte est gardée, ligne scellée par une sous-clé de la clé de données. Liste des appareils connectés, fermeture un par un ou tous ensemble, limite d'inactivité, fermeture générale quand le mot de passe change. Aucun secret de session sur le disque. À la déconnexion, le navigateur oublie les cookies et le cache de Disbox. | `sessions.ts`, `auth.ts`, `SessionSettings.tsx` |
 | **Connexion** | Essais comptés par appareil déjà connu ou par réseau (IPv4, `/64` IPv6), réponses ralenties quand les échecs se multiplient. Demandes de clé d'accès limitées, liées au navigateur qui les fait. Vérification de l'utilisateur exigée ; mot de passe redemandé pour supprimer une clé. Journal des connexions et des actions sensibles. | `login-guard.ts`, `client-address.ts`, `passkeys.ts` |
 | **Adresse publique et proxy** | Cookies `__Host-` et HSTS dès que l'adresse publique est en HTTPS ; un proxy non déclaré est signalé au journal et dans Paramètres ; origine des écritures contrôlée, en plus de Fetch Metadata. `/api/health` ne dit que « ok ». | `site.ts`, `security.ts` |
 | **Base authentifiée** | Trousseau, valeurs chiffrées, clés d'accès et sessions portent une preuve que seule la clé maîtresse permet de produire ; un webhook n'est utilisé que s'il est celui de son disque. Une valeur non chiffrée est signalée, jamais lue (`db:repair` pour l'examiner). Une ligne illisible n'empêche pas d'utiliser le reste. Après une migration, le fichier est réécrit : il ne contient plus que les données actuelles (`VACUUM`, `secure_delete`). | `crypto/keyring.ts`, `crypto/envelope.ts`, `db.ts`, `repair-command.ts` |
@@ -593,8 +593,9 @@ son dialogue, ou lue quand le focus y revient), `passkeys`, `passkey-authenticat
 
 **Écarts assumés** :
 
-- `Clear-Site-Data` sans `"storage"` : les préférences du navigateur (thème, réglages de téléchargement) restent. Avec
-  `"cookies"`, les navigateurs effacent ceux de tout le domaine enregistré, sous-domaines compris ;
+- `Clear-Site-Data` avec `"cache"` seulement. Sans `"storage"`, les préférences du navigateur (thème, réglages de
+  téléchargement) restent. `"cookies"` viderait ceux de tout le domaine enregistré, autres services et sous-domaines
+  compris : Disbox efface les siens par leur nom, et la session est de toute façon fermée côté serveur ;
 - vérification de l'utilisateur **exigée** (`required`) là où le guide propose `preferred` : la clé remplace le mot de
   passe. Une clé sans code ni biométrie ne convient donc pas.
 
