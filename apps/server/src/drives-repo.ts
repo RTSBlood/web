@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { driveIdFor, legacyWebhookUrl, parseWebhookUrl, type DriveSummary, type Webhook } from '@disbox/shared';
 import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
@@ -15,6 +16,12 @@ interface DriveRow {
   readonly backup_enabled: number;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+/** L'identifiant d'un disque est le SHA-256 de l'URL de son webhook : un autre webhook n'est pas le sien. */
+export function isWebhookOf(driveId: string, webhookUrl: string): boolean {
+  const webhook = parseWebhookUrl(webhookUrl);
+  return webhook !== null && createHash('sha256').update(webhook.url).digest('hex') === driveId;
 }
 
 /** `name` et `webhook_url` sont chiffrés en base ; cette fonction reçoit une ligne déchiffrée. */
@@ -47,7 +54,19 @@ export class DrivesRepo {
 
   list(): DriveSummary[] {
     const rows = this.#db.prepare('SELECT * FROM drives ORDER BY created_at').all() as unknown as DriveRow[];
-    return rows.map((row) => toSummary(this.#decode(row)));
+    return rows.map((row) => this.#listed(row));
+  }
+
+  /** Un disque illisible reste dans la liste, sous un nom de remplacement : les autres restent utilisables. */
+  #listed(row: DriveRow): DriveSummary {
+    try {
+      return toSummary(this.#decode(row));
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return { ...toSummary({ ...row, name: `Disque illisible (${row.id.slice(0, 8)})` }), unreadable: true };
+      }
+      throw error;
+    }
   }
 
   get(id: string): DriveSummary {
@@ -130,13 +149,16 @@ export class DrivesRepo {
 
   /** Retire le disque de la liste ; ses métadonnées restent pour pouvoir le réajouter plus tard. */
   remove(id: string): void {
-    this.#row(id);
-    this.#db.prepare('DELETE FROM drives WHERE id = ?').run(id);
+    // Sans lire la ligne : un disque illisible se retire aussi.
+    if (Number(this.#db.prepare('DELETE FROM drives WHERE id = ?').run(id).changes) === 0) {
+      throw new HttpError('NOT_FOUND', 'Disque introuvable.');
+    }
   }
 
   #decode(row: DriveRow): DriveRow {
+    let decoded: DriveRow;
     try {
-      return {
+      decoded = {
         ...row,
         name: this.#cipher.decrypt('drives', 'name', row.id, row.name),
         webhook_url: this.#cipher.decrypt('drives', 'webhook_url', row.id, row.webhook_url),
@@ -149,6 +171,10 @@ export class DrivesRepo {
       }
       throw error;
     }
+    if (!isWebhookOf(row.id, decoded.webhook_url)) {
+      throw new HttpError('CONFLICT', 'Le webhook enregistré n’est pas celui de ce disque : retirez le disque, puis ajoutez-le à nouveau avec son webhook.');
+    }
+    return decoded;
   }
 
   #row(id: string): DriveRow {

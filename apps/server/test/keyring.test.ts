@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { AuthenticationError, open, seal } from '../src/crypto/aead.ts';
@@ -11,6 +12,7 @@ import {
   hybridEncapsulate,
   importPrivateKey,
   importPublicKey,
+  type SerializedKeyPair,
 } from '../src/crypto/hybrid-kem.ts';
 import {
   activeKeyEntry,
@@ -18,8 +20,9 @@ import {
   hasKeyring,
   rewrapKeyring,
   unlockKeyring,
+  wrapDek,
 } from '../src/crypto/keyring.ts';
-import { DEFAULT_KDF, MasterKeyError } from '../src/crypto/master-key.ts';
+import { DEFAULT_KDF, MasterKeyError, WrongMasterKeyError } from '../src/crypto/master-key.ts';
 
 const SECRET = Buffer.from('cle-maitresse-de-test-assez-longue-0123456789');
 const OTHER = Buffer.from('une-autre-cle-maitresse-tout-aussi-longue-987');
@@ -127,6 +130,63 @@ describe('trousseau', () => {
     // Mauvaise ancienne clé : rien ne change.
     assert.throws(() => rewrapKeyring(db, SECRET, Buffer.from('x'.repeat(40)), FAST_KDF), MasterKeyError);
     assert.deepEqual(unlockKeyring(db, OTHER).active.dek, created.dek);
+    db.close();
+  });
+
+  /** Champs de la ligne `k1`, et leur remplacement par une autre valeur bien formée. */
+  const alterations: Record<string, (row: Record<string, string>) => Record<string, string>> = {
+    'clé publique X25519': (row) => ({
+      public_key: JSON.stringify({ ...(JSON.parse(row.public_key ?? '') as SerializedKeyPair), x25519: exportPublicKey(generateHybridKeyPair().publicKey).x25519 }),
+    }),
+    'clé publique ML-KEM': (row) => ({
+      public_key: JSON.stringify({ ...(JSON.parse(row.public_key ?? '') as SerializedKeyPair), mlkem: exportPublicKey(generateHybridKeyPair().publicKey).mlkem }),
+    }),
+    algorithme: () => ({ kem: 'AUTRE' }),
+    'clé de données': (row) => ({
+      dek_wrapped: wrapDek(importPublicKey(JSON.parse(row.public_key ?? '') as SerializedKeyPair), 'k1', randomBytes(32)),
+    }),
+    'date de création': () => ({ created_at: '2020-01-01T00:00:00.000Z' }),
+  };
+  const alter = (db: DatabaseSync, change: (row: Record<string, string>) => Record<string, string>): void => {
+    const row = db.prepare("SELECT * FROM keyring WHERE id = 'k1'").get() as Record<string, string>;
+    for (const [column, value] of Object.entries(change(row))) {
+      db.prepare(`UPDATE keyring SET ${column} = ? WHERE id = 'k1'`).run(value);
+    }
+  };
+
+  for (const [field, change] of Object.entries(alterations)) {
+    it(`n’ouvre qu’un trousseau intact (${field})`, () => {
+      const db = fresh();
+      createKeyEntry(db, SECRET, { now: NOW, kdf: FAST_KDF });
+      assert.doesNotThrow(() => unlockKeyring(db, SECRET));
+      alter(db, change);
+      assert.throws(() => unlockKeyring(db, SECRET), (error: unknown) => {
+        assert.ok(error instanceof MasterKeyError);
+        assert.ok(!(error instanceof WrongMasterKeyError), 'la clé maîtresse n’est pas en cause');
+        return true;
+      });
+      db.close();
+    });
+  }
+
+  it('authentifie aussi l’état de chaque clé', () => {
+    const db = fresh();
+    createKeyEntry(db, SECRET, { now: NOW, kdf: FAST_KDF });
+    createKeyEntry(db, SECRET, { now: NOW, kdf: FAST_KDF });
+    assert.equal(unlockKeyring(db, SECRET).active.id, 'k2');
+    db.exec("UPDATE keyring SET status = 'retired'; UPDATE keyring SET status = 'active' WHERE id = 'k1'");
+    assert.throws(() => unlockKeyring(db, SECRET), /Trousseau altéré/);
+    db.close();
+  });
+
+  it('refait la preuve au changement de clé maîtresse : seule la nouvelle clé ouvre', () => {
+    const db = fresh();
+    createKeyEntry(db, SECRET, { now: NOW, kdf: FAST_KDF });
+    rewrapKeyring(db, SECRET, OTHER, FAST_KDF);
+    assert.doesNotThrow(() => unlockKeyring(db, OTHER));
+    assert.throws(() => unlockKeyring(db, SECRET), WrongMasterKeyError);
+    alter(db, alterations['clé de données'] ?? (() => ({})));
+    assert.throws(() => unlockKeyring(db, OTHER), /Trousseau altéré/);
     db.close();
   });
 

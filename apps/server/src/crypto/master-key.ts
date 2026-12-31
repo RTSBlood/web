@@ -1,9 +1,9 @@
 import { argon2Sync, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { MasterKeySource } from '@disbox/shared';
 
-/** D'où vient la clé maîtresse ; jamais la clé elle-même. */
-export type MasterKeySource = 'env' | 'file' | 'data-dir' | 'generated';
+export type { MasterKeySource };
 
 export const MASTER_KEY_SOURCES: Record<MasterKeySource, string> = {
   env: 'variable DISBOX_MASTER_KEY',
@@ -93,8 +93,12 @@ export function resolveMasterKey({ env, dataDir, keyringExists }: ResolveOptions
   const warnings: string[] = [];
   const dataDirFile = join(dataDir, DATA_DIR_KEY_FILE);
   const fromEnv = env.DISBOX_MASTER_KEY;
+  const keyFile = (env.DISBOX_MASTER_KEY_FILE ?? '').trim();
   if (fromEnv !== undefined && fromEnv.trim() !== '') {
     const secret = readMasterKeyText(fromEnv, 'DISBOX_MASTER_KEY');
+    if (keyFile !== '') {
+      warnings.push('DISBOX_MASTER_KEY et DISBOX_MASTER_KEY_FILE sont définies toutes les deux : la variable est utilisée, le fichier est ignoré. Gardez-en une seule.');
+    }
     if (existsSync(dataDirFile)) {
       const same = (() => {
         try {
@@ -112,9 +116,8 @@ export function resolveMasterKey({ env, dataDir, keyringExists }: ResolveOptions
     return { secret, source: 'env', path: null, warnings };
   }
 
-  const keyFile = env.DISBOX_MASTER_KEY_FILE;
-  if (keyFile !== undefined && keyFile.trim() !== '') {
-    return { secret: readKeyFile(keyFile.trim(), 'DISBOX_MASTER_KEY_FILE'), source: 'file', path: keyFile.trim(), warnings };
+  if (keyFile !== '') {
+    return { secret: readKeyFile(keyFile, 'DISBOX_MASTER_KEY_FILE'), source: 'file', path: keyFile, warnings };
   }
 
   const dataDirWarning =
@@ -171,6 +174,10 @@ export interface KdfParams {
 /** 64 Mio, 3 passes : environ 80 ms par dérivation, une seule fois au démarrage. */
 export const DEFAULT_KDF: Omit<KdfParams, 'salt'> = { alg: 'argon2id', memory: 65_536, passes: 3, parallelism: 1 };
 
+/** Plafonds des paramètres lus dans un trousseau : de la marge pour les renforcer, sans bloquer le serveur. */
+const MAX_KDF = { memory: 1_048_576, passes: 10, parallelism: 4 } as const;
+const MAX_SALT_LENGTH = 128;
+
 export function newKdfParams(base: Omit<KdfParams, 'salt'> = DEFAULT_KDF): KdfParams {
   return { ...base, salt: randomBytes(16).toString('base64url') };
 }
@@ -182,10 +189,12 @@ export function isKdfParams(value: unknown): value is KdfParams {
   const params = value as Record<string, unknown>;
   return (
     params.alg === 'argon2id' &&
-    Number.isSafeInteger(params.memory) &&
-    Number.isSafeInteger(params.passes) &&
-    Number.isSafeInteger(params.parallelism) &&
+    (['memory', 'passes', 'parallelism'] as const).every((name) => {
+      const number = params[name];
+      return Number.isSafeInteger(number) && (number as number) >= 1 && (number as number) <= MAX_KDF[name];
+    }) &&
     typeof params.salt === 'string' &&
+    params.salt.length <= MAX_SALT_LENGTH &&
     Buffer.from(params.salt, 'base64url').length >= 16
   );
 }

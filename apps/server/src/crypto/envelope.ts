@@ -3,13 +3,13 @@
  * en AES-256-GCM avec une donnée associée qui lie la valeur à sa ligne :
  * `disbox/v3/<table>/<colonne>/<id de ligne>` (une valeur copiée sur une autre ligne est rejetée).
  *
- * Toute valeur sans le préfixe `dbx3.` est une ancienne valeur en clair : elle est lue telle quelle
- * puis chiffrée par la migration ou la réparation au démarrage.
+ * Une valeur sans ce préfixe n'a pas été écrite par Disbox : elle est refusée. Seuls la migration depuis une
+ * base en clair et la commande de réparation (`encrypt-database.ts`) savent en lire.
  */
 import { createHmac, hkdfSync } from 'node:crypto';
 import { normalizeName } from '@disbox/shared';
 import { AuthenticationError, open, seal } from './aead.ts';
-import type { UnlockedKeyring } from './keyring.ts';
+import type { KeyEntry, UnlockedKey, UnlockedKeyring } from './keyring.ts';
 
 export const FIELD_PREFIX = 'dbx3.';
 const KEY_ID = /^k\d{1,6}$/;
@@ -18,11 +18,16 @@ export function isSealedField(value: string): boolean {
   return value.startsWith(FIELD_PREFIX);
 }
 
+/** Usages des empreintes à clé : sceau d'une session, comparaison du mot de passe d'un démarrage à l'autre, appareil connu. */
+const MAC_PURPOSES = ['session', 'password', 'device'] as const;
+export type MacPurpose = (typeof MAC_PURPOSES)[number];
+
 /** Sous-clés de la clé de données, une par usage. */
 export interface DataKeys {
   readonly field: Buffer;
   readonly nameHmac: Buffer;
   readonly fileKey: Buffer;
+  readonly mac: Readonly<Record<MacPurpose, Buffer>>;
 }
 
 function subkey(dek: Buffer, info: string): Buffer {
@@ -34,6 +39,7 @@ export function deriveDataKeys(dek: Buffer): DataKeys {
     field: subkey(dek, 'disbox/v3/field'),
     nameHmac: subkey(dek, 'disbox/v3/name-hmac'),
     fileKey: subkey(dek, 'disbox/v3/file-key'),
+    mac: Object.fromEntries(MAC_PURPOSES.map((purpose) => [purpose, subkey(dek, `disbox/v3/mac/${purpose}`)])) as Record<MacPurpose, Buffer>,
   };
 }
 
@@ -45,15 +51,25 @@ export class FieldDecryptionError extends Error {
   }
 }
 
+/** Ce qu'il faut pour faire une sauvegarde : clé publique active et secret d'origine (à ne jamais journaliser). */
+export interface BackupIdentity extends KeyEntry {
+  readonly originSecret: Buffer;
+}
+
 export type RowId = string | number;
 
 const fieldAad = (table: string, column: string, rowId: RowId): string => `disbox/v3/${table}/${column}/${rowId}`;
+
+function identityOf({ id, status, kem, kdf, publicKey, createdAt, originSecret }: UnlockedKey): BackupIdentity | null {
+  return originSecret ? { id, status, kem, kdf, publicKey, createdAt, originSecret } : null;
+}
 
 /** Chiffre et déchiffre les colonnes sensibles de la base ; testable avec une clé fixe. */
 export class FieldCipher {
   #keys: ReadonlyMap<string, DataKeys>;
   #activeId: string;
   #active: DataKeys;
+  #backupIdentity: BackupIdentity | null = null;
 
   constructor(deks: ReadonlyMap<string, Buffer>, activeKeyId: string) {
     const keys = new Map<string, DataKeys>();
@@ -73,7 +89,14 @@ export class FieldCipher {
   }
 
   static fromKeyring({ active, keys }: UnlockedKeyring): FieldCipher {
-    return new FieldCipher(new Map([...keys].map(([id, key]) => [id, key.dek])), active.id);
+    const cipher = new FieldCipher(new Map([...keys].map(([id, key]) => [id, key.dek])), active.id);
+    cipher.#backupIdentity = identityOf(active);
+    return cipher;
+  }
+
+  /** Identité des sauvegardes de cette base ; `null` pour un trousseau d'avant le schéma 9. */
+  get backupIdentity(): BackupIdentity | null {
+    return this.#backupIdentity;
   }
 
   get activeKeyId(): string {
@@ -88,6 +111,7 @@ export class FieldCipher {
     this.#keys = other.#keys;
     this.#activeId = other.#activeId;
     this.#active = other.#active;
+    this.#backupIdentity = other.#backupIdentity;
   }
 
   #seal(key: Buffer, aad: string, plaintext: Buffer): string {
@@ -114,10 +138,9 @@ export class FieldCipher {
     return this.#seal(this.#active.field, fieldAad(table, column, rowId), Buffer.from(value, 'utf8'));
   }
 
-  /** Une valeur sans préfixe est une ancienne valeur en clair : renvoyée telle quelle. */
   decrypt(table: string, column: string, rowId: RowId, value: string): string {
     if (!isSealedField(value)) {
-      return value;
+      throw new FieldDecryptionError(`Valeur non chiffrée refusée (${fieldAad(table, column, rowId)}).`);
     }
     return this.#open((keys) => keys.field, fieldAad(table, column, rowId), value).toString('utf8');
   }
@@ -133,6 +156,11 @@ export class FieldCipher {
   /** Empreinte du nom normalisé : garde l'unicité des noms dans un dossier sans révéler le nom. */
   nameHmac(name: string): string {
     return createHmac('sha256', this.#active.nameHmac).update(normalizeName(name), 'utf8').digest('hex');
+  }
+
+  /** Empreinte à clé (HMAC-SHA-256) d'un texte, avec la clé active : ne peut être refaite sans le trousseau. */
+  mac(purpose: MacPurpose, text: string): Buffer {
+    return createHmac('sha256', this.#active.mac[purpose]).update(text, 'utf8').digest();
   }
 
   sealFileKey(fileId: number, key: Buffer): string {

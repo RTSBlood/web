@@ -1,21 +1,18 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
-import { parseChunkList, type DriveSummary, type FileDetail, type FileEntry } from '@disbox/shared';
-import { isSealedField } from '../src/crypto/envelope.ts';
+import { parseChunkList, type DriveSummary, type FileDetail, type FileEntry, type MigrationBackup } from '@disbox/shared';
 import { hasKeyring } from '../src/crypto/keyring.ts';
 import { MasterKeyError } from '../src/crypto/master-key.ts';
 import { MigrationError, SCHEMA_VERSION, openDatabase, schemaVersion, type MigrationReport } from '../src/db.ts';
-import type { SealResult } from '../src/encrypt-database.ts';
 import { silentLogger } from '../src/logger.ts';
 import { openStore } from '../src/store.ts';
 import { MASTER_KEY, TEST_KDF, startServer, testConfig, testKeys, type TestServer } from './helpers.ts';
-import { snapshotFile } from './migration-helpers.ts';
+import { rawBytes, snapshotFile, writeFixture } from './migration-helpers.ts';
 
-const FIXTURES = new URL('./fixtures/', import.meta.url);
 const WEBHOOK_TOKENS = ['faux_jeton_disque_A_', 'faux_jeton_disque_B_', 'faux_jeton_disque_C_'];
 
 interface PlainFile {
@@ -54,9 +51,7 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'disbox-v3-'));
     dirs.push(dir);
     const path = join(dir, 'disbox.db');
-    const db = new DatabaseSync(path);
-    db.exec(readFileSync(new URL(fixture, FIXTURES), 'utf8'));
-    db.close();
+    writeFixture(fixture, path);
     return { dir, path };
   };
 
@@ -69,18 +64,21 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     return (await response.json()) as T;
   }
 
-  /** Aucun nom, aucun webhook, aucune liste de morceaux ne doit rester lisible dans le fichier. */
+  /**
+   * Aucun nom, aucun webhook, aucune liste de morceaux ne doit rester lisible : ni dans les lignes, ni dans les
+   * octets des fichiers de la base (pages libres, journal), base fermée.
+   */
   function assertNothingInClear(path: string, plain: { files: PlainFile[] }): void {
-    const dump = snapshotFile(path);
+    const bytes = rawBytes(path);
     for (const token of WEBHOOK_TOKENS) {
-      assert.ok(!dump.includes(token), `jeton ${token} en clair`);
+      assert.ok(!bytes.includes(token), `jeton ${token} en clair`);
     }
     for (const file of plain.files) {
       if (typeof file.name === 'string' && file.name.length >= 6) {
-        assert.ok(!dump.includes(JSON.stringify(file.name).slice(1, -1)), `nom « ${file.name} » en clair`);
+        assert.ok(!bytes.includes(Buffer.from(file.name, 'utf8')), `nom « ${file.name} » en clair`);
       }
     }
-    assert.ok(!dump.includes('130000000000'), 'identifiant de message en clair');
+    assert.ok(!bytes.includes('130000000000'), 'identifiant de message en clair');
   }
 
   it('v2 en clair → v3 : mêmes disques, même arborescence, mêmes noms, mêmes morceaux', async () => {
@@ -190,46 +188,6 @@ describe('migration vers le chiffrement au repos (v3)', () => {
     }
   });
 
-  it('chiffre les valeurs en clair glissées dans une base déjà en v3', async () => {
-    const { path } = fixtureFile('v2-plain.sql');
-    openDatabase(path, { keys: testKeys() }).db.close();
-    // Ce que ferait une ancienne version lancée par erreur sur la base chiffrée.
-    const db = new DatabaseSync(path);
-    db.prepare("UPDATE drives SET name = 'Nom en clair' WHERE id = (SELECT min(id) FROM drives)").run();
-    db.prepare(
-      `INSERT INTO files (id, user_id, parent_id, name, type, size, content, status, created_at, updated_at)
-       SELECT 1000, user_id, NULL, 'ajouté par la v2.txt', 'file', 5, '{"v":2,"chunks":[{"m":"1399999999999999999","s":5}]}', 'complete', 'x', 'x'
-       FROM files WHERE id = 26`,
-    ).run();
-    db.prepare("UPDATE files SET name = 'Projets' WHERE id = 30").run();
-    db.close();
-
-    const repaired: SealResult[] = [];
-    const store = openDatabase(path, { keys: testKeys(), onRepaired: (result) => repaired.push(result) });
-    assert.equal(repaired.length, 1);
-    assert.equal(repaired[0]?.encrypted, 4);
-    assert.equal(repaired[0]?.renamed, 0);
-    const rows = store.db.prepare('SELECT name, content, name_hmac FROM files WHERE id IN (30, 1000)').all() as Record<string, string>[];
-    for (const row of rows) {
-      assert.ok(isSealedField(row.name ?? ''));
-      assert.ok(row.name_hmac);
-    }
-    store.db.close();
-
-    const server = await serverOn(path);
-    try {
-      await server.login();
-      const { drives } = await apiJson<{ drives: DriveSummary[] }>(server, '/api/drives');
-      assert.ok(drives.some((drive) => drive.name === 'Nom en clair'));
-      const driveC = drives.find((drive) => drive.name.startsWith('Été'));
-      const { file } = await apiJson<{ file: FileDetail }>(server, `/api/drives/${driveC?.id}/files/1000`);
-      assert.equal(file.name, 'ajouté par la v2.txt');
-      assert.equal(file.chunks[0]?.messageId, '1399999999999999999');
-    } finally {
-      await server.close();
-    }
-  });
-
   it('refuse une clé maîtresse incorrecte sans rien modifier, copie comprise', () => {
     const { dir, path } = fixtureFile('v2-plain.sql');
     openDatabase(path, { keys: testKeys() }).db.close();
@@ -322,17 +280,16 @@ describe('copies d’avant migration (Paramètres)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'disbox-copies-'));
     try {
       const path = join(dir, 'disbox.db');
-      const db = new DatabaseSync(path);
-      db.exec(readFileSync(new URL('v2-plain.sql', FIXTURES), 'utf8'));
-      db.close();
+      writeFixture('v2-plain.sql', path);
       const server = await startServer({
         store: openDatabase(path, { keys: testKeys() }),
         config: testConfig({ dataDir: dir, databasePath: path }),
       });
       try {
         await server.login();
-        const { files } = (await (await server.request('/api/migration-backups')).json()) as { files: { name: string; size: number }[] };
+        const { files } = (await (await server.request('/api/migration-backups')).json()) as { files: MigrationBackup[] };
         assert.equal(files.length, 1);
+        assert.equal(files[0]?.encrypted, false, 'copie d’une base v2 : en clair');
         assert.match(files[0]?.name ?? '', /^disbox-avant-v\d+-\d{8}-\d{6}\.db$/);
         assert.ok((files[0]?.size ?? 0) > 0);
         assert.equal((await server.request('/api/migration-backups/..%2Fdisbox.db', { method: 'DELETE' })).status, 404, 'hors du dossier : refusé');

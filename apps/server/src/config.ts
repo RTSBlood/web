@@ -1,8 +1,8 @@
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_CHUNK_SIZE, MIB, MIN_CHUNK_SIZE } from '@disbox/shared';
+import { readSecretFile } from './secret-input.ts';
 
 /** Racine du dépôt : les chemins relatifs de la configuration sont résolus depuis ici. */
 export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -17,9 +17,11 @@ export interface Config {
   readonly databasePath: string;
   readonly webDir: string;
   readonly password: string;
-  readonly sessionSecret: Buffer;
   readonly sessionTtlMs: number;
-  readonly trustProxy: boolean | number;
+  /** Durée sans usage au-delà de laquelle une session se ferme ; 0 : pas de limite. */
+  readonly sessionIdleMs: number;
+  /** Nombre de reverse proxys déclarés devant Disbox, ou `false`. */
+  readonly trustProxy: false | number;
   /** Plafond des morceaux en Mio (100 en mode `auto`). */
   readonly chunkCeilingMib: number;
   /** `auto` : le maximum accepté par Discord ; `fixed` : plafond choisi par l'administrateur. */
@@ -73,62 +75,80 @@ function resolveFromRoot(raw: string | undefined, fallback: string): string {
   return isAbsolute(raw) ? raw : resolve(REPO_ROOT, raw);
 }
 
-function readTrustProxy(raw: string | undefined, problems: string[]): boolean | number {
+function readTrustProxy(raw: string | undefined, problems: string[]): false | number {
   const value = (raw ?? '').trim().toLowerCase();
   if (value === '' || value === 'false' || value === '0') {
     return false;
-  }
-  if (value === 'true') {
-    return true;
   }
   const hops = Number(value);
   if (Number.isInteger(hops) && hops > 0 && hops < 10) {
     return hops;
   }
-  problems.push('DISBOX_TRUST_PROXY doit valoir false, true ou un nombre de proxys (1 en général).');
+  problems.push(
+    'DISBOX_TRUST_PROXY attend le nombre de proxys placés devant Disbox : DISBOX_TRUST_PROXY=1 avec un seul proxy (Caddy, ' +
+      `Traefik, nginx…), le cas habituel, ou false sans proxy (valeur reçue : « ${raw?.trim() ?? ''} »).`,
+  );
   return false;
 }
 
-const SESSION_SECRET_BYTES = 32;
-
-/** Secret fourni par l'environnement, sinon généré une fois et conservé dans le dossier de données. */
-function readSessionSecret(raw: string | undefined, dataDir: string, problems: string[], warnings: string[]): Buffer {
-  if (raw !== undefined && raw.trim() !== '') {
-    if (raw.length < 32) {
-      problems.push('DISBOX_SESSION_SECRET doit contenir au moins 32 caractères (laissez-le vide pour en générer un).');
-    }
-    return Buffer.from(raw, 'utf8');
+/** Mot de passe : DISBOX_PASSWORD, ou le fichier DISBOX_PASSWORD_FILE ; `null` si le fichier est illisible (déjà signalé). */
+function readPassword(env: NodeJS.ProcessEnv, problems: string[], warnings: string[]): string | null {
+  const direct = env.DISBOX_PASSWORD ?? '';
+  const file = resolveFromRoot(env.DISBOX_PASSWORD_FILE, '');
+  if (file === '') {
+    return direct;
   }
-  const path = join(dataDir, 'session-secret');
-  if (existsSync(path)) {
-    const stored = Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url');
-    if (stored.length >= SESSION_SECRET_BYTES) {
-      return stored;
-    }
-    // Un fichier vide ou tronqué (écriture interrompue, disque plein) donnerait une clé HMAC
-    // triviale, donc des sessions falsifiables : on en génère une nouvelle.
-    warnings.push('Le secret de session enregistré était vide ou tronqué : un nouveau a été généré (reconnexion nécessaire).');
+  if (direct !== '') {
+    warnings.push('DISBOX_PASSWORD et DISBOX_PASSWORD_FILE sont définies toutes les deux : la variable est utilisée, le fichier est ignoré. Gardez-en une seule.');
+    return direct;
   }
-  const secret = randomBytes(SESSION_SECRET_BYTES);
-  writeFileSync(path, secret.toString('base64url'), { mode: 0o600 });
-  return secret;
+  try {
+    return readSecretFile(file, 'DISBOX_PASSWORD_FILE');
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+    return null;
+  }
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+/** Crée le dossier de données, réservé au compte qui exécute Disbox (droits sans effet sous Windows). */
+function prepareDataDir(path: string, warnings: string[]): void {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (process.platform === 'win32' || (statSync(path).mode & 0o077) === 0) {
+    return;
+  }
+  try {
+    chmodSync(path, 0o700);
+  } catch {
+    warnings.push(`Le dossier de données (${path}) est ouvert à d’autres comptes de la machine, et Disbox ne peut pas en changer les droits : chmod 700.`);
+  }
+}
+
+export interface LoadOptions {
+  /** Commande d'administration : la longueur du mot de passe se juge au premier démarrage du serveur. */
+  readonly command?: boolean;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, options: LoadOptions = {}): Config {
   const problems: string[] = [];
   const warnings: string[] = [];
 
   const host = env.HOST?.trim() || '127.0.0.1';
   const port = readInteger(env.PORT, 8080, [1, 65_535], 'PORT', problems);
   const dataDir = resolveFromRoot(env.DISBOX_DATA_DIR, join(REPO_ROOT, 'data'));
+  const databasePath = join(dataDir, 'disbox.db');
   const webDir = resolveFromRoot(env.DISBOX_WEB_DIR, join(REPO_ROOT, 'apps', 'web', 'dist'));
 
-  const password = env.DISBOX_PASSWORD ?? '';
+  const password = readPassword(env, problems, warnings);
   if (password === '') {
-    problems.push("DISBOX_PASSWORD est obligatoire : c'est le mot de passe de l'interface.");
+    problems.push("DISBOX_PASSWORD est obligatoire (ou DISBOX_PASSWORD_FILE) : c'est le mot de passe de l'interface.");
+  } else if (password === null) {
+    // Fichier illisible : déjà signalé.
   } else if (password.length < 8) {
     problems.push('DISBOX_PASSWORD doit contenir au moins 8 caractères.');
   } else if (password.length < 12) {
+    if (options.command !== true && !existsSync(databasePath)) {
+      problems.push('DISBOX_PASSWORD doit contenir au moins 12 caractères pour une nouvelle installation.');
+    }
     warnings.push('DISBOX_PASSWORD est court : 12 caractères ou plus sont recommandés.');
   }
 
@@ -161,6 +181,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
   }
   const sessionDays = readInteger(env.DISBOX_SESSION_DAYS, 30, [1, 365], 'DISBOX_SESSION_DAYS', problems);
+  const sessionIdleDays = readInteger(env.DISBOX_SESSION_IDLE_DAYS, 14, [0, 365], 'DISBOX_SESSION_IDLE_DAYS', problems);
+  if ((env.DISBOX_SESSION_SECRET ?? '').trim() !== '') {
+    warnings.push('DISBOX_SESSION_SECRET ne sert plus (les sessions sont rangées dans la base) : vous pouvez retirer cette variable.');
+  }
   const trustProxy = readTrustProxy(env.DISBOX_TRUST_PROXY, problems);
 
   const rawLevel = (env.DISBOX_LOG_LEVEL ?? 'info').trim().toLowerCase();
@@ -169,25 +193,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const logLevel = (LOG_LEVELS.includes(rawLevel) ? rawLevel : 'info') as LogLevel;
 
-  if (problems.length > 0) {
+  if (problems.length > 0 || password === null) {
     throw new ConfigError(problems);
   }
 
-  mkdirSync(dataDir, { recursive: true });
-  const sessionSecret = readSessionSecret(env.DISBOX_SESSION_SECRET, dataDir, problems, warnings);
-  if (problems.length > 0) {
-    throw new ConfigError(problems);
-  }
+  prepareDataDir(dataDir, warnings);
 
   return {
     host,
     port,
     dataDir,
-    databasePath: join(dataDir, 'disbox.db'),
+    databasePath,
     webDir,
     password,
-    sessionSecret,
     sessionTtlMs: sessionDays * 86_400_000,
+    sessionIdleMs: sessionIdleDays * 86_400_000,
     trustProxy,
     chunkCeilingMib,
     chunkMode,

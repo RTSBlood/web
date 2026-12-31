@@ -1,7 +1,7 @@
 import { useEffect, useState, type KeyboardEvent } from 'react';
 import { MIB, TEXT_PREVIEW_BYTES, previewTypeOf, type FileEntry } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
-import { formatBytes } from '../lib/format.ts';
+import { displayName, formatBytes } from '../lib/format.ts';
 import { Icon } from './Icon.tsx';
 import { Modal } from './Modal.tsx';
 import { Spinner } from './Spinner.tsx';
@@ -75,7 +75,7 @@ function PreviewBody({ entry, url }: { entry: FileEntry; url: string }) {
         );
       }
       // Un SVG n'est affiché que par <img> : ses scripts ne s'exécutent jamais.
-      return <img className="preview-image" src={url} alt={entry.name} decoding="async" />;
+      return <img className="preview-image" src={url} alt={displayName(entry.name)} decoding="async" />;
     case 'video':
       return <video className="preview-media" src={url} controls preload="metadata" />;
     case 'audio':
@@ -83,7 +83,7 @@ function PreviewBody({ entry, url }: { entry: FileEntry; url: string }) {
     case 'pdf':
       return (
         <>
-          <iframe className="preview-pdf" src={url} title={entry.name} />
+          <iframe className="preview-pdf" src={url} title={displayName(entry.name)} />
           <p className="preview-note">
             <a href={url} target="_blank" rel="noopener">
               Ouvrir le PDF dans un nouvel onglet
@@ -124,7 +124,7 @@ export function PreviewDialog({ driveId, entries, startId, onDownload, onClose }
   };
 
   return (
-    <Modal title={entry.name} onClose={onClose} lightDismiss className="preview">
+    <Modal title={displayName(entry.name)} onClose={onClose} lightDismiss className="preview">
       {(close) => (
         <div className="preview-body" onKeyDown={onKeyDown}>
           <div className="preview-stage" key={entry.id}>

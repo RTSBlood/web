@@ -27,6 +27,13 @@ export default defineConfig([
     },
   },
   {
+    // Côté serveur, chaque promesse lancée traite son échec : la marquer `void` ne suffit pas.
+    files: ['apps/server/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-floating-promises': ['error', { allowForKnownSafeCalls: [nodeTest], ignoreVoid: false }],
+    },
+  },
+  {
     files: ['apps/web/src/**/*.{ts,tsx}'],
     extends: [reactHooks.configs.flat['recommended-latest']],
     languageOptions: { globals: globals.browser },

@@ -1,12 +1,15 @@
-import { existsSync, mkdirSync, renameSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { nextAvailableName, normalizeName, parseChunks, validateName, type FileType } from '@disbox/shared';
+import { nextAvailableName, normalizeName, parseChunks, validateStoredName, type FileType } from '@disbox/shared';
 import type { KeyProvider } from './crypto/at-rest.ts';
 import type { FieldCipher } from './crypto/envelope.ts';
-import { hasKeyring } from './crypto/keyring.ts';
-import { WrongMasterKeyError } from './crypto/master-key.ts';
-import { repairPlainValues, sealPlainValues, type SealResult } from './encrypt-database.ts';
+import { FIRST_KEYRING_SCHEMA, hasKeyring } from './crypto/keyring.ts';
+import { MasterKeyError, WrongMasterKeyError } from './crypto/master-key.ts';
+import { findPlainValues, sealPlainValues } from './encrypt-database.ts';
+import { BACKUP_REQUIRED_SETTING, PASSKEY_REVIEW_SETTING, REWRITE_SETTING, SettingsRepo } from './settings.ts';
+import { isDamagedDatabase } from './storage-errors.ts';
+import { rollback } from './transaction.ts';
 
 const CREATE_FILES = `
 CREATE TABLE files (
@@ -29,6 +32,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS files_unique_name ON files (user_id, ifnull(pa
 
 const CREATE_NAME_HMAC_INDEX =
   'CREATE UNIQUE INDEX IF NOT EXISTS files_unique_name_hmac ON files (user_id, ifnull(parent_id, 0), name_hmac)';
+
+const CREATE_SESSIONS = `
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  seal TEXT NOT NULL
+)`;
 
 const CREATE_DRIVES = `
 CREATE TABLE IF NOT EXISTS drives (
@@ -79,7 +93,7 @@ function usableContent(content: unknown): string | null {
 
 function usableName(raw: unknown, id: number): string {
   const name = typeof raw === 'string' ? normalizeName(raw).replaceAll('/', '_').slice(0, 255) : '';
-  return validateName(name) === null ? name : `sans-nom-${id}`;
+  return validateStoredName(name) === null ? name : `sans-nom-${id}`;
 }
 
 /**
@@ -184,8 +198,15 @@ export interface MigrationContext {
   row(): void;
   /** Vérification exécutée après toutes les étapes, avant `COMMIT` ; lever une erreur annule tout. */
   check(label: string, verify: () => void): void;
+  /**
+   * Travail exécuté après `COMMIT`, hors transaction (réécriture du fichier, par exemple). La base est
+   * alors déjà migrée et valide : un échec donne un avertissement, jamais un arrêt.
+   */
+  afterCommit(label: string, run: () => void): void;
   /** Chiffreur de la base (crée le trousseau au besoin, dans la transaction). */
   cipher(): FieldCipher;
+  /** Authentifie les lignes du trousseau avec la clé maîtresse ; renvoie le nombre de lignes complétées. */
+  bindKeyring(): number;
 }
 
 export interface MigrationStep {
@@ -219,6 +240,31 @@ function migrateLegacyFiles(context: MigrationContext): void {
   });
 }
 
+/** Scelle les clés d'accès déjà enregistrées ; l'utilisateur sera invité à en relire la liste. */
+function sealPasskeys(context: MigrationContext, cipher: FieldCipher): void {
+  const { db } = context;
+  const rows = db.prepare('SELECT id, public_key FROM passkeys').all() as { id: string; public_key: string }[];
+  if (rows.length === 0) {
+    return;
+  }
+  const update = db.prepare('UPDATE passkeys SET public_key = ? WHERE id = ?');
+  for (const { id, public_key: publicKey } of rows) {
+    update.run(cipher.encrypt('passkeys', 'public_key', id, publicKey), id);
+    context.stats.encrypted += 1;
+    context.row();
+  }
+  new SettingsRepo(db).set(PASSKEY_REVIEW_SETTING, true);
+  context.check('clés d’accès relues à l’identique', () => {
+    const read = db.prepare('SELECT public_key FROM passkeys WHERE id = ?');
+    for (const { id, public_key: publicKey } of rows) {
+      const stored = read.get(id) as { public_key: string } | undefined;
+      if (!stored || cipher.decrypt('passkeys', 'public_key', id, stored.public_key) !== publicKey) {
+        throw new Error('une clé d’accès ne se relit pas à l’identique');
+      }
+    }
+  });
+}
+
 /**
  * Étapes de migration, dans l'ordre. Chaque étape amène la base à `version` ; toutes les étapes
  * en attente s'exécutent dans une seule transaction.
@@ -244,6 +290,9 @@ function migrateLegacyFiles(context: MigrationContext): void {
  *       repérés par identifiant de fichier et numéro de morceau : aucun nom en clair).
  * - 8 : connexion par passkey. Table `passkeys` (identifiant d'identifiant en base64url, clé publique,
  *       compteur, transports, nom, AAGUID, sauvegardée ou non, dates de création et de dernier usage).
+ * - 9 : base authentifiée. Chaque ligne de `keyring` porte la preuve de son intégrité, scellée avec ses
+ *       clés privées. Table `sessions` : SHA-256 du jeton, libellé d'appareil, dates, sceau de la ligne.
+ *       `passkeys.public_key` est scellée comme les autres valeurs (liée à l'identifiant de la clé).
  */
 export const MIGRATIONS: readonly MigrationStep[] = [
   {
@@ -383,6 +432,22 @@ export const MIGRATIONS: readonly MigrationStep[] = [
         );`);
     },
   },
+  {
+    version: 9,
+    description: 'base authentifiée et sessions',
+    up(context) {
+      // Le chiffreur d'abord : le trousseau n'a pas encore sa forme définitive.
+      const cipher = context.cipher();
+      context.bindKeyring();
+      context.row();
+      context.db.exec(CREATE_SESSIONS);
+      sealPasskeys(context, cipher);
+      if (!isEmptyInstallation(context.db)) {
+        // Le format des sauvegardes change avec ce schéma : la prochaine part dès la première vérification.
+        new SettingsRepo(context.db).set(BACKUP_REQUIRED_SETTING, context.now);
+      }
+    },
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -394,6 +459,8 @@ export interface MigrateOptions {
   readonly faultAfter?: number;
   /** Tests : remplace la copie `VACUUM INTO`. */
   readonly backup?: (db: DatabaseSync, target: string) => void;
+  /** Tests : remplace la réécriture du fichier (`VACUUM`). */
+  readonly rewrite?: (db: DatabaseSync) => void;
   readonly now?: () => Date;
   /** Étapes à appliquer (tests) ; `MIGRATIONS` par défaut. */
   readonly steps?: readonly MigrationStep[];
@@ -404,13 +471,39 @@ export interface MigrateOptions {
 export interface MigrationReport {
   readonly from: number;
   readonly to: number;
-  /** Copie de la base d'avant migration (non chiffrée), ou `null` pour une base neuve. */
+  /** Copie de la base d'avant migration (chiffrée si elle l'était : schéma 3 et suivants), ou `null` pour une base neuve. */
   readonly backupPath: string | null;
   readonly stats: MigrationStats;
+  /** Travaux d'après-validation qui ont échoué : la base est migrée et utilisable malgré tout. */
+  readonly warnings: readonly string[];
 }
 
 export function schemaVersion(db: DatabaseSync): number {
   return (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+}
+
+/** Schéma d'une base fermée, lu dans l'en-tête du fichier sans l'ouvrir ; `null` si ce n'est pas une base SQLite. */
+export function fileSchemaVersion(path: string): number | null {
+  const header = Buffer.alloc(100);
+  const file = openSync(path, 'r');
+  try {
+    readSync(file, header, 0, header.length, 0);
+  } finally {
+    closeSync(file);
+  }
+  return header.toString('latin1', 0, 16) === 'SQLite format 3\u0000' ? header.readUInt32BE(60) : null;
+}
+
+/** Les valeurs sensibles d'une base de ce schéma sont chiffrées. */
+export function isEncryptedSchema(schema: number | null): boolean {
+  return schema !== null && schema >= FIRST_KEYRING_SCHEMA;
+}
+
+/** Ce qu'il faut savoir d'une copie de la base avant de la garder ou de la supprimer. */
+export function copyNotice(schema: number | null): string {
+  return isEncryptedSchema(schema)
+    ? 'Elle est chiffrée comme la base dont elle vient : supprimez-la'
+    : "Elle n'est pas chiffrée (elle contient les webhooks en clair) : supprimez-la";
 }
 
 function isEmptyDatabase(db: DatabaseSync): boolean {
@@ -429,7 +522,80 @@ function vacuumInto(db: DatabaseSync, target: string): void {
   db.prepare('VACUUM INTO ?').run(target);
 }
 
-function quickCheck(db: DatabaseSync): void {
+/** Chemin encore libre pour une copie de la base : `disbox-avant-<motif>-<date>.db`. */
+function freeCopyPath(directory: string, reason: string, date: Date): string {
+  const base = join(directory, `disbox-avant-${reason}-${timestamp(date)}`);
+  let path = `${base}.db`;
+  // Deux démarrages dans la même seconde (redémarrage automatique après un échec) : nom suivant.
+  for (let index = 2; existsSync(path); index += 1) {
+    path = `${base}-${index}.db`;
+  }
+  return path;
+}
+
+/** Écrit une copie de la base ; une copie restée incomplète (disque plein) est retirée, pour ne pas passer pour bonne. */
+function writeCopy(db: DatabaseSync, path: string, copy: (db: DatabaseSync, target: string) => void): void {
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    copy(db, path);
+  } catch (error) {
+    rmSync(path, { force: true });
+    throw error;
+  }
+}
+
+/** Copie de sécurité, dans `backups/`, avant une commande qui modifie ou remplace la base ; renvoie son chemin. */
+export function copyDatabase(db: DatabaseSync, dataDir: string, reason: string): string {
+  const path = freeCopyPath(join(dataDir, 'backups'), reason, new Date());
+  writeCopy(db, path, vacuumInto);
+  return path;
+}
+
+/**
+ * Pour une commande qui demande que Disbox soit arrêté : quitte le mode WAL, ce que SQLite n'accepte que si aucun
+ * autre programme n'a la base ouverte.
+ */
+export function requireExclusiveUse(db: DatabaseSync): void {
+  const SQLITE_BUSY = 5;
+  let mode: string | undefined;
+  db.exec('PRAGMA busy_timeout = 0');
+  try {
+    ({ journal_mode: mode } = db.prepare('PRAGMA journal_mode = DELETE').get() as { journal_mode: string });
+  } catch (error) {
+    if (((error as { errcode?: number }).errcode ?? 0) % 256 !== SQLITE_BUSY) {
+      throw error;
+    }
+  }
+  if (mode !== 'delete') {
+    throw new MasterKeyError(
+      'La base est utilisée par un autre programme : arrêtez Disbox (docker compose stop disbox), puis recommencez. Rien n’a été modifié.',
+    );
+  }
+}
+
+/**
+ * Réécrit la base : seules les données actuelles restent dans le fichier, sans les pages libérées par
+ * d'anciennes modifications, puis le journal WAL est vidé. Hors transaction ; demande de la place disque.
+ */
+function rewriteDatabase(db: DatabaseSync): void {
+  db.exec('VACUUM');
+  const { busy } = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number };
+  if (busy !== 0) {
+    throw new Error('journal de la base occupé par un autre programme');
+  }
+}
+
+/** Réécriture demandée par une migration ou une rotation des clés ; la demande n'est retirée qu'en cas de réussite. */
+export function rewriteOnce(db: DatabaseSync, rewrite: MigrateOptions['rewrite']): void {
+  (rewrite ?? rewriteDatabase)(db);
+  new SettingsRepo(db).remove(REWRITE_SETTING);
+}
+
+const hasSettings = (db: DatabaseSync): boolean =>
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get() !== undefined;
+
+/** Références entre lignes et structure du fichier ; lève une erreur au premier défaut. */
+export function quickCheck(db: DatabaseSync): void {
   const problems = db.prepare('PRAGMA foreign_key_check').all();
   if (problems.length > 0) {
     throw new Error(`${problems.length} référence(s) de dossier parent invalide(s)`);
@@ -443,7 +609,8 @@ function quickCheck(db: DatabaseSync): void {
 /**
  * Amène la base au schéma courant. Base existante : copie de sécurité d'abord, puis toutes les
  * étapes dans une seule transaction, vérifiées avant `COMMIT`. Au moindre échec : `ROLLBACK`
- * et `MigrationError`, la base reste identique. Renvoie `null` si rien n'était à faire.
+ * et `MigrationError`, la base reste identique. Les travaux d'après-validation viennent ensuite, dont la
+ * réécriture du fichier d'une base existante ; un échec y est seulement signalé dans le rapport. Renvoie `null` si rien n'était à faire.
  */
 export function migrate(db: DatabaseSync, options: MigrateOptions = {}): MigrationReport | null {
   const steps = options.steps ?? MIGRATIONS;
@@ -460,17 +627,12 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   }
 
   const date = options.now?.() ?? new Date();
+  const existing = !isEmptyDatabase(db);
   let backupPath: string | null = null;
-  if (options.backupDir && !isEmptyDatabase(db)) {
-    const base = join(options.backupDir, `disbox-avant-v${target}-${timestamp(date)}`);
-    backupPath = `${base}.db`;
-    // Deux démarrages dans la même seconde (redémarrage automatique après un échec) : nom suivant.
-    for (let index = 2; existsSync(backupPath); index += 1) {
-      backupPath = `${base}-${index}.db`;
-    }
+  if (options.backupDir && existing) {
+    backupPath = freeCopyPath(options.backupDir, `v${target}`, date);
     try {
-      mkdirSync(dirname(backupPath), { recursive: true });
-      (options.backup ?? vacuumInto)(db, backupPath);
+      writeCopy(db, backupPath, options.backup ?? vacuumInto);
     } catch (error) {
       throw new MigrationError(
         `Impossible de créer la copie de sécurité avant migration (${backupPath}) : vérifiez l'espace disque et les droits d'écriture. La base n'a pas été modifiée.`,
@@ -482,6 +644,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
   const stats: MigrationStats = { converted: 0, encrypted: 0 };
   let cipher: FieldCipher | undefined;
   const checks: { label: string; verify: () => void }[] = [];
+  const deferred: { label: string; run: () => void }[] = [];
   let rows = 0;
   const context: MigrationContext = {
     db,
@@ -496,12 +659,21 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
     check(label, verify) {
       checks.push({ label, verify });
     },
+    afterCommit(label, run) {
+      deferred.push({ label, run });
+    },
     cipher() {
       if (!options.keys) {
         throw new Error('clé maîtresse indisponible');
       }
       cipher ??= options.keys.cipherFor(db);
       return cipher;
+    },
+    bindKeyring() {
+      if (!options.keys) {
+        throw new Error('clé maîtresse indisponible');
+      }
+      return options.keys.bindKeyring(db);
     },
   };
 
@@ -516,6 +688,10 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
       step.up(context);
     }
     step = undefined;
+    if (existing && hasSettings(db)) {
+      new SettingsRepo(db).set(REWRITE_SETTING, true);
+      context.afterCommit('réécriture du fichier de la base, nouvel essai au prochain démarrage', () => rewriteOnce(db, options.rewrite));
+    }
     for (const { label, verify } of checks) {
       try {
         verify();
@@ -529,7 +705,7 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
     db.exec(`PRAGMA user_version = ${target}`);
     db.exec('COMMIT');
   } catch (error) {
-    db.exec('ROLLBACK');
+    rollback(db);
     const where = step ? `à l'étape ${step.version} (${step.description})` : 'pendant la vérification';
     const reason = error instanceof Error ? error.message : String(error);
     throw new MigrationError(
@@ -541,7 +717,17 @@ export function migrate(db: DatabaseSync, options: MigrateOptions = {}): Migrati
       db.exec('PRAGMA foreign_keys = ON');
     }
   }
-  return { from, to: target, backupPath, stats };
+
+  const warnings: string[] = [];
+  for (const { label, run } of deferred) {
+    try {
+      run();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      warnings.push(`Migration réussie, mais ce travail complémentaire a échoué : ${label} (${reason}). La base est utilisable.`);
+    }
+  }
+  return { from, to: target, backupPath, stats, warnings };
 }
 
 export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> {
@@ -549,8 +735,10 @@ export interface OpenOptions extends Omit<MigrateOptions, 'backupDir' | 'keys'> 
   readonly keys: KeyProvider | ((keyringExists: boolean) => KeyProvider);
   /** Appelé après une migration réussie (journal). */
   readonly onMigrated?: (report: MigrationReport) => void;
-  /** Appelé quand des valeurs en clair ont été trouvées et chiffrées au démarrage. */
-  readonly onRepaired?: (result: SealResult) => void;
+  /** Appelé quand la réécriture demandée par une migration précédente échoue encore. */
+  readonly onRewriteFailed?: (reason: string) => void;
+  /** Appelé quand une base chiffrée contient des valeurs en clair : elles ne sont ni lues ni modifiées. */
+  readonly onPlainValues?: (count: number) => void;
   /** Appelé quand une base vide verrouillée par une autre clé maîtresse a été mise de côté (journal). */
   readonly onSetAside?: (path: string) => void;
 }
@@ -562,8 +750,8 @@ export interface Store {
 
 /**
  * Ouvre la base, la migre et renvoie son chiffreur. Si la base a déjà un trousseau, la clé
- * maîtresse est vérifiée avant toute écriture (y compris la copie de sécurité). Les valeurs en
- * clair restées dans une base chiffrée sont chiffrées au passage. La copie de sécurité va dans
+ * maîtresse est vérifiée avant toute écriture (y compris la copie de sécurité). Des valeurs en clair dans
+ * une base chiffrée sont signalées, jamais lues ni chiffrées. La copie de sécurité va dans
  * `backups/` à côté de la base. Seule exception à la vérification de la clé : une installation
  * vide verrouillée par une autre clé est mise de côté dans `backups/`, puis recréée.
  */
@@ -574,6 +762,13 @@ export function openDatabase(path: string, options: OpenOptions): Store {
     opened = openConnected(db, path, options);
   } catch (error) {
     db.close();
+    if (isDamagedDatabase(error)) {
+      throw new MigrationError(
+        `Le fichier de la base est abîmé (${path}) : remettez une copie saine, ou restaurez une sauvegarde depuis Discord (README, ` +
+          '« Sauvegardes et restauration »). Rien n’a été modifié.',
+        { cause: error },
+      );
+    }
     throw error;
   }
   if (opened) {
@@ -583,7 +778,7 @@ export function openDatabase(path: string, options: OpenOptions): Store {
   // par exemple une clé générée au premier démarrage avant que DISBOX_MASTER_KEY soit renseignée :
   // rien n'y est à perdre, la base est mise de côté et recréée avec la clé fournie.
   db.close();
-  const aside = setAsideDatabase(path, options.now?.() ?? new Date());
+  const aside = setAsideDatabase(path, 'changement-de-cle', options.now?.() ?? new Date());
   options.onSetAside?.(aside);
   return openDatabase(path, options);
 }
@@ -594,12 +789,8 @@ function isEmptyInstallation(db: DatabaseSync): boolean {
 }
 
 /** Déplace la base (et ses fichiers WAL) dans `backups/` ; renvoie le nouveau chemin. */
-function setAsideDatabase(path: string, date: Date): string {
-  const base = join(dirname(path), 'backups', `disbox-avant-changement-de-cle-${timestamp(date)}`);
-  let target = `${base}.db`;
-  for (let index = 2; existsSync(target); index += 1) {
-    target = `${base}-${index}.db`;
-  }
+export function setAsideDatabase(path: string, reason: string, date = new Date()): string {
+  const target = freeCopyPath(join(dirname(path), 'backups'), reason, date);
   mkdirSync(dirname(target), { recursive: true });
   renameSync(path, target);
   for (const suffix of ['-wal', '-shm']) {
@@ -613,10 +804,19 @@ function setAsideDatabase(path: string, date: Date): string {
 /** Ouvre la base déjà connectée ; `null` si elle doit être mise de côté (voir `openDatabase`). */
 function openConnected(db: DatabaseSync, path: string, options: OpenOptions): Store | null {
   db.exec('PRAGMA busy_timeout = 5000');
+  // Ce qui est supprimé ou remplacé est effacé du fichier, pas seulement marqué comme libre.
+  db.exec('PRAGMA secure_delete = ON');
   if (path !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL');
   }
   const keyringExists = hasKeyring(db);
+  if (keyringExists !== isEncryptedSchema(schemaVersion(db))) {
+    throw new MigrationError(
+      `La base est incohérente : ${
+        keyringExists ? 'elle a un trousseau, mais annonce un schéma sans chiffrement' : 'elle est chiffrée, mais son trousseau a disparu'
+      }. Elle a été modifiée hors de Disbox : remettez une copie saine. Rien n’a été modifié.`,
+    );
+  }
   const provider = typeof options.keys === 'function' ? options.keys(keyringExists) : options.keys;
   let cipher: FieldCipher | null = null;
   if (keyringExists) {
@@ -631,17 +831,27 @@ function openConnected(db: DatabaseSync, path: string, options: OpenOptions): St
   }
   // Le chiffreur créé pendant la migration est réutilisé : une seule dérivation Argon2id.
   let created: FieldCipher | null = cipher;
-  const keys: KeyProvider = { cipherFor: (target) => (created ??= provider.cipherFor(target)) };
+  const keys: KeyProvider = {
+    cipherFor: (target) => (created ??= provider.cipherFor(target)),
+    bindKeyring: (target) => provider.bindKeyring(target),
+  };
   const report = migrate(db, { ...options, keys, backupDir: path === ':memory:' ? null : join(dirname(path), 'backups') });
   db.exec('PRAGMA foreign_keys = ON');
   if (report) {
     options.onMigrated?.(report);
+  } else if (new SettingsRepo(db).get(REWRITE_SETTING, false)) {
+    try {
+      rewriteOnce(db, options.rewrite);
+    } catch (error) {
+      options.onRewriteFailed?.(error instanceof Error ? error.message : String(error));
+    }
   }
-  cipher = created ?? provider.cipherFor(db);
-  if (schemaVersion(db) >= 3) {
-    const repaired = repairPlainValues(db, cipher);
-    if (repaired.encrypted > 0) {
-      options.onRepaired?.(repaired);
+  // Une migration a pu compléter un trousseau existant : il est relu une fois sous sa forme définitive.
+  cipher = report && keyringExists ? provider.cipherFor(db) : (created ?? provider.cipherFor(db));
+  if (options.onPlainValues && isEncryptedSchema(schemaVersion(db))) {
+    const plain = findPlainValues(db).length;
+    if (plain > 0) {
+      options.onPlainValues(plain);
     }
   }
   return { db, cipher };

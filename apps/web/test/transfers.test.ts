@@ -12,8 +12,9 @@ import {
   type FileEntry,
 } from '@disbox/shared';
 import type { Api } from '../src/api.ts';
+import { buildTree } from '../src/lib/tree.ts';
 import { downloadToHandle } from '../src/transfers/download.ts';
-import { fromFileList, safeName } from '../src/transfers/plan.ts';
+import { fromFileList, planUploads, safeName } from '../src/transfers/plan.ts';
 import { TransferStore, type TaskContext, type Transfer } from '../src/transfers/store.ts';
 import { UploadSlots } from '../src/transfers/slots.ts';
 import { TierSession } from '../src/transfers/tiers.ts';
@@ -332,6 +333,7 @@ describe('préparation des envois', () => {
   it('nettoie les noms de fichiers locaux', () => {
     assert.equal(safeName('  rapport.pdf '), 'rapport.pdf');
     assert.equal(safeName('a\u0007b.txt'), 'a_b.txt');
+    assert.equal(safeName('a\u202eb\u2066c.txt'), 'a_b_c.txt');
     assert.equal(safeName('..'), 'fichier');
   });
 
@@ -340,5 +342,23 @@ describe('préparation des envois', () => {
     Object.defineProperty(file, 'webkitRelativePath', { value: 'Vacances/Plage/photo.jpg' });
     assert.deepEqual(fromFileList([file])[0]?.directories, ['Vacances', 'Plage']);
     assert.deepEqual(fromFileList([new File(['y'], 'seul.txt')])[0]?.directories, []);
+  });
+
+  it('range un dossier renvoyé dans celui qui existe, même sous un ancien nom à marque invisible', async () => {
+    const folder = (id: number, name: string): FileEntry =>
+      ({ id, parentId: null, name, type: 'directory', size: 0, status: 'complete', createdAt: '', updatedAt: '' });
+    const created: string[] = [];
+    const api = {
+      createFile: (_driveId: string, body: { name: string }) => {
+        created.push(body.name);
+        return Promise.resolve(folder(100 + created.length, body.name));
+      },
+    } as unknown as Api;
+    const plan = async (existing: FileEntry[], directory: string) =>
+      (await planUploads(api, 'disque', buildTree(existing), null, [{ file: new File(['x'], 'a.jpg'), directories: [directory] }])).map((item) => item.parentId);
+    assert.deepEqual(await plan([folder(1, 'Photos\u200f')], 'Photos\u200f'), [1]);
+    assert.deepEqual(await plan([folder(1, 'Photos\u200f'), folder(2, 'Photos_')], 'Photos_'), [2], 'le nom exact d’abord');
+    assert.deepEqual(created, []);
+    assert.deepEqual(await plan([folder(1, 'Photos')], 'Musique'), [101]);
   });
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { decodeBase64Url } from '@disbox/shared';
-import { credentialToJSON, encodeBase64Url, parseCreationOptions, parseRequestOptions, webAuthnAvailable } from '../src/lib/webauthn.ts';
+import { credentialToJSON, encodeBase64Url, parseCreationOptions, parseRequestOptions, promptError, webAuthnAvailable } from '../src/lib/webauthn.ts';
 
 describe('WebAuthn : repli sans les méthodes JSON du navigateur', () => {
   it('encode et décode le base64url sans remplissage', () => {
@@ -45,6 +45,17 @@ describe('WebAuthn : repli sans les méthodes JSON du navigateur', () => {
       clientExtensionResults: {},
       response: { clientDataJSON: 'AQ', authenticatorData: 'Ag', signature: 'Aw', userHandle: 'BA' },
     });
+  });
+
+  it('explique en français les refus du navigateur, et se tait quand l’utilisateur renonce', () => {
+    const refusal = (name: string): Error | null => promptError(new DOMException('The operation failed.', name), 'disbox.exemple.fr');
+    assert.equal(refusal('NotAllowedError'), null);
+    assert.equal(refusal('AbortError'), null);
+    assert.match(refusal('SecurityError')?.message ?? '', /disbox\.exemple\.fr/);
+    assert.match(refusal('InvalidStateError')?.message ?? '', /déjà enregistrée/);
+    assert.match(refusal('ConstraintError')?.message ?? '', /vérifier votre identité/);
+    const other = new Error('Réseau coupé.');
+    assert.equal(promptError(other, 'localhost'), other);
   });
 
   it('se déclare indisponible hors navigateur', () => {

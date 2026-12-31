@@ -7,7 +7,7 @@ export interface PreviewType {
   readonly contentType: string;
 }
 
-const TYPES: Record<string, PreviewType> = {
+const MEDIA_TYPES: Record<string, PreviewType> = {
   jpg: { kind: 'image', contentType: 'image/jpeg' },
   jpeg: { kind: 'image', contentType: 'image/jpeg' },
   png: { kind: 'image', contentType: 'image/png' },
@@ -34,9 +34,12 @@ const TEXT_EXTENSIONS = [
   'html', 'htm', 'css', 'scss', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rb', 'php', 'java', 'kt', 'c', 'h',
   'cpp', 'hpp', 'cs', 'go', 'rs', 'swift', 'sh', 'bash', 'ps1', 'bat', 'sql', 'lua', 'r', 'pl', 'srt', 'vtt',
 ];
-for (const extension of TEXT_EXTENSIONS) {
-  TYPES[extension] = { kind: 'text', contentType: 'text/plain; charset=utf-8' };
-}
+const TEXT_TYPE: PreviewType = { kind: 'text', contentType: 'text/plain; charset=utf-8' };
+/** Une `Map` ne répond qu'aux extensions de la liste. */
+const TYPES: ReadonlyMap<string, PreviewType> = new Map([
+  ...Object.entries(MEDIA_TYPES),
+  ...TEXT_EXTENSIONS.map((extension): [string, PreviewType] => [extension, TEXT_TYPE]),
+]);
 
 /** Type d'aperçu d'un fichier d'après son nom, ou `null` s'il n'en a pas. */
 export function previewTypeOf(name: string): PreviewType | null {
@@ -44,7 +47,7 @@ export function previewTypeOf(name: string): PreviewType | null {
   if (dot <= 0) {
     return null;
   }
-  return TYPES[name.slice(dot + 1).toLowerCase()] ?? null;
+  return TYPES.get(name.slice(dot + 1).toLowerCase()) ?? null;
 }
 
 /** Les aperçus de texte se limitent au premier Mio. */

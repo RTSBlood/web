@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   DiscordWebhookClient,
   chunkPayloadSize,
@@ -25,7 +26,8 @@ import { useNotify, useTransferList, useTransfers } from '../components/Notifica
 import { SettingsDialog } from '../components/SettingsDialog.tsx';
 import { TrashView } from '../components/TrashView.tsx';
 import { Spinner } from '../components/Spinner.tsx';
-import { countLabel, formatDuration } from '../lib/format.ts';
+import { holdFocus, recoverFocus } from '../lib/focus.ts';
+import { countLabel, displayName, formatDuration, listNames, quoteName } from '../lib/format.ts';
 import { pushFolder, pushTrash, readFolderFromUrl, readTrashFromUrl, replaceFolder } from '../lib/navigation.ts';
 import { readDownloadMode, readFolderDownloadMode, readFolderPicked, readUploadConcurrency, writeFolderPicked } from '../lib/storage.ts';
 import {
@@ -59,7 +61,7 @@ import { uploadFile, type UploadDeps } from '../transfers/upload.ts';
 type DialogState =
   | { readonly kind: 'new-folder' }
   | { readonly kind: 'rename'; readonly entry: FileEntry }
-  | { readonly kind: 'move'; readonly entries: readonly FileEntry[] }
+  | { readonly kind: 'move'; readonly entries: readonly FileEntry[]; readonly unreadable: number }
   | { readonly kind: 'delete'; readonly entries: readonly FileEntry[] }
   | { readonly kind: 'settings' }
   | { readonly kind: 'remove-drive' }
@@ -81,6 +83,7 @@ interface DrivePageProps {
   readonly config: ServerConfig;
   readonly onSelectDrive: (driveId: string) => void;
   readonly onDriveChanged: (drive: DriveSummary) => void;
+  readonly onRefreshConfig: () => void;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: (driveId: string) => Promise<void>;
   readonly onLogout: () => void;
@@ -100,16 +103,26 @@ function deleteDescription(entries: readonly FileEntry[], contentCount: number):
   if (entries.length === 1 && first) {
     if (first.type === 'directory') {
       return contentCount > 0
-        ? `Le dossier « ${first.name} » et ${countLabel(contentCount, 'élément qu’il contient', 'éléments qu’il contient')} seront supprimés de Discord.`
-        : `Le dossier vide « ${first.name} » sera supprimé.`;
+        ? `Le dossier ${quoteName(first.name)} et ${countLabel(contentCount, 'élément qu’il contient', 'éléments qu’il contient')} seront supprimés de Discord.`
+        : `Le dossier vide ${quoteName(first.name)} sera supprimé.`;
     }
-    return `« ${first.name} » sera supprimé de Discord.`;
+    return `${quoteName(first.name)} sera supprimé de Discord.`;
   }
   const extra = contentCount > 0 ? `, ainsi que ${countLabel(contentCount, 'élément contenu', 'éléments contenus')} dans les dossiers,` : '';
   return `${countLabel(entries.length, 'élément', 'éléments')}${extra} seront supprimés de Discord.`;
 }
 
-export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged, onAddDrive, onRemoveDrive, onLogout }: DrivePageProps) {
+export function DrivePage({
+  drive,
+  drives,
+  config,
+  onSelectDrive,
+  onDriveChanged,
+  onRefreshConfig,
+  onAddDrive,
+  onRemoveDrive,
+  onLogout,
+}: DrivePageProps) {
   const store = useTransfers();
   const transfers = useTransferList(store);
   const notify = useNotify();
@@ -117,7 +130,10 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const [files, setFiles] = useState<readonly FileEntry[] | null>(null);
   const [trashCount, setTrashCount] = useState(0);
   const [damaged, setDamaged] = useState<ReadonlySet<number>>(new Set());
+  const [purgeSuspended, setPurgeSuspended] = useState(false);
   const [inTrash, setInTrash] = useState(readTrashFromUrl);
+  /** Change quand la corbeille affichée doit être relue en entier. */
+  const [trashEpoch, setTrashEpoch] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [folderId, setFolderId] = useState<number | null>(readFolderFromUrl);
   const [query, setQuery] = useState('');
@@ -172,41 +188,41 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
     return clientRef.current;
   }, [drive.id, store]);
 
-  const reload = useCallback(
-    async (signal?: AbortSignal) => {
+  /** Lit la liste des fichiers ; renvoie de quoi l'afficher. */
+  const read = useCallback(
+    async (signal?: AbortSignal): Promise<() => void> => {
       try {
         const listing = await api.files(drive.id, signal);
-        setFiles(listing.files);
-        setTrashCount(listing.trashCount);
-        setDamaged(new Set(listing.damaged));
-        setLoadError(null);
+        return () => {
+          setFiles(listing.files);
+          setTrashCount(listing.trashCount);
+          setDamaged(new Set(listing.damaged));
+          setPurgeSuspended(listing.purgeSuspended);
+          setLoadError(null);
+        };
       } catch (error) {
-        if (!signal?.aborted) {
-          setLoadError(errorMessage(error));
-        }
+        return () => setLoadError(errorMessage(error));
       }
     },
     [drive.id],
   );
+  const reload = useCallback(async () => {
+    const show = await read();
+    // La ligne qui a le focus peut disparaître (suppression, déplacement) : il passe alors à sa voisine.
+    holdFocus(() => headingRef.current)(show);
+  }, [read]);
+  const refresh = useCallback(() => void reload(), [reload]);
 
   // La page est remontée à chaque changement de disque (clé) : pas d'état à réinitialiser ici.
   useEffect(() => {
     const controller = new AbortController();
-    api.files(drive.id, controller.signal).then(
-      (listing) => {
-        setFiles(listing.files);
-        setTrashCount(listing.trashCount);
-        setDamaged(new Set(listing.damaged));
-        setLoadError(null);
-      },
-      (error: unknown) => {
-        if (!controller.signal.aborted) {
-          setLoadError(errorMessage(error));
-        }
-      },
-    );
+    void read(controller.signal).then((show) => {
+      if (!controller.signal.aborted) {
+        show();
+      }
+    });
     return () => controller.abort();
-  }, [drive.id]);
+  }, [read]);
 
   useEffect(
     () =>
@@ -247,7 +263,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
       focusHeadingNext.current = false;
       headingRef.current?.focus();
     }
-  }, [folderId]);
+  }, [folderId, inTrash]);
 
   const navigate = useCallback((id: number | null) => {
     pushFolder(id);
@@ -295,10 +311,10 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           const parallel = plan.file.size <= chunkPayloadSize(tiers.safeTier);
           store.enqueue(
             'upload',
-            `« ${plan.name} »`,
+            quoteName(plan.name),
             async (context) => {
               await uploadFile(uploadDeps, plan.file, plan, context);
-              return `« ${plan.name} » a été envoyé.`;
+              return `${quoteName(plan.name)} a été envoyé.`;
             },
             null,
             { parallel },
@@ -315,7 +331,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   /** Télécharge un dossier recréé sur le disque local (Chrome, Edge) dans `parent`/`name`. */
   const startFolderDownload = useCallback(
     (parent: FileSystemDirectoryHandle, name: string, entries: readonly FileEntry[], verify: boolean) => {
-      store.enqueue('download', `« ${name} »`, async (context) => {
+      store.enqueue('download', quoteName(name), async (context) => {
         const target = await parent.getDirectoryHandle(name, { create: true });
         const plan = planFolderDownload(tree, entries);
         const result = await downloadFolder({ api, driveId: drive.id, client: getClient }, target, plan, { verify }, context);
@@ -337,9 +353,15 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           drive.id,
           entries.map((entry) => entry.id),
         )
-        .then(({ url, name: archive }) => {
+        .then(({ url, name: archive, omitted }) => {
           startBrowserDownload(url);
-          notify(`Archive « ${archive} » : le navigateur l’enregistre au fur et à mesure.`);
+          notify(`Archive ${quoteName(archive)} : le navigateur l’enregistre au fur et à mesure.`);
+          if (omitted.length > 0) {
+            notify(
+              `${countLabel(omitted.length, 'fichier illisible n’est pas', 'fichiers illisibles ne sont pas')} dans l’archive : ${listNames(omitted)}.`,
+              'error',
+            );
+          }
         })
         .catch((error: unknown) => notify(errorMessage(error), 'error'));
     },
@@ -401,6 +423,9 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
     [downloadZip, pickAndDownload],
   );
 
+  /** Sans durée de conservation, supprimer est définitif, sauf tant qu'une restauration suspend les suppressions. */
+  const deletesForGood = config.trashDays === 0 && !purgeSuspended;
+
   const actions = useMemo<RowActions>(
     () => ({
       open: (entry) => navigate(entry.id),
@@ -418,12 +443,12 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
               }
               store.enqueue(
                 'download',
-                `« ${entry.name} »`,
+                quoteName(entry.name),
                 async (context) => {
                   const route = await downloadToHandle({ api, driveId: drive.id, client: getClient }, entry, handle, context);
                   return route === 'direct'
-                    ? `« ${entry.name} » téléchargé directement depuis Discord.`
-                    : `« ${entry.name} » téléchargé via votre serveur.`;
+                    ? `${quoteName(entry.name)} téléchargé directement depuis Discord.`
+                    : `${quoteName(entry.name)} téléchargé via votre serveur.`;
                 },
                 entry.id,
               );
@@ -432,11 +457,11 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           return;
         }
         startBrowserDownload(api.downloadUrl(drive.id, entry.id));
-        notify(`Téléchargement de « ${entry.name} » lancé dans le navigateur.`);
+        notify(`Téléchargement de ${quoteName(entry.name)} lancé dans le navigateur.`);
       },
       rename: (entry) => setDialog({ kind: 'rename', entry }),
-      move: (entry) => setDialog({ kind: 'move', entries: [entry] }),
-      remove: (entry) => (config.trashDays > 0 ? removeEntries([entry]) : setDialog({ kind: 'delete', entries: [entry] })),
+      move: (entry) => setDialog({ kind: 'move', entries: [entry], unreadable: 0 }),
+      remove: (entry) => (deletesForGood ? setDialog({ kind: 'delete', entries: [entry] }) : removeEntries([entry])),
       resume: (entry) => {
         resumeTarget.current = entry;
         resumeInput.current?.click();
@@ -444,7 +469,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
       preview: (entry) => setDialog({ kind: 'preview', id: entry.id }),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- removeEntries lit l'arbre courant à chaque appel
-    [navigate, store, drive.id, getClient, notify, downloadMany, config.trashDays, tree],
+    [navigate, store, drive.id, getClient, notify, downloadMany, deletesForGood, tree],
   );
 
   const onSort = (key: SortKey): void => {
@@ -453,6 +478,25 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
     setSortStatus(
       `Trié par ${SORT_LABELS[key]}, ordre ${direction === 'ascending' ? 'croissant' : 'décroissant'}, ${countLabel(visible.length, 'élément', 'éléments')}.`,
     );
+  };
+
+  /** La barre de sélection disparaît, et avec elle le bouton qui a peut-être le focus. */
+  const clearSelection = (): void => holdFocus(() => headingRef.current)(() => setSelection(new Set()));
+
+  /** Ferme un dialogue, s'il n'a pas laissé place à un autre ; le bouton qui l'avait ouvert a pu disparaître. */
+  const closeDialog = (kind: NonNullable<DialogState>['kind']): void => {
+    flushSync(() => setDialog((current) => (current?.kind === kind ? null : current)));
+    recoverFocus(headingRef.current);
+  };
+
+  /** Les éléments illisibles ne se déplacent pas : le dialogue le dit et s'occupe des autres. */
+  const moveSelection = (): void => {
+    const movable = selectedEntries.filter((entry) => !entry.unreadable);
+    if (movable.length === 0) {
+      notify('Un élément illisible ne peut pas être déplacé.', 'error');
+      return;
+    }
+    setDialog({ kind: 'move', entries: movable, unreadable: selectedEntries.length - movable.length });
   };
 
   const openTrash = (): void => {
@@ -468,8 +512,8 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
    */
   const removeEntries = (entries: readonly FileEntry[]): void => {
     const first = entries[0];
-    const label = entries.length === 1 && first ? `« ${first.name} »` : countLabel(entries.length, 'élément', 'éléments');
-    setSelection(new Set());
+    const label = entries.length === 1 && first ? quoteName(first.name) : countLabel(entries.length, 'élément', 'éléments');
+    clearSelection();
     trashEntries({ api, driveId: drive.id }, tree, entries)
       .then(async ({ items, purging }) => {
         await reload();
@@ -496,7 +540,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
   const siblingNames = (parentId: number | null, except?: number): Set<string> =>
     new Set(childrenOf(tree, parentId).filter((entry) => entry.id !== except).map((entry) => entry.name));
 
-  const title = inTrash ? 'Corbeille' : searching ? `Résultats pour « ${query.trim()} »` : (folder?.name ?? 'Mes fichiers');
+  const title = inTrash ? 'Corbeille' : searching ? `Résultats pour « ${query.trim()} »` : (folder ? displayName(folder.name) : 'Mes fichiers');
   const deleteTargets = dialog?.kind === 'delete' ? dialog.entries : [];
   const deleteContentCount = deleteTargets.reduce(
     (total, entry) => total + (entry.type === 'directory' ? descendantsOf(tree, entry.id).length : 0),
@@ -588,7 +632,15 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
                 Corbeille
               </h1>
             </div>
-            <TrashView driveId={drive.id} retentionDays={config.trashDays} onChanged={() => void reload()} onBack={() => navigate(currentFolderId)} />
+            <TrashView
+              key={trashEpoch}
+              driveId={drive.id}
+              retentionDays={config.trashDays}
+              headingRef={headingRef}
+              onChanged={refresh}
+              onCount={setTrashCount}
+              onBack={() => navigate(currentFolderId)}
+            />
           </>
         ) : (
           <>
@@ -651,19 +703,19 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
                     <Icon name="download" />
                     <span>Télécharger</span>
                   </button>
-                  <button type="button" className="button small" onClick={() => setDialog({ kind: 'move', entries: selectedEntries })}>
+                  <button type="button" className="button small" onClick={moveSelection}>
                     <Icon name="move" />
                     <span>Déplacer</span>
                   </button>
                   <button
                     type="button"
                     className="button small danger-outline"
-                    onClick={() => (config.trashDays > 0 ? removeEntries(selectedEntries) : setDialog({ kind: 'delete', entries: selectedEntries }))}
+                    onClick={() => (deletesForGood ? setDialog({ kind: 'delete', entries: selectedEntries }) : removeEntries(selectedEntries))}
                   >
                     <Icon name="trash" />
                     <span>Supprimer</span>
                   </button>
-                  <button type="button" className="button small ghost" onClick={() => setSelection(new Set())}>
+                  <button type="button" className="button small ghost" onClick={clearSelection}>
                     Tout désélectionner
                   </button>
                 </div>
@@ -675,6 +727,14 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             ) : loadError !== null ? (
               <div className="panel-error" role="alert">
                 <p>{loadError}</p>
+                {drive.unreadable && (
+                  <>
+                    <p>Retirez ce disque, puis ajoutez à nouveau le même webhook : ses dossiers et ses fichiers reviendront.</p>
+                    <button type="button" className="button danger-outline" onClick={() => setDialog({ kind: 'remove-drive' })}>
+                      Retirer ce disque…
+                    </button>
+                  </>
+                )}
                 <button type="button" className="button" onClick={() => void reload()}>
                   Réessayer
                 </button>
@@ -690,9 +750,9 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
               </div>
             ) : (
               <FileTable
-                caption={searching ? `Résultats de recherche pour « ${query.trim()} »` : `Contenu de « ${title} »`}
+                caption={searching ? `Résultats de recherche pour « ${query.trim()} »` : `Contenu de ${quoteName(title)}`}
                 entries={visible}
-                {...(searching ? { locationOf: (entry: FileEntry) => pathOf(tree, entry.id).split('/').slice(0, -1).join('/') || '/' } : {})}
+                {...(searching ? { locationOf: (entry: FileEntry) => displayName(pathOf(tree, entry.id).split('/').slice(0, -1).join('/')) || '/' } : {})}
                 sort={sort}
                 onSort={onSort}
                 selection={selection}
@@ -719,7 +779,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             {dragging && (
               <div className="drop-overlay" aria-hidden="true">
                 <Icon name="upload" />
-                <p>Déposez vos fichiers pour les envoyer dans « {folder?.name ?? 'Mes fichiers'} »</p>
+                <p>Déposez vos fichiers pour les envoyer dans {quoteName(folder?.name ?? 'Mes fichiers')}</p>
               </div>
             )}
           </>
@@ -765,10 +825,10 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
             .then((detail) => {
               store.enqueue(
                 'upload',
-                `« ${entry.name} »`,
+                quoteName(entry.name),
                 async (context) => {
                   await uploadFile(uploadDeps, file, { resume: detail }, context);
-                  return `« ${entry.name} » a été envoyé.`;
+                  return `${quoteName(entry.name)} a été envoyé.`;
                 },
                 entry.id,
               );
@@ -787,14 +847,14 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           onSubmit={async (name) => {
             await api.createFile(drive.id, { parentId: currentFolderId, name, type: 'directory' });
             await reload();
-            notify(`Dossier « ${name} » créé.`, 'success');
+            notify(`Dossier ${quoteName(name)} créé.`, 'success');
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog('new-folder')}
         />
       )}
       {dialog?.kind === 'rename' && (
         <NameDialog
-          title={`Renommer « ${dialog.entry.name} »`}
+          title={`Renommer ${quoteName(dialog.entry.name)}`}
           label="Nouveau nom"
           submitLabel="Renommer"
           initialName={dialog.entry.name}
@@ -803,29 +863,33 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           onSubmit={async (name) => {
             await api.updateFile(drive.id, dialog.entry.id, { name });
             await reload();
-            notify(`« ${dialog.entry.name} » renommé en « ${name} ».`, 'success');
+            notify(`${quoteName(dialog.entry.name)} renommé en ${quoteName(name)}.`, 'success');
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog('rename')}
         />
       )}
       {dialog?.kind === 'move' && (
         <MoveDialog
           tree={tree}
           moving={dialog.entries}
+          unreadable={dialog.unreadable}
           onSubmit={async (targetId) => {
+            let current: FileEntry | undefined;
             try {
-              for (const entry of dialog.entries) {
-                if (entry.parentId !== targetId) {
-                  await api.updateFile(drive.id, entry.id, { parentId: targetId });
+              for (current of dialog.entries) {
+                if (current.parentId !== targetId) {
+                  await api.updateFile(drive.id, current.id, { parentId: targetId });
                 }
               }
+            } catch (error) {
+              throw dialog.entries.length > 1 && current ? new Error(`${quoteName(current.name)} : ${errorMessage(error)}`, { cause: error }) : error;
             } finally {
               await reload();
             }
             setSelection(new Set());
             notify(`${countLabel(dialog.entries.length, 'élément déplacé', 'éléments déplacés')}.`, 'success');
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog('move')}
         />
       )}
       {dialog?.kind === 'pick-destination' && (
@@ -833,16 +897,16 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           name={dialog.name}
           onPick={() => pickAndDownload(dialog.name, dialog.entries)}
           onZip={() => downloadZip(dialog.entries)}
-          onClose={() => setDialog((current) => (current?.kind === 'pick-destination' ? null : current))}
+          onClose={() => closeDialog('pick-destination')}
         />
       )}
       {dialog?.kind === 'delete' && (
         <ConfirmDialog
-          title={dialog.entries.length === 1 && dialog.entries[0] ? `Supprimer « ${dialog.entries[0].name} » ?` : 'Supprimer la sélection ?'}
+          title={dialog.entries.length === 1 && dialog.entries[0] ? `Supprimer ${quoteName(dialog.entries[0].name)} ?` : 'Supprimer la sélection ?'}
           confirmLabel="Supprimer définitivement"
           danger
           onConfirm={() => removeEntries(dialog.entries)}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog('delete')}
         >
           <p>{deleteDescription(dialog.entries, deleteContentCount)}</p>
           <p>Cette action est irréversible.</p>
@@ -862,21 +926,27 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           onBackupEnabledChange={async (backupEnabled) => onDriveChanged(await api.updateDrive(drive.id, { backupEnabled }))}
           driveBytes={(files ?? []).reduce((total, entry) => total + (entry.type === 'file' && entry.status === 'complete' ? entry.size : 0), 0)}
           onOpenFolder={navigate}
-          onIntegrityFinished={() => void reload()}
+          onIntegrityFinished={refresh}
+          onPurgesResumed={() => {
+            setTrashEpoch((epoch) => epoch + 1);
+            refresh();
+          }}
+          onRefreshConfig={onRefreshConfig}
           onAddDrive={onAddDrive}
           onRemoveDrive={() => setDialog({ kind: 'remove-drive' })}
-          onClose={() => setDialog((current) => (current?.kind === 'settings' ? null : current))}
+          onSignedOut={onLogout}
+          onClose={() => closeDialog('settings')}
         />
       )}
       {dialog?.kind === 'remove-drive' && (
         <ConfirmDialog
-          title={`Retirer « ${drive.name} » ?`}
+          title={`Retirer ${quoteName(drive.name)} ?`}
           confirmLabel="Retirer le disque"
           danger
           onConfirm={() => {
             onRemoveDrive(drive.id).catch((error: unknown) => notify(errorMessage(error), 'error'));
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog('remove-drive')}
         >
           <p>Le disque disparaît de Disbox, mais rien n’est supprimé sur Discord.</p>
           <p>Ses métadonnées sont conservées : ajoutez à nouveau le même webhook pour le retrouver.</p>
@@ -887,7 +957,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           title="Se déconnecter ?"
           confirmLabel="Se déconnecter"
           onConfirm={onLogout}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog('logout')}
         >
           <p>Des transferts sont en cours : ils seront interrompus. Les envois pourront être repris plus tard.</p>
         </ConfirmDialog>
@@ -898,7 +968,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
           entries={visible.filter((entry) => entry.type === 'file' && entry.status === 'complete' && previewTypeOf(entry.name) !== null)}
           startId={dialog.id}
           onDownload={(entry) => actions.download(entry)}
-          onClose={() => setDialog((current) => (current?.kind === 'preview' ? null : current))}
+          onClose={() => closeDialog('preview')}
         />
       )}
       {dialog?.kind === 'folder-exists' && (
@@ -910,7 +980,7 @@ export function DrivePage({ drive, drives, config, onSelectDrive, onDriveChanged
               ? startFolderDownload(dialog.parent, dialog.name, dialog.entries, choice.verify)
               : startFolderDownload(dialog.parent, dialog.alternative, dialog.entries, false)
           }
-          onClose={() => setDialog((current) => (current?.kind === 'folder-exists' ? null : current))}
+          onClose={() => closeDialog('folder-exists')}
         />
       )}
     </>

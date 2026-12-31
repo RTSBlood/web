@@ -7,11 +7,12 @@ import { MigrationError } from '../db.ts';
 
 /** Charge `.env` (ou `DISBOX_ENV_FILE`) puis la configuration, comme le serveur. */
 export function loadCliConfig(): Config {
+  process.umask(0o077);
   const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
   if (existsSync(envFile)) {
     process.loadEnvFile(envFile);
   }
-  return loadConfig();
+  return loadConfig(process.env, { command: true });
 }
 
 /** Ouvre la base existante sans la migrer (commandes d'administration). */

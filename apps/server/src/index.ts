@@ -7,7 +7,12 @@ import { ConfigError, loadConfig, REPO_ROOT, type Config } from './config.ts';
 import { MasterKeyError } from './crypto/master-key.ts';
 import { MigrationError } from './db.ts';
 import { createLogger } from './logger.ts';
+import { removeLegacySessionSecret } from './sessions.ts';
 import { openStore, type OpenedStore } from './store.ts';
+import { removeTemporaryCopies } from './temporary-files.ts';
+
+// Base, copies et fichiers temporaires : réservés au compte qui exécute Disbox.
+process.umask(0o077);
 
 const envFile = process.env.DISBOX_ENV_FILE ?? join(REPO_ROOT, '.env');
 if (existsSync(envFile)) {
@@ -29,6 +34,10 @@ try {
 }
 
 const logger = createLogger(config.logLevel);
+// Dernier filet : chaque tâche de fond traite déjà ses propres erreurs. Celle-ci ne coupe pas les transferts en cours.
+process.on('unhandledRejection', (error) => {
+  logger.error('Erreur inattendue dans une tâche de fond', { error });
+});
 for (const warning of config.warnings) {
   logger.warn(warning);
 }
@@ -44,7 +53,17 @@ try {
   throw error;
 }
 const { db } = store;
-const app = createApp({ config, db, cipher: store.cipher, keySource: store.keySource, masterKey: store.masterKey, logger });
+removeLegacySessionSecret(config.dataDir, logger);
+removeTemporaryCopies(config.dataDir);
+const app = createApp({
+  config,
+  db,
+  cipher: store.cipher,
+  keySource: store.keySource,
+  masterKey: store.masterKey,
+  warnings: store.warnings,
+  logger,
+});
 const server = createServer(app);
 const { purger, backups, integrity } = jobsOf(app);
 

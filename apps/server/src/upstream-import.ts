@@ -8,6 +8,7 @@ import type { FieldCipher } from './crypto/envelope.ts';
 import { normalizeLegacyRows, type LegacyRow, type NormalizedRow } from './db.ts';
 import { DrivesRepo } from './drives-repo.ts';
 import { FilesRepo, citedMessageIds } from './files-repo.ts';
+import { rollback } from './transaction.ts';
 
 export interface UpstreamImport {
   /** Éléments créés (fichiers et dossiers). */
@@ -87,7 +88,7 @@ export async function importUpstreamRows(
     db.exec('COMMIT');
     return { imported: kept.length, skipped, folderName };
   } catch (error) {
-    db.exec('ROLLBACK');
+    rollback(db);
     throw error;
   }
 }

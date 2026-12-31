@@ -8,6 +8,10 @@ coverage
 .env
 .env.*
 !.env.example
+**/master-key
+**/disbox_master_key*
+**/session-secret
+**/*.db*
 *.log
 apps/extension/src
 **/test

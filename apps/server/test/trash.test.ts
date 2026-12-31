@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import type { FileEntry, RestoreResult, TrashItem } from '@disbox/shared';
 import { openDatabase } from '../src/db.ts';
+import { PURGE_SUSPENDED_SETTING, SettingsRepo } from '../src/settings.ts';
 import { WEBHOOK_ID, WEBHOOK_TOKEN, WEBHOOK_URL, startServer, testKeys } from './helpers.ts';
 import { loadFixture } from './migration-helpers.ts';
 
@@ -35,6 +36,7 @@ describe('corbeille', () => {
     const discord = fakeDiscord();
     const server = await startServer({
       fetch: discord.fetchImpl,
+      sleep: () => Promise.resolve(),
       config: { trashDays: options.trashDays ?? 30 },
       ...(options.path ? { store: openDatabase(options.path, { keys: testKeys() }) } : {}),
       ...(options.now ? { now: options.now } : {}),
@@ -233,6 +235,26 @@ describe('corbeille', () => {
       await server.purger.idle();
       assert.equal(discord.state.deleted.length, 2);
       assert.equal((await trashList()).length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('supprime à la reprise ce qui a été mis à la corbeille pendant la suspension, quand la durée vaut 0', async () => {
+    const { server, discord, create, list, trashList, toTrash } = await setup({ trashDays: 0 });
+    try {
+      new SettingsRepo(server.db).set(PURGE_SUSPENDED_SETTING, '2026-12-01T00:00:00.000Z');
+      assert.equal(((await list()) as { purgeSuspended?: boolean }).purgeSuspended, true, 'l’interface le sait avant de confirmer');
+      const file = await create(null, 'pendant la suspension.bin', 'file', 2);
+      const { purging } = (await (await toTrash(file.id)).json()) as { purging: boolean };
+      assert.equal(purging, false);
+      await server.purger.idle();
+      assert.deepEqual((await trashList()).map((item) => [item.name, item.purging]), [['pendant la suspension.bin', false]]);
+      assert.equal((await server.request('/api/purges/resume', { method: 'POST' })).status, 204);
+      await server.purger.idle();
+      assert.deepEqual(await trashList(), []);
+      assert.equal(discord.state.deleted.length, 2);
+      assert.equal(((await list()) as { purgeSuspended?: boolean }).purgeSuspended, false);
     } finally {
       await server.close();
     }

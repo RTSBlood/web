@@ -3,11 +3,13 @@
  * l'instance publique). Les fichiers restent sur Discord : seules les métadonnées sont copiées.
  * Relancé, il n'importe que les fichiers qui ne sont pas déjà dans le disque.
  *
- * Usage : npm run import:upstream -w @disbox/server -- "<URL du webhook>" [--server=https://disbox-server.fly.dev]
+ * Usage : npm run import:upstream -w @disbox/server -- --webhook-file=<fichier ou -> [--server=https://disbox-server.fly.dev]
+ *         (ou l'URL du webhook en argument, qui reste alors dans l'historique du terminal)
  */
 import { driveIdFor, legacyWebhookUrl, parseWebhookUrl } from '@disbox/shared';
 import type { LegacyRow } from '../db.ts';
 import { createLogger } from '../logger.ts';
+import { optionOf, readWebhookArgument } from '../secret-input.ts';
 import { openStore } from '../store.ts';
 import { importUpstreamRows } from '../upstream-import.ts';
 import { loadCliConfig, runCli } from './common.ts';
@@ -31,10 +33,10 @@ async function fetchTree(server: string, hash: string): Promise<TreeNode | null>
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const webhook = parseWebhookUrl(args.find((arg) => !arg.startsWith('--')) ?? '');
-  const server = (args.find((arg) => arg.startsWith('--server='))?.slice('--server='.length) ?? 'https://disbox-server.fly.dev').replace(/\/+$/, '');
+  const webhook = parseWebhookUrl(await readWebhookArgument(args));
+  const server = (optionOf(args, 'server') ?? 'https://disbox-server.fly.dev').replace(/\/+$/, '');
   if (!webhook) {
-    console.error('Usage : npm run import:upstream -w @disbox/server -- "<URL du webhook>" [--server=<URL>]');
+    console.error('Usage : npm run import:upstream -w @disbox/server -- "<URL du webhook>" | --webhook-file=<fichier ou -> [--server=<URL>]');
     process.exitCode = 2;
     return;
   }

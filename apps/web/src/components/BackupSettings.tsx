@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BackupOverview, DriveSummary } from '@disbox/shared';
 import { api, errorMessage } from '../api.ts';
 import { formatBytes, formatDate, formatRelative } from '../lib/format.ts';
@@ -6,14 +6,17 @@ import { formatBytes, formatDate, formatRelative } from '../lib/format.ts';
 interface BackupSettingsProps {
   readonly drive: DriveSummary;
   readonly onBackupEnabledChange: (enabled: boolean) => Promise<void>;
+  /** Les suppressions définitives, suspendues par une restauration, viennent de reprendre. */
+  readonly onPurgesResumed: () => void;
   readonly onMessage: (message: string) => void;
 }
 
 /** Paramètres → Sauvegardes : état par disque, « Sauvegarder maintenant », réglages. */
-export function BackupSettings({ drive, onBackupEnabledChange, onMessage }: BackupSettingsProps) {
+export function BackupSettings({ drive, onBackupEnabledChange, onPurgesResumed, onMessage }: BackupSettingsProps) {
   const [overview, setOverview] = useState<BackupOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -57,12 +60,41 @@ export function BackupSettings({ drive, onBackupEnabledChange, onMessage }: Back
     overview === null
       ? ''
       : overview.intervalHours > 0
-        ? `La base (chiffrée) est sauvegardée automatiquement sur Discord toutes les ${overview.intervalHours} h si elle a changé ; ${overview.keep} sauvegardes sont conservées par disque.`
+        ? `La base (chiffrée) est sauvegardée automatiquement sur Discord toutes les ${overview.intervalHours} h si elle a changé. Restent pour chaque disque : toutes les sauvegardes du dernier jour, et la plus récente de chacune des ${overview.keep} dernières périodes de ${overview.intervalHours} h qui en ont une.`
         : 'Sauvegardes automatiques désactivées (DISBOX_BACKUP_INTERVAL_HOURS=0) ; « Sauvegarder maintenant » reste possible.';
 
   return (
     <section aria-labelledby="settings-backups">
-      <h2 id="settings-backups">Sauvegardes</h2>
+      <h2 id="settings-backups" ref={headingRef} tabIndex={-1}>
+        Sauvegardes
+      </h2>
+      {overview?.purgeSuspendedSince && (
+        <div className="notice">
+          <p>
+            Base restaurée le <time dateTime={overview.purgeSuspendedSince}>{formatDate(overview.purgeSuspendedSince)}</time>. Depuis,
+            rien n’est supprimé sur Discord : ni la corbeille, ni les anciennes sauvegardes. Avant de reprendre les suppressions,
+            vérifiez vos fichiers et sortez de la corbeille ceux que vous gardez : ce qui a dépassé sa durée de conservation sera
+            supprimé aussitôt.
+          </p>
+          <button
+            type="button"
+            className="button small"
+            onClick={() => {
+              api
+                .resumePurges()
+                .then(async () => {
+                  onMessage('Les suppressions définitives ont repris.');
+                  onPurgesResumed();
+                  headingRef.current?.focus();
+                  await load();
+                })
+                .catch((cause: unknown) => onMessage(errorMessage(cause)));
+            }}
+          >
+            Reprendre les suppressions
+          </button>
+        </div>
+      )}
       <p>{schedule}</p>
       {error && <p className="field-error">{error}</p>}
       {overview && (

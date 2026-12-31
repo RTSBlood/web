@@ -1,23 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { AttemptLimiter, createSessionToken, passwordMatches, verifySessionToken } from '../src/auth.ts';
+import { APP_VERSION, type ServerConfig } from '@disbox/shared';
+import { AttemptLimiter, passwordMatches } from '../src/auth.ts';
+import { SCHEMA_VERSION } from '../src/db.ts';
 import { PASSWORD, startServer, type TestServer } from './helpers.ts';
 
-describe('jetons de session', () => {
-  const secret = Buffer.alloc(32, 1);
-
-  it('valide un jeton signé et non expiré', () => {
-    assert.ok(verifySessionToken(createSessionToken(secret, 2_000), secret, 1_000));
-  });
-
-  it('refuse un jeton expiré, modifié ou signé avec un autre secret', () => {
-    const token = createSessionToken(secret, 2_000);
-    assert.ok(!verifySessionToken(token, secret, 3_000));
-    assert.ok(!verifySessionToken(token.replace('.2000.', '.9999.'), secret, 1_000));
-    assert.ok(!verifySessionToken(token, Buffer.alloc(32, 2), 1_000));
-    assert.ok(!verifySessionToken('n’importe quoi', secret, 1_000));
-  });
-
+describe('mot de passe et limite d’essais', () => {
   it('compare les mots de passe sans accepter autre chose qu’une chaîne', () => {
     assert.ok(passwordMatches('secret', 'secret'));
     assert.ok(!passwordMatches('Secret', 'secret'));
@@ -43,10 +31,22 @@ describe('API : authentification et en-têtes', () => {
   });
   after(() => server.close());
 
-  it('expose un état de santé sans authentification', async () => {
-    const response = await server.request('/api/health');
-    assert.equal(response.status, 200);
-    assert.equal(((await response.json()) as { status: string }).status, 'ok');
+  it('limite l’état de santé public à « ok », et réserve les détails aux sessions ouvertes', async () => {
+    const isolated = await startServer();
+    try {
+      const health = await isolated.request('/api/health');
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { status: 'ok' });
+      assert.equal((await isolated.request('/api/config')).status, 401);
+      await isolated.login();
+      assert.deepEqual(await (await isolated.request('/api/health')).json(), { status: 'ok' });
+      const config = (await (await isolated.request('/api/config')).json()) as ServerConfig;
+      assert.equal(config.version, APP_VERSION);
+      assert.equal(config.schema, SCHEMA_VERSION);
+      assert.deepEqual(config.encryption, { keyId: 'k1', keySource: null });
+    } finally {
+      await isolated.close();
+    }
   });
 
   it('pose des en-têtes de sécurité stricts', async () => {
@@ -93,9 +93,11 @@ describe('API : authentification et en-têtes', () => {
     assert.equal(((await (await server.request('/api/session')).json()) as { authenticated: boolean }).authenticated, true);
   });
 
-  it('refuse un cookie falsifié', async () => {
-    const response = await server.request('/api/drives', { headers: { cookie: 'disbox_session=v1.99999999999999.x.y' } });
-    assert.equal(response.status, 401);
+  it('refuse un cookie inconnu', async () => {
+    for (const value of ['x', 'A'.repeat(43), '']) {
+      const response = await server.request('/api/drives', { headers: { cookie: `disbox_session=${value}` } });
+      assert.equal(response.status, 401);
+    }
   });
 
   it('traite un cookie mal encodé comme absent, sans erreur 500', async () => {

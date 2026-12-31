@@ -1,3 +1,13 @@
+import { replaceBidiControls } from '@disbox/shared';
+
+/** Nom d'un élément tel qu'il s'affiche : dans l'ordre de ses caractères, marques invisibles comprises. */
+export const displayName = replaceBidiControls;
+
+/** Nom d'un élément dans une phrase : « rapport.pdf ». */
+export function quoteName(name: string): string {
+  return `« ${displayName(name)} »`;
+}
+
 const UNITS = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte', 'petabyte'] as const;
 
 const byteFormats = new Map<string, Intl.NumberFormat>();
@@ -68,6 +78,15 @@ const countFormat = new Intl.PluralRules('fr-FR');
 /** « 1 élément », « 3 éléments ». */
 export function countLabel(count: number, singular: string, plural: string): string {
   return `${count.toLocaleString('fr-FR')} ${countFormat.select(count) === 'one' ? singular : plural}`;
+}
+
+const listFormat = new Intl.ListFormat('fr-FR', { type: 'conjunction' });
+
+/** Quelques noms dans une phrase : « a », « b », « c » et 2 autres. */
+export function listNames(names: readonly string[], shown = 3): string {
+  const quoted = names.slice(0, shown).map(quoteName);
+  const others = names.length - quoted.length;
+  return listFormat.format(others > 0 ? [...quoted, countLabel(others, 'autre', 'autres')] : quoted);
 }
 
 const relative = new Intl.RelativeTimeFormat('fr', { numeric: 'auto' });

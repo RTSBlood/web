@@ -11,10 +11,13 @@ services:
       HOST: 0.0.0.0
       PORT: 8080
       DISBOX_DATA_DIR: /data
-      # Clé maîtresse en secret Docker plutôt que dans .env (décommentez aussi « secrets » plus bas) :
+      # Clé maîtresse et mot de passe en secrets Docker plutôt que dans .env (décommentez aussi « secrets » ici
+      # et plus bas) :
       # DISBOX_MASTER_KEY_FILE: /run/secrets/disbox_master_key
+      # DISBOX_PASSWORD_FILE: /run/secrets/disbox_password
     # secrets:
     #   - disbox_master_key
+    #   - disbox_password
     ports:
       # Par défaut, accessible uniquement depuis cette machine (127.0.0.1).
       - "${DISBOX_BIND:-127.0.0.1}:${DISBOX_PORT:-8080}:8080"
@@ -22,7 +25,11 @@ services:
       - disbox-data:/data
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
+    # Larges : chaque téléchargement en cours garde un morceau entier en mémoire (100 Mio au plus, le double
+    # pendant son déchiffrement).
+    mem_limit: 2g
+    pids_limit: 256
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -31,8 +38,11 @@ services:
 volumes:
   disbox-data:
 
-# Secret Docker pour la clé maîtresse : créez le fichier (une ligne, 32 caractères ou plus), protégez-le
-# (chmod 600), gardez-en une copie ailleurs, puis décommentez ces lignes et celles du service.
+# Secrets Docker : créez les fichiers hors du dépôt (une ligne chacun ; clé maîtresse de 32 caractères ou plus),
+# réservez-les à l'utilisateur 1000, celui du conteneur (chown 1000 puis chmod 400), gardez une copie de la clé
+# ailleurs, puis décommentez ces lignes et celles du service.
 # secrets:
 #   disbox_master_key:
-#     file: ./disbox_master_key.txt
+#     file: ../disbox-secrets/master-key
+#   disbox_password:
+#     file: ../disbox-secrets/password

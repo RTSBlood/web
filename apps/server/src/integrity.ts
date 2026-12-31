@@ -2,22 +2,24 @@
  * Vérification d'intégrité d'un disque, côté serveur : pour chaque morceau des fichiers complets,
  * le message existe-t-il encore, porte-t-il sa pièce jointe, sur le CDN attendu, à la bonne taille ?
  * En mode approfondi, la pièce jointe est téléchargée et son SHA-256 comparé (sans clé : c'est
- * l'empreinte de ce qui est sur Discord). Limite : un webhook ne liste pas ses messages, les messages
+ * l'empreinte de ce qui est sur Discord). Un fichier de Disbox d'origine, sans empreinte, est signalé
+ * comme non vérifiable. Limite : un webhook ne liste pas ses messages, les messages
  * orphelins ne peuvent pas être détectés.
  */
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  DISCORD_CDN_HOSTS,
   DiscordError,
   type DiscordWebhookClient,
   type IntegrityProblem,
   type IntegrityReason,
   type IntegrityReport,
 } from '@disbox/shared';
+import { CdnAddressError, fetchFromCdn, isCdnUrl } from './cdn.ts';
 import { HttpError } from './errors.ts';
 import type { FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
+import { failureReason, tryWrite } from './storage-errors.ts';
 
 export const INTEGRITY_REASONS: Record<IntegrityReason, string> = {
   'missing-message': 'Message introuvable sur Discord',
@@ -26,6 +28,7 @@ export const INTEGRITY_REASONS: Record<IntegrityReason, string> = {
   'size-mismatch': 'Taille différente',
   'hash-mismatch': 'Empreinte différente',
   'unreadable-list': 'Liste des morceaux illisible',
+  unverifiable: 'Contenu non vérifiable (aucune empreinte enregistrée)',
 };
 
 interface StoredProblem {
@@ -66,13 +69,15 @@ export class IntegrityChecker {
   readonly #deps: IntegrityDeps;
   readonly #now: () => number;
   readonly #running = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  /** Dernier échec de chaque disque que la base n'a pas pu enregistrer (disque plein). */
+  readonly #unrecorded = new Map<string, { reportId: number; error: string; finishedAt: string }>();
 
   constructor(deps: IntegrityDeps) {
     this.#deps = deps;
     this.#now = deps.now ?? Date.now;
     // Une vérification « en cours » au démarrage a été interrompue par l'arrêt du serveur.
-    deps.db.prepare("UPDATE integrity_reports SET status = 'interrupted', finished_at = ? WHERE status = 'running'").run(
-      new Date(this.#now()).toISOString(),
+    tryWrite(() =>
+      deps.db.prepare("UPDATE integrity_reports SET status = 'interrupted', finished_at = ? WHERE status = 'running'").run(new Date(this.#now()).toISOString()),
     );
   }
 
@@ -104,9 +109,14 @@ export class IntegrityChecker {
       .run(driveId, deep ? 1 : 0, files.length, totalChunks, totalBytes, new Date(this.#now()).toISOString());
     const reportId = Number(result.lastInsertRowid);
     const controller = new AbortController();
-    const done = this.#run(driveId, reportId, files, deep, controller.signal).finally(() => {
-      this.#running.delete(driveId);
-    });
+    const done = this.#run(driveId, reportId, files, deep, controller.signal)
+      .catch((error: unknown) => {
+        this.#deps.logger.warn('Rapport d’intégrité impossible à enregistrer', { drive: driveId.slice(0, 12), error });
+        this.#unrecorded.set(driveId, { reportId, error: failureReason(error), finishedAt: new Date(this.#now()).toISOString() });
+      })
+      .finally(() => {
+        this.#running.delete(driveId);
+      });
     this.#running.set(driveId, { controller, done });
     return this.report(driveId) as IntegrityReport;
   }
@@ -148,19 +158,22 @@ export class IntegrityChecker {
         message: INTEGRITY_REASONS[problem.reason],
       };
     });
+    const noted = this.#unrecorded.get(driveId);
+    const failure = noted?.reportId === row.id ? noted : null;
+    const status = row.status === 'running' && !this.#running.has(driveId) ? 'interrupted' : row.status;
     return {
       id: row.id,
       deep: row.deep === 1,
-      status: row.status,
+      status: failure ? 'failed' : status,
       checkedFiles: row.checked_files,
       totalFiles: row.total_files,
       checkedChunks: row.checked_chunks,
       totalChunks: row.total_chunks,
       totalBytes: row.total_bytes,
       problems,
-      error: row.error,
+      error: failure?.error ?? row.error,
       startedAt: row.started_at,
-      finishedAt: row.finished_at,
+      finishedAt: failure?.finishedAt ?? row.finished_at,
     };
   }
 
@@ -169,7 +182,8 @@ export class IntegrityChecker {
     const row = this.#deps.db
       .prepare("SELECT problems FROM integrity_reports WHERE drive_id = ? AND status = 'complete' ORDER BY id DESC LIMIT 1")
       .get(driveId) as { problems: string } | undefined;
-    return row ? [...new Set((JSON.parse(row.problems) as StoredProblem[]).map((problem) => problem.fileId))] : [];
+    const problems = row ? (JSON.parse(row.problems) as StoredProblem[]) : [];
+    return [...new Set(problems.filter((problem) => problem.reason !== 'unverifiable').map((problem) => problem.fileId))];
   }
 
   async #run(driveId: string, reportId: number, fileIds: readonly number[], deep: boolean, signal: AbortSignal): Promise<void> {
@@ -217,6 +231,9 @@ export class IntegrityChecker {
           checkedFiles += 1;
           continue;
         }
+        if (deep && chunks.some((chunk) => chunk.sha256 === undefined)) {
+          problems.push({ fileId, chunk: null, reason: 'unverifiable' });
+        }
         for (const [index, chunk] of chunks.entries()) {
           signal.throwIfAborted();
           const reason = await this.#checkChunk(client, chunk, deep, signal);
@@ -234,7 +251,8 @@ export class IntegrityChecker {
         drive: driveId.slice(0, 12),
         deep,
         chunks: checkedChunks,
-        problems: problems.length,
+        problems: problems.filter((problem) => problem.reason !== 'unverifiable').length,
+        unverifiable: problems.filter((problem) => problem.reason === 'unverifiable').length,
       });
     } catch (error) {
       if (signal.aborted) {
@@ -242,7 +260,7 @@ export class IntegrityChecker {
         return;
       }
       logger.warn('Vérification d’intégrité interrompue', { drive: driveId.slice(0, 12), error });
-      finish('failed', error instanceof Error ? error.message : String(error));
+      finish('failed', failureReason(error));
     }
   }
 
@@ -265,14 +283,22 @@ export class IntegrityChecker {
     if (!attachment) {
       return 'missing-attachment';
     }
-    if (!DISCORD_CDN_HOSTS.includes(new URL(attachment.url).hostname)) {
+    if (!isCdnUrl(attachment.url)) {
       return 'unexpected-host';
     }
     if (chunk.size !== undefined && attachment.size !== chunk.size) {
       return 'size-mismatch';
     }
     if (deep && chunk.sha256 !== undefined) {
-      const response = await this.#deps.fetch(attachment.url, { signal });
+      let response: Response;
+      try {
+        response = await fetchFromCdn(this.#deps.fetch, attachment.url, { signal });
+      } catch (error) {
+        if (error instanceof CdnAddressError) {
+          return 'unexpected-host';
+        }
+        throw error;
+      }
       if (!response.ok || !response.body) {
         await response.body?.cancel();
         throw new Error(`Le CDN Discord a répondu ${response.status}.`);

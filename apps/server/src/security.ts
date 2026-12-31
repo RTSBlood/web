@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { RequestHandler } from 'express';
 import { DISCORD_CDN_HOSTS } from '@disbox/shared';
 import { HttpError } from './errors.ts';
+import type { Site } from './site.ts';
 
 /** Empreintes SHA-256 (base64) des scripts en ligne d'une page, pour une CSP par empreintes. */
 export function inlineScriptHashes(html: string): string[] {
@@ -42,7 +43,7 @@ export function buildContentSecurityPolicy(scriptHashes: readonly string[] = [])
   ].join('; ');
 }
 
-export function securityHeaders(contentSecurityPolicy: string): RequestHandler {
+export function securityHeaders(contentSecurityPolicy: string, site: Site): RequestHandler {
   return (req, res, next) => {
     res.setHeader('Content-Security-Policy', contentSecurityPolicy);
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -51,7 +52,7 @@ export function securityHeaders(contentSecurityPolicy: string): RequestHandler {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
-    if (req.secure) {
+    if (site.isSecure(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     }
     next();
@@ -90,10 +91,36 @@ export const fetchMetadataGuard: RequestHandler = (req, res, next) => {
   next(new HttpError('FORBIDDEN', 'Requête provenant d’un autre site refusée.'));
 };
 
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * Écritures : l'hôte demandé doit être celui de l'adresse publique (quand elle est réglée) ou la boucle
+ * locale, et `Origin` prend le relais de Fetch Metadata dans les navigateurs qui ne l'envoient pas.
+ */
+export function writeOriginGuard(site: Site): RequestHandler {
+  return (req, _res, next) => {
+    if (READ_METHODS.has(req.method)) {
+      next();
+    } else if (!site.allowsWrites(req)) {
+      next(
+        new HttpError(
+          'FORBIDDEN',
+          `Adresse inattendue : ouvrez Disbox par ${site.publicOrigin ?? ''} (DISBOX_PUBLIC_ORIGIN). Si c’est déjà le cas, réglez votre ` +
+            'reverse proxy pour qu’il transmette l’en-tête Host d’origine.',
+        ),
+      );
+    } else if (req.get('sec-fetch-site') === undefined && !site.isSameOrigin(req)) {
+      next(new HttpError('FORBIDDEN', 'Requête provenant d’un autre site refusée.'));
+    } else {
+      next();
+    }
+  };
+}
+
 /** Les écritures n'acceptent que du JSON : un formulaire tiers ne peut pas les déclencher. */
 export const requireJsonBody: RequestHandler = (req, _res, next) => {
   const hasBody = req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0';
-  if (['POST', 'PUT', 'PATCH'].includes(req.method) && (hasBody || req.headers['transfer-encoding'])) {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && (hasBody || req.headers['transfer-encoding'])) {
     if (!req.is('application/json')) {
       next(new HttpError('UNSUPPORTED_MEDIA_TYPE', 'Le corps de la requête doit être au format JSON.'));
       return;

@@ -8,6 +8,7 @@ import {
   MasterKeyError,
   assertPostQuantumSupport,
   deriveKek,
+  isKdfParams,
   newKdfParams,
   resolveMasterKey,
 } from '../src/crypto/master-key.ts';
@@ -98,6 +99,27 @@ describe('clé maîtresse', () => {
     assert.deepEqual(deriveKek(Buffer.from(KEY), params), kek);
     assert.notDeepEqual(deriveKek(Buffer.from(KEY), newKdfParams(fast)), kek);
     assert.notDeepEqual(deriveKek(Buffer.from(`${KEY}!`), params), kek);
+  });
+
+  it('n’accepte que des paramètres Argon2id raisonnables', () => {
+    const params = newKdfParams();
+    assert.ok(isKdfParams(params));
+    assert.ok(isKdfParams({ ...params, memory: 1_048_576, passes: 10, parallelism: 4 }), 'marge pour les renforcer plus tard');
+    const refused = [
+      { memory: 1_048_577 },
+      { memory: 0 },
+      { memory: 1.5 },
+      { passes: 11 },
+      { passes: 0 },
+      { parallelism: 5 },
+      { parallelism: 0 },
+      { salt: 'court' },
+      { salt: 'a'.repeat(1_000) },
+      { alg: 'argon2i' },
+    ];
+    for (const change of refused) {
+      assert.equal(isKdfParams({ ...params, ...change }), false, JSON.stringify(change));
+    }
   });
 
   it('vérifie que ML-KEM est disponible', () => {

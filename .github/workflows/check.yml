@@ -1,0 +1,55 @@
+# Vérifications à chaque proposition de modification et à chaque changement de main.
+name: Vérifications
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, types, tests, compilation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm audit --audit-level=moderate
+
+  image:
+    name: Image Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Valeurs jetables : l'instance ne vit que le temps de cette vérification, sans webhook.
+      - name: Construire l'image et la démarrer avec le fichier Compose
+        run: |
+          printf '%s\n' 'DISBOX_PASSWORD=mot-de-passe-jetable' 'DISBOX_MASTER_KEY=cle-jetable-de-verification-0123456789' > .env
+          docker compose up --detach --build --wait --wait-timeout 120
+          curl --fail --silent --show-error http://127.0.0.1:8080/api/health
+      - name: Redémarrer sur les mêmes données
+        run: |
+          docker compose restart
+          docker compose up --detach --wait --wait-timeout 120
+      - name: Journal du conteneur
+        if: always()
+        run: docker compose logs --no-color
+      - name: Tout retirer
+        if: always()
+        run: docker compose down --volumes

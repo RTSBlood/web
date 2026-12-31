@@ -1,10 +1,11 @@
 import { useId, useState, type ChangeEvent, type InputHTMLAttributes, type Ref, type RefObject } from 'react';
-import { announce } from '../lib/announce.ts';
+import { announceFieldError } from '../lib/announce.ts';
 import { Icon } from './Icon.tsx';
 
 /**
  * Validation au bon moment : à la sortie du champ (s'il a été modifié) et à l'envoi ;
  * l'erreur s'efface dès que la saisie redevient valide. `aria-invalid` suit l'état visuel.
+ * Une erreur venue du serveur (`fail`) reste affichée tant que la valeur refusée n'a pas changé.
  * La référence au champ appartient au composant : elle ne sert qu'à y replacer le focus.
  */
 export function useField(
@@ -15,41 +16,67 @@ export function useField(
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  /** Valeur que le serveur a refusée. */
+  const [refused, setRefused] = useState<string | null>(null);
+
+  /** Affiche une erreur et place le focus sur le champ, qui la fait lire ; s'il y est déjà, elle est annoncée. */
+  const show = (message: string): void => {
+    setError(message);
+    const input = inputRef.current;
+    if (input !== null && document.activeElement === input) {
+      announceFieldError(message, input);
+    } else {
+      input?.focus();
+    }
+  };
 
   return {
     value,
     error,
-    setError,
-    setValue,
+    /** Repart d'une valeur donnée, sans erreur (formulaire rouvert). */
+    reset: (next: string): void => {
+      setValue(next);
+      setError(null);
+      setDirty(false);
+      setRefused(null);
+    },
+    /** Erreur du serveur sur la valeur envoyée. */
+    fail: (message: string): void => {
+      setRefused(value);
+      show(message);
+    },
     props: {
       value,
       onChange: (event: ChangeEvent<HTMLInputElement>) => {
         setValue(event.target.value);
         setDirty(true);
+        setRefused(null);
         if (error !== null && validate(event.target.value) === null) {
           setError(null);
         }
       },
       onBlur: () => {
-        if (!dirty) {
+        if (!dirty || refused === value) {
           return;
         }
         const message = validate(value);
         setError(message);
-        if (message) {
+        const input = inputRef.current;
+        if (message && input) {
           // Laisse le lecteur d'écran annoncer d'abord le champ qui reçoit le focus.
-          setTimeout(() => announce(message), 500);
+          setTimeout(() => announceFieldError(message, input), 500);
         }
       },
     },
     /** À l'envoi : renvoie `true` si valide, sinon affiche l'erreur et y place le focus. */
     check: (): boolean => {
       const message = validate(value);
-      setError(message);
-      if (message) {
-        inputRef.current?.focus();
+      if (message === null) {
+        setError(null);
+        return true;
       }
-      return message === null;
+      show(message);
+      return false;
     },
   };
 }

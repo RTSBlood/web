@@ -45,6 +45,15 @@ function setup(responders: Responder[], options: WebhookClientOptions = {}) {
 const message = { id: '999999999999999999', attachments: [{ id: '1', filename: 'f', size: 3, url: 'https://cdn.discordapp.com/x' }] };
 
 describe('DiscordWebhookClient', () => {
+  it('n’appelle Discord qu’avec un vrai identifiant de message', async () => {
+    const { client, calls } = setup([]);
+    for (const id of ['', '1', 'message', '9'.repeat(16), '9'.repeat(21), ' 999999999999999999', '999999999999999999\n', '999999999999999999/1']) {
+      await assert.rejects(client.getMessage(id), { kind: 'invalid-message-id' }, JSON.stringify(id));
+      await assert.rejects(client.deleteMessage(id), { kind: 'invalid-message-id' }, JSON.stringify(id));
+    }
+    assert.deepEqual(calls, [], 'aucune requête émise');
+  });
+
   it("utilise l'API v10 et envoie le morceau en multipart", async () => {
     const { client, calls } = setup([() => json(message)]);
     const result = await client.sendFile('42_0', new Blob(['abc']));

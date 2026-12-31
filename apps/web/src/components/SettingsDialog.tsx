@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import type { DriveSummary, ServerConfig } from '@disbox/shared';
+import { useEffect, useRef, useState } from 'react';
+import type { DriveSummary, MasterKeySource, ServerConfig } from '@disbox/shared';
 import { errorMessage } from '../api.ts';
 import { formatBytes, formatDate } from '../lib/format.ts';
 import {
@@ -20,8 +20,16 @@ import { BackupSettings } from './BackupSettings.tsx';
 import { IntegritySettings } from './IntegritySettings.tsx';
 import { MigrationBackups } from './MigrationBackups.tsx';
 import { PasskeySettings } from './PasskeySettings.tsx';
+import { SessionSettings } from './SessionSettings.tsx';
 import { Modal } from './Modal.tsx';
 import { TextField, useField } from './TextField.tsx';
+
+const KEY_SOURCES: Record<MasterKeySource, string> = {
+  env: 'variable DISBOX_MASTER_KEY',
+  file: 'fichier DISBOX_MASTER_KEY_FILE',
+  'data-dir': 'fichier master-key du dossier de données',
+  generated: 'fichier master-key du dossier de données',
+};
 
 interface SettingsDialogProps {
   readonly drive: DriveSummary;
@@ -35,13 +43,19 @@ interface SettingsDialogProps {
   readonly driveBytes: number;
   readonly onOpenFolder: (folderId: number | null) => void;
   readonly onIntegrityFinished: () => void;
+  readonly onPurgesResumed: () => void;
   readonly onAddDrive: () => void;
   readonly onRemoveDrive: () => void;
+  /** Relit la configuration du serveur : elle a pu changer depuis l'ouverture de la page. */
+  readonly onRefreshConfig: () => void;
+  /** Toutes les sessions viennent d'être fermées, celle-ci comprise. */
+  readonly onSignedOut: () => void;
   readonly onClose: () => void;
 }
 
 export function SettingsDialog(props: SettingsDialogProps) {
-  const { drive, config } = props;
+  const { drive, config, onRefreshConfig } = props;
+  useEffect(onRefreshConfig, [onRefreshConfig]);
   const [concurrency, setConcurrency] = useState(readUploadConcurrency);
   const [folderMode, setFolderMode] = useState<FolderDownloadMode>(readFolderDownloadMode);
   const chooseFolderMode = (value: FolderDownloadMode): void => {
@@ -79,6 +93,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
     <Modal title="Paramètres" onClose={props.onClose} lightDismiss wide>
       {(close) => (
         <div className="modal-body settings">
+          {config.warnings.length > 0 && (
+            <section aria-labelledby="settings-warnings">
+              <h2 id="settings-warnings">Configuration à revoir</h2>
+              <ul className="notice settings-warnings">
+                {config.warnings.map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           <fieldset>
             <legend>Thème</legend>
             {themes.map((option) => (
@@ -195,7 +220,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 props
                   .onRenameDrive(name.value.trim())
                   .then(() => setMessage('Nom du disque enregistré.'))
-                  .catch((error: unknown) => name.setError(errorMessage(error)));
+                  .catch((error: unknown) => name.fail(errorMessage(error)));
               }}
             >
               <TextField label="Nom du disque" name="drive-name" maxLength={100} autoComplete="off" error={name.error} inputRef={nameRef} {...name.props} />
@@ -272,7 +297,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
             </div>
           </section>
 
-          <BackupSettings drive={drive} onBackupEnabledChange={props.onBackupEnabledChange} onMessage={setMessage} />
+          <BackupSettings
+            drive={drive}
+            onBackupEnabledChange={props.onBackupEnabledChange}
+            onPurgesResumed={props.onPurgesResumed}
+            onMessage={setMessage}
+          />
 
           <IntegritySettings
             driveId={drive.id}
@@ -284,7 +314,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
             }}
           />
 
-          <PasskeySettings onMessage={setMessage} />
+          <PasskeySettings onMessage={setMessage} onChanged={onRefreshConfig} />
+
+          <SessionSettings onMessage={setMessage} onSignedOut={props.onSignedOut} />
 
           <MigrationBackups onMessage={setMessage} />
 
@@ -297,6 +329,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
             <p>
               Disbox {props.version}, version auto-hébergée. Vos fichiers sont stockés en morceaux dans un salon Discord ;
               seules leurs métadonnées restent sur votre serveur.
+            </p>
+            <p>
+              Base chiffrée, schéma {config.schema}, clé {config.encryption.keyId}
+              {config.encryption.keySource && ` (clé maîtresse : ${KEY_SOURCES[config.encryption.keySource]})`}.
             </p>
           </section>
 

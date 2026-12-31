@@ -8,10 +8,12 @@ import {
   type RestoreResult,
   type TrashItem,
 } from '@disbox/shared';
-import type { FieldCipher } from './crypto/envelope.ts';
+import { FieldDecryptionError, type FieldCipher } from './crypto/envelope.ts';
 import { HttpError } from './errors.ts';
-import { citedMessageIds, type FilesRepo } from './files-repo.ts';
+import { citedMessageIds, unreadableName, type FilesRepo } from './files-repo.ts';
 import type { Logger } from './logger.ts';
+import { PURGE_SUSPENDED_SETTING, SettingsRepo } from './settings.ts';
+import { rollbackTo } from './transaction.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -52,7 +54,7 @@ export class TrashRepo {
 
   /** Met un élément et tout son contenu à la corbeille, en une transaction. */
   trash(driveId: string, id: number): TrashItem {
-    this.#files.detail(driveId, id);
+    this.#files.requireEntry(driveId, id);
     const now = this.#now();
     this.#db.exec('SAVEPOINT trash');
     try {
@@ -63,8 +65,7 @@ export class TrashRepo {
       this.#db.prepare('UPDATE files SET original_parent_id = parent_id, parent_id = NULL WHERE user_id = ? AND id = ?').run(driveId, id);
       this.#db.exec('RELEASE trash');
     } catch (error) {
-      this.#db.exec('ROLLBACK TO trash');
-      this.#db.exec('RELEASE trash');
+      rollbackTo(this.#db, 'trash');
       throw error;
     }
     return this.#item(driveId, id);
@@ -100,7 +101,10 @@ export class TrashRepo {
             .prepare("SELECT id FROM files WHERE user_id = ? AND id = ? AND type = 'directory' AND deleted_at IS NULL")
             .get(driveId, root.original_parent_id) as { id: number } | undefined);
     const destination = parent?.id ?? null;
-    const name = this.#cipher.decrypt('files', 'name', root.id, root.name);
+    const name = this.#nameOf(root);
+    if (name === null) {
+      throw new HttpError('CONFLICT', 'Cet élément est illisible (donnée chiffrée altérée) : il peut seulement être supprimé.');
+    }
     const free = nextAvailableName(name, this.#files.namesIn(driveId, destination));
     this.#db.exec('SAVEPOINT restore');
     try {
@@ -113,8 +117,7 @@ export class TrashRepo {
         .run(driveId, rootId);
       this.#db.exec('RELEASE restore');
     } catch (error) {
-      this.#db.exec('ROLLBACK TO restore');
-      this.#db.exec('RELEASE restore');
+      rollbackTo(this.#db, 'restore');
       throw error;
     }
     const [file] = this.#files.list(driveId).filter((entry) => entry.id === rootId);
@@ -160,6 +163,18 @@ export class TrashRepo {
     return this.#toItem(root, new Map(this.#files.list(driveId).map((entry) => [entry.id, entry])));
   }
 
+  /** Nom de l'élément, ou `null` si la base ne permet plus de le lire. */
+  #nameOf(root: TrashRoot): string | null {
+    try {
+      return this.#cipher.decrypt('files', 'name', root.id, root.name);
+    } catch (error) {
+      if (error instanceof FieldDecryptionError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   #toItem(root: TrashRoot, live: ReadonlyMap<number, { id: number; parentId: number | null; name: string }>): TrashItem {
     let originalPath: string | null = '/';
     if (root.original_parent_id !== null) {
@@ -173,9 +188,11 @@ export class TrashRepo {
       }
       originalPath = names.length === 0 ? null : `/${names.join('/')}`;
     }
+    const name = this.#nameOf(root);
     return {
       id: root.id,
-      name: this.#cipher.decrypt('files', 'name', root.id, root.name),
+      name: name ?? unreadableName(root.type, root.id),
+      ...(name === null ? { unreadable: true } : {}),
       type: root.type,
       size: root.size,
       count: root.count,
@@ -201,9 +218,11 @@ export interface PurgerDeps {
  * Suppressions définitives, côté serveur (le navigateur peut être fermé) : messages Discord d'abord,
  * au rythme permis par Discord, puis lignes de la base. Une purge interrompue (redémarrage, Discord
  * injoignable) reprend au passage suivant : les éléments concernés gardent le statut `deleting`.
+ * Après la restauration d'une sauvegarde, rien n'est supprimé avant l'accord de l'utilisateur (`resume`).
  */
 export class TrashPurger {
   readonly #deps: PurgerDeps;
+  readonly #settings: SettingsRepo;
   readonly #now: () => number;
   readonly #controller = new AbortController();
   #running: Promise<void> | null = null;
@@ -212,11 +231,34 @@ export class TrashPurger {
 
   constructor(deps: PurgerDeps) {
     this.#deps = deps;
+    this.#settings = new SettingsRepo(deps.db);
     this.#now = deps.now ?? Date.now;
+  }
+
+  /** Date de la restauration depuis laquelle les suppressions définitives sont suspendues, ou `null`. */
+  get suspendedSince(): string | null {
+    return this.#settings.get<string | null>(PURGE_SUSPENDED_SETTING, null);
+  }
+
+  /** L'utilisateur a vérifié la base restaurée : les suppressions reprennent. */
+  resume(): void {
+    if (this.#deps.retentionDays === 0) {
+      // Sans durée de conservation, ce qui est resté à la corbeille pendant la suspension part maintenant.
+      this.#deps.db.prepare("UPDATE files SET status = 'deleting' WHERE deleted_at IS NOT NULL").run();
+    }
+    this.#settings.remove(PURGE_SUSPENDED_SETTING);
+    this.schedule();
   }
 
   /** Premier passage tout de suite, puis toutes les heures. */
   start(intervalMs = 3_600_000): void {
+    const since = this.suspendedSince;
+    if (since !== null) {
+      this.#deps.logger.warn(
+        'Suppressions définitives suspendues depuis la restauration de la base : vérifiez vos fichiers, puis reprenez-les dans Paramètres → Sauvegardes',
+        { since },
+      );
+    }
     this.schedule();
     this.#timer ??= setInterval(() => this.schedule(), intervalMs);
     this.#timer.unref();
@@ -235,13 +277,18 @@ export class TrashPurger {
       this.#again = true;
       return;
     }
-    this.#running = this.#run().finally(() => {
-      this.#running = null;
-      if (this.#again) {
-        this.#again = false;
-        this.schedule();
-      }
-    });
+    this.#running = this.#run()
+      .catch((error: unknown) => {
+        // Base inaccessible (disque plein) : les éléments gardent leur statut, la purge reprend au passage suivant.
+        this.#deps.logger.warn('Corbeille : purge reportée', { error });
+      })
+      .finally(() => {
+        this.#running = null;
+        if (this.#again) {
+          this.#again = false;
+          this.schedule();
+        }
+      });
   }
 
   /** Attend la fin des purges en cours (tests, arrêt propre). */
@@ -253,6 +300,9 @@ export class TrashPurger {
 
   async #run(): Promise<void> {
     const { db, retentionDays } = this.#deps;
+    if (this.suspendedSince !== null) {
+      return;
+    }
     if (retentionDays > 0) {
       const cutoff = new Date(this.#now() - retentionDays * DAY_MS).toISOString();
       db.prepare("UPDATE files SET status = 'deleting' WHERE deleted_at IS NOT NULL AND deleted_at <= ? AND status <> 'deleting'").run(cutoff);

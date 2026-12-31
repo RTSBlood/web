@@ -29,8 +29,11 @@ describe('enveloppe des champs', () => {
     assert.throws(() => cipher.decrypt('files', 'name', 1, 'dbx3.k1.'), FieldDecryptionError);
   });
 
-  it('lit telle quelle une ancienne valeur en clair', () => {
-    assert.equal(cipher.decrypt('files', 'name', 1, 'ancien nom.txt'), 'ancien nom.txt');
+  it('ne lit que des valeurs chiffrées', () => {
+    for (const value of ['nom en clair.txt', '', 'DBX3.k1.AAAA']) {
+      assert.throws(() => cipher.decrypt('files', 'name', 1, value), FieldDecryptionError);
+      assert.throws(() => cipher.decryptNullable('files', 'source', 1, value), FieldDecryptionError);
+    }
     assert.equal(cipher.decryptNullable('files', 'source', 1, null), null);
     assert.equal(cipher.encryptNullable('files', 'source', 1, null), null);
   });

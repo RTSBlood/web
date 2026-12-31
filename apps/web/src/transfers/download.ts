@@ -3,6 +3,7 @@ import {
   decodeBase64Url,
   decryptChunk,
   importFileKey,
+  replaceBidiControls,
   sha256Hex,
   type DiscordWebhookClient,
   type FileDetail,
@@ -42,7 +43,7 @@ export function canSaveWithPicker(): boolean {
 /** Ouvre le sélecteur d'emplacement ; `null` si l'utilisateur annule. Doit suivre un clic. */
 export async function pickSaveTarget(name: string): Promise<FileSystemFileHandle | null> {
   try {
-    return (await window.showSaveFilePicker?.({ suggestedName: name })) ?? null;
+    return (await window.showSaveFilePicker?.({ suggestedName: replaceBidiControls(name) })) ?? null;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       return null;

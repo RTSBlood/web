@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,7 +14,7 @@ import {
   type MigrationStep,
 } from '../src/db.ts';
 import { testKeys } from './helpers.ts';
-import { loadFixture, snapshot, snapshotFile } from './migration-helpers.ts';
+import { loadFixture, snapshot, snapshotFile, writeFixture } from './migration-helpers.ts';
 
 const LEGACY_SCHEMA = `
 CREATE TABLE files (
@@ -148,9 +148,7 @@ describe('cadre de migrations', () => {
   const fileDatabase = (fixture: string): { dir: string; path: string } => {
     const dir = tempDir();
     const path = join(dir, 'disbox.db');
-    const db = new DatabaseSync(path);
-    db.exec(readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), 'utf8'));
-    db.close();
+    writeFixture(fixture, path);
     return { dir, path };
   };
 
@@ -241,6 +239,76 @@ describe('cadre de migrations', () => {
     db.close();
   });
 
+  it('exécute les travaux d’après-validation hors transaction, une fois la base validée', () => {
+    const db = loadFixture('v2-plain.sql');
+    const versions: number[] = [];
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape avec travail différé',
+        up(context) {
+          context.db.exec('CREATE TABLE trace (x)');
+          context.afterCommit('réécriture de la base', () => {
+            versions.push(schemaVersion(context.db));
+            // Interdit dans une transaction : la preuve que la validation a déjà eu lieu.
+            context.db.exec('VACUUM');
+          });
+        },
+      },
+    ];
+    const report = migrate(db, { steps });
+    assert.deepEqual(versions, [9], 'exécuté une fois, au schéma cible');
+    assert.deepEqual(report?.warnings, []);
+    db.close();
+  });
+
+  it('signale un travail d’après-validation en échec sans remettre en cause la migration', () => {
+    const db = loadFixture('v2-plain.sql');
+    const done: string[] = [];
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape avec travaux différés',
+        up(context) {
+          context.db.exec('CREATE TABLE trace (x)');
+          context.afterCommit('réécriture de la base', () => {
+            throw new Error('espace disque insuffisant');
+          });
+          context.afterCommit('travail suivant', () => done.push('fait'));
+        },
+      },
+    ];
+    const report = migrate(db, { steps });
+    assert.equal(schemaVersion(db), 9, 'base migrée et validée');
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'trace'").get());
+    assert.equal(report?.warnings.length, 1);
+    assert.match(report?.warnings[0] ?? '', /réécriture de la base.*espace disque insuffisant/);
+    assert.deepEqual(done, ['fait'], 'les autres travaux ont lieu');
+    db.close();
+  });
+
+  it('n’exécute aucun travail d’après-validation si la migration est annulée', () => {
+    const db = loadFixture('v2-plain.sql');
+    const before = snapshot(db);
+    const done: string[] = [];
+    const steps: MigrationStep[] = [
+      {
+        version: 9,
+        description: 'étape refusée',
+        up(context) {
+          context.afterCommit('travail différé', () => done.push('fait'));
+          context.check('contrôle', () => {
+            throw new Error('refus');
+          });
+        },
+      },
+    ];
+    assert.throws(() => migrate(db, { steps }), /vérification « contrôle » : refus/);
+    assert.deepEqual(done, []);
+    assert.equal(snapshot(db), before);
+    db.close();
+  });
+
   it('refuse de migrer si les références de dossiers sont cassées', () => {
     const db = loadFixture('v2-plain.sql');
     const steps: MigrationStep[] = [
@@ -268,6 +336,48 @@ describe('cadre de migrations', () => {
     writeFileSync(join(dir, 'backups'), '');
     assert.throws(() => openDatabase(path, { keys: testKeys(), steps }), MigrationError);
     assert.equal(snapshotFile(path), before);
+  });
+
+  it('retire une copie de sécurité restée incomplète', () => {
+    const { dir, path } = fileDatabase('v2-plain.sql');
+    const steps: MigrationStep[] = [{ version: 3, description: 'x', up: () => undefined }];
+    const partial = (_db: DatabaseSync, target: string): void => {
+      writeFileSync(target, 'début de copie');
+      throw new Error('database or disk is full');
+    };
+    assert.throws(() => openDatabase(path, { keys: testKeys(), steps, backup: partial }), MigrationError);
+    assert.deepEqual(readdirSync(join(dir, 'backups')), []);
+  });
+
+  it('dit pourquoi la validation a échoué quand SQLite a déjà tout annulé', () => {
+    const db = loadFixture('v2-plain.sql');
+    const before = snapshot(db);
+    const exec = db.exec.bind(db);
+    db.exec = (sql) => {
+      if (sql === 'COMMIT') {
+        exec('ROLLBACK');
+        throw new Error('database or disk is full');
+      }
+      exec(sql);
+    };
+    const steps: MigrationStep[] = [{ version: 50, description: 'étape factice', up: (context) => context.db.exec('DELETE FROM files') }];
+    assert.throws(() => migrate(db, { steps }), (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.match(error.message, /database or disk is full.*Aucune modification/);
+      return true;
+    });
+    assert.equal(snapshot(db), before);
+    db.close();
+  });
+
+  it('dit quoi faire quand le fichier de la base est abîmé', () => {
+    const { path } = fileDatabase('v2-plain.sql');
+    writeFileSync(path, 'x'.repeat(8192));
+    assert.throws(() => openDatabase(path, { keys: testKeys() }), (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.match(error.message, /abîmé.*Sauvegardes et restauration/s);
+      return true;
+    });
   });
 
   it('refuse une base créée par une version plus récente', () => {

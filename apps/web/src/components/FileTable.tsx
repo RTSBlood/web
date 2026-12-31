@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef } from 'react';
 import { previewTypeOf, type FileEntry } from '@disbox/shared';
-import { categoryOf, splitName } from '../lib/files.ts';
-import { formatBytes, formatDate, formatPercent } from '../lib/format.ts';
+import { categoryOf } from '../lib/files.ts';
+import { displayName, formatBytes, formatDate, formatPercent, quoteName } from '../lib/format.ts';
 import { folderHref, isPlainClick } from '../lib/navigation.ts';
 import type { SortDirection, SortKey } from '../lib/tree.ts';
 import type { Transfer } from '../transfers/store.ts';
+import { FileName } from './FileName.tsx';
 import { Icon } from './Icon.tsx';
 
 export interface RowActions {
@@ -34,16 +35,10 @@ interface FileTableProps {
   readonly actions: RowActions;
 }
 
-function FileName({ name }: { name: string }) {
-  const { base, extension } = splitName(name);
-  // L'extension reste visible quand le nom est tronqué ; le nom complet reste le nom accessible.
-  return (
-    <span className="filename" title={name}>
-      <span className="filename-base">{base}</span>
-      {extension}
-    </span>
-  );
-}
+const UNREADABLE_HINT: Record<FileEntry['type'], string> = {
+  file: 'son nom est abîmé dans la base, il peut seulement être supprimé',
+  directory: 'son nom est abîmé dans la base, son contenu reste accessible',
+};
 
 function SortHeader({ label, column, sort, onSort }: { label: string; column: SortKey; sort: FileTableProps['sort']; onSort: (key: SortKey) => void }) {
   return (
@@ -67,8 +62,10 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
 }) {
   const busy = transfer !== undefined && (transfer.status === 'running' || transfer.status === 'queued');
   const isFolder = entry.type === 'directory';
-  const quoted = `« ${entry.name} »`;
-  const previewable = !isFolder && entry.status === 'complete' && previewTypeOf(entry.name) !== null;
+  const quoted = quoteName(entry.name);
+  // Illisible : l'élément se supprime, et un dossier s'ouvre encore ; rien d'autre.
+  const usable = entry.status === 'complete' && !entry.unreadable;
+  const previewable = !isFolder && usable && previewTypeOf(entry.name) !== null;
   return (
     <tr
       data-status={entry.status}
@@ -88,6 +85,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
         {isFolder ? (
           <a
             className="entry-link"
+            aria-label={displayName(entry.name)}
             href={folderHref(entry.id)}
             onClick={(event) => {
               if (isPlainClick(event)) {
@@ -101,7 +99,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
           </a>
         ) : previewable ? (
           // Entrée, clic ou double-clic sur le nom : aperçu.
-          <button type="button" className="entry-link entry-button" onClick={() => actions.preview(entry)}>
+          <button type="button" className="entry-link entry-button" aria-label={displayName(entry.name)} onClick={() => actions.preview(entry)}>
             <Icon name="file" className={`entry-icon file-${categoryOf(entry.name)}`} />
             <FileName name={entry.name} />
           </button>
@@ -119,6 +117,12 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
           <span className="badge badge-warning">Envoi interrompu</span>
         ) : entry.status === 'deleting' ? (
           <span className="badge badge-warning">Suppression interrompue</span>
+        ) : entry.unreadable ? (
+          <span className="badge badge-danger" title={UNREADABLE_HINT[entry.type]}>
+            <Icon name="alert" />
+            Illisible
+            <span className="visually-hidden"> : {UNREADABLE_HINT[entry.type]}</span>
+          </span>
         ) : damaged ? (
           <span className="badge badge-danger" title="Signalé par la dernière vérification d’intégrité (Paramètres)">
             <Icon name="alert" />
@@ -145,7 +149,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
               <Icon name="eye" />
             </button>
           )}
-          {entry.status === 'complete' && (
+          {usable && (
             <button
               type="button"
               className="icon-button"
@@ -161,7 +165,7 @@ function Row({ entry, locationOf, selected, onSelect, transfer, damaged, actions
               <Icon name="resume" />
             </button>
           )}
-          {entry.status === 'complete' && (
+          {usable && (
             <>
               <button type="button" className="icon-button" aria-label={`Renommer ${quoted}`} title="Renommer" onClick={() => actions.rename(entry)} disabled={busy}>
                 <Icon name="rename" />

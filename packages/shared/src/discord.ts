@@ -22,10 +22,16 @@ export interface DiscordWebhookInfo {
   readonly guild_id?: string | null;
 }
 
+/** Identifiant Discord : 17 à 20 chiffres. */
+export function isSnowflake(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{17,20}$/.test(value);
+}
+
 export type DiscordErrorKind =
   | 'invalid-webhook'
   | 'payload-too-large'
   | 'unknown-message'
+  | 'invalid-message-id'
   | 'rate-limited'
   | 'network'
   | 'timeout'
@@ -35,6 +41,7 @@ const MESSAGES: Record<DiscordErrorKind, string> = {
   'invalid-webhook': 'Le webhook Discord est invalide ou a été supprimé.',
   'payload-too-large': 'Discord a refusé ce morceau : il dépasse la taille autorisée sur ce serveur.',
   'unknown-message': 'Message Discord introuvable : le morceau a peut-être été supprimé.',
+  'invalid-message-id': 'Identifiant de message Discord invalide (17 à 20 chiffres attendus).',
   'rate-limited': 'Discord limite le débit et les nouvelles tentatives sont épuisées. Réessayez plus tard.',
   network: 'Impossible de joindre Discord. Vérifiez votre connexion.',
   timeout: 'Discord ne répond pas : délai dépassé.',
@@ -117,6 +124,14 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/** Chemin d'un message du webhook ; seul un identifiant bien formé entre dans une adresse. */
+function messagePath(messageId: string): string {
+  if (!isSnowflake(messageId)) {
+    throw new DiscordError('invalid-message-id');
+  }
+  return `/messages/${messageId}`;
 }
 
 function isTimeout(error: unknown): boolean {
@@ -246,14 +261,14 @@ export class DiscordWebhookClient {
 
   /** Relit un message : Discord y place une URL de CDN fraîchement signée. */
   async getMessage(messageId: string, signal?: AbortSignal): Promise<DiscordMessage> {
-    const response = await this.#request('get', 'GET', `/messages/${messageId}`, { signal });
+    const response = await this.#request('get', 'GET', messagePath(messageId), { signal });
     return (await response.json()) as DiscordMessage;
   }
 
   /** Supprime un message ; un message déjà absent n'est pas une erreur. */
   async deleteMessage(messageId: string, signal?: AbortSignal): Promise<void> {
     try {
-      const response = await this.#request('delete', 'DELETE', `/messages/${messageId}`, { signal });
+      const response = await this.#request('delete', 'DELETE', messagePath(messageId), { signal });
       await response.body?.cancel();
     } catch (error) {
       if (error instanceof DiscordError && error.kind === 'unknown-message') {
